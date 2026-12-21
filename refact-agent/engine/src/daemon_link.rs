@@ -175,11 +175,70 @@ async fn invalidation<T: Clone>(receiver: &mut Option<tokio::sync::broadcast::Re
     std::future::pending::<()>().await;
 }
 
+pub fn worker_client_builder(ca_der: Option<&[u8]>) -> reqwest::Result<reqwest::ClientBuilder> {
+    // HTTP/1.1 keeps the proxied browser Host distinct from the loopback TLS authority.
+    let builder = reqwest::Client::builder()
+        .http1_only()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none());
+    Ok(match ca_der {
+        Some(der) => builder
+            .https_only(true)
+            .tls_certs_only([reqwest::Certificate::from_der(der)?]),
+        None => builder.tls_certs_only([]),
+    })
+}
+
+fn callback_uses_https(endpoint: &str) -> Result<bool, String> {
+    let (scheme, host) = endpoint
+        .trim_end_matches('/')
+        .split_once("://")
+        .ok_or("missing daemon callback scheme")?;
+    let addr = host
+        .parse::<std::net::SocketAddr>()
+        .map_err(|_| "invalid daemon callback address")?;
+    if addr.port() == 0 {
+        return Err("missing daemon callback port".into());
+    }
+    match scheme {
+        "https" if addr.ip() == std::net::Ipv4Addr::LOCALHOST => Ok(true),
+        "http" if addr.ip().is_loopback() => Ok(false), // Explicit legacy daemon.
+        _ => Err("invalid daemon callback endpoint".into()),
+    }
+}
+
+pub async fn daemon_callback_client(endpoint: &str) -> Result<reqwest::Client, String> {
+    let ca = if callback_uses_https(endpoint)? {
+        let path = crate::host::paths::multiuser_config_path()
+            .map_err(|e| format!("resolve local CA: {e}"))?
+            .with_file_name("tls")
+            .join("ca.der");
+        Some(
+            tokio::fs::read(path)
+                .await
+                .map_err(|e| format!("read local CA: {e}"))?,
+        )
+    } else {
+        None
+    };
+    worker_client_builder(ca.as_deref())
+        .and_then(|builder| builder.timeout(DAEMON_LINK_POST_TIMEOUT).build())
+        .map_err(|e| format!("build daemon callback client: {e}"))
+}
+
 pub async fn daemon_link_task(gcx: Arc<GlobalContext>) {
     let endpoint = gcx.cmdline.daemon_endpoint.trim_end_matches('/');
     if endpoint.is_empty() {
         return;
     }
+    let client = match daemon_callback_client(endpoint).await {
+        Ok(client) => client,
+        Err(error) => {
+            tracing::error!("cannot initialize daemon link: {error}");
+            request_worker_shutdown(&gcx, "daemon-link-fatal");
+            return;
+        }
+    };
     let mut activity = worker_activity().subscribe();
     let mut lsp = lsp_ready().subscribe();
     let mut trajectories = gcx.trajectory_events_tx.as_ref().map(|tx| tx.subscribe());
@@ -205,7 +264,7 @@ pub async fn daemon_link_task(gcx: Arc<GlobalContext>) {
         };
         let ready_url = format!("{endpoint}/daemon/v1/internal/worker-ready");
         loop {
-            match post_status(gcx.clone(), &ready_url, &identity).await {
+            match post_status(&client, &gcx, &ready_url, &identity).await {
                 Ok(()) => break,
                 Err(error) => {
                     if !wait_after_failure(&gcx, &mut failures, error).await {
@@ -218,7 +277,7 @@ pub async fn daemon_link_task(gcx: Arc<GlobalContext>) {
         loop {
             let report = collect_status_snapshot(gcx.clone()).await;
             if last_report.as_ref() != Some(&report) {
-                match post_worker_status(gcx.clone(), &status_url, &report).await {
+                match post_status(&client, &gcx, &status_url, &report).await {
                     Ok(()) => {
                         last_report = Some(report);
                         failures = 0;
@@ -234,7 +293,9 @@ pub async fn daemon_link_task(gcx: Arc<GlobalContext>) {
             if buddy_changed {
                 buddy_changed = false;
                 buddy_cursor = buddy_cursor.saturating_add(1);
-                let _ = publish_supervision_projection(gcx.clone(), endpoint, buddy_cursor).await;
+                let _ =
+                    publish_supervision_projection(gcx.clone(), &client, endpoint, buddy_cursor)
+                        .await;
             }
             tokio::select! {
                 _ = activity.changed() => {},
@@ -273,11 +334,11 @@ async fn wait_after_failure(
 
 async fn publish_supervision_projection(
     gcx: Arc<GlobalContext>,
+    client: &reqwest::Client,
     endpoint: &str,
     cursor: u64,
 ) -> Result<(), String> {
-    let token = gcx
-        .cmdline
+    gcx.cmdline
         .daemon_auth_token
         .as_deref()
         .filter(|v| !v.is_empty())
@@ -299,16 +360,10 @@ async fn publish_supervision_projection(
             cursor,
             supervision,
         };
-        gcx.http_client
-            .post(format!("{endpoint}/daemon/v1/buddy/worker-projection"))
-            .bearer_auth(token)
-            .json(&report)
-            .send()
+        let url = format!("{endpoint}/daemon/v1/buddy/worker-projection");
+        post_status(client, &gcx, &url, &report)
             .await
-            .map_err(|e| e.to_string())?
-            .error_for_status()
-            .map_err(|e| e.to_string())?;
-        Ok(())
+            .map_err(|error| error.to_string())
     })
     .await
     .map_err(|_| "supervision projection timed out".to_string())?
@@ -327,20 +382,13 @@ fn daemon_link_retry_backoff(consecutive_failures: u32) -> Duration {
     Duration::from_secs(1u64 << exponent)
 }
 
-async fn post_worker_status(
-    gcx: Arc<GlobalContext>,
-    url: &str,
-    report: &WorkerStatusReport,
-) -> Result<(), DaemonLinkError> {
-    post_status(gcx, url, report).await
-}
-
 async fn post_status(
-    gcx: Arc<GlobalContext>,
+    client: &reqwest::Client,
+    gcx: &GlobalContext,
     url: &str,
     report: &impl Serialize,
 ) -> Result<(), DaemonLinkError> {
-    let mut request = gcx.http_client.post(url).json(report);
+    let mut request = client.post(url).json(report);
     if let Some(token) = &gcx.cmdline.daemon_auth_token {
         request = request.bearer_auth(token);
     }
@@ -394,6 +442,26 @@ mod tests {
     use axum::routing::post;
     use axum::{Json, Router};
     use serde_json::json;
+
+    #[test]
+    fn daemon_callback_requires_an_explicit_loopback_socket() {
+        assert_eq!(callback_uses_https("https://127.0.0.1:8443/"), Ok(true));
+        for old in ["http://127.0.0.1:8488", "http://[::1]:8488"] {
+            assert_eq!(callback_uses_https(old), Ok(false));
+        }
+        for invalid in [
+            "127.0.0.1:8488",
+            "http://192.0.2.1:8488",
+            "https://127.0.0.1:0",
+            "https://127.0.0.1:8443@other.invalid:8443",
+            "https://example.com:8443",
+            "https://127.0.0.1:8443/other",
+            "https://127.0.0.1:8443?redirect=1",
+            "ftp://127.0.0.1:8488",
+        ] {
+            assert!(callback_uses_https(invalid).is_err(), "{invalid}");
+        }
+    }
 
     #[test]
     fn self_terminate_threshold_is_six_failures() {
@@ -462,8 +530,12 @@ mod tests {
             .serve(app.into_make_service());
         let task = tokio::spawn(server);
         let mut gcx = crate::global_context::tests::make_test_gcx().await;
-        Arc::get_mut(&mut gcx).unwrap().cmdline.daemon_auth_token =
-            Some("secret-token".to_string());
+        let cmdline = &mut Arc::get_mut(&mut gcx).unwrap().cmdline;
+        cmdline.daemon_auth_token = Some("secret-token".to_string());
+        cmdline.daemon_endpoint = format!("http://127.0.0.1:{port}");
+        let client = daemon_callback_client(&gcx.cmdline.daemon_endpoint)
+            .await
+            .unwrap();
         let report = WorkerStatusReport {
             project_id: "project".to_string(),
             pid: 42,
@@ -474,9 +546,10 @@ mod tests {
             last_activity_ts: 1,
         };
 
-        let result = post_worker_status(
-            gcx,
-            &format!("http://127.0.0.1:{port}/daemon/v1/worker-status"),
+        let result = post_status(
+            &client,
+            &gcx,
+            &format!("{}/daemon/v1/worker-status", gcx.cmdline.daemon_endpoint),
             &report,
         )
         .await;

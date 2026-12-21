@@ -80,7 +80,7 @@ pub struct CommandLine {
     pub http_port: u16,
     #[arg(
         long,
-        help = "Host/address for the HTTP server. Defaults to 127.0.0.1, or 0.0.0.0 with --inside-container. Use 0.0.0.0 only on trusted networks."
+        help = "Standalone HTTPS address. Defaults to loopback; 0.0.0.0 opts into LAN access. HTTP stays on 127.0.0.1."
     )]
     pub http_host: Option<String>,
     #[arg(
@@ -208,7 +208,7 @@ pub struct CommandLine {
     #[arg(
         long,
         default_value = "",
-        help = "Daemon endpoint for managed workers."
+        help = "Daemon endpoint for managed workers (protocol: refact-worker-https-v1)."
     )]
     pub daemon_endpoint: String,
     #[arg(skip = daemon_auth_token_from_env())]

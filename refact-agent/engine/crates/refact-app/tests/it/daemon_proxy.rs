@@ -635,8 +635,8 @@ async fn lan_daemon_refuses_a_rebinding_host_from_a_loopback_peer_without_valid_
     }
     harness.stop().await;
     assert!(
-        !loopback_listener,
-        "a LAN daemon with credentials listens on every interface"
+        loopback_listener,
+        "LAN credentials must not expose the plaintext control socket"
     );
     for (host, authorization, status, body) in denied {
         assert_eq!(
@@ -890,8 +890,8 @@ async fn lan_listener_refuses_a_rebinding_host_from_a_real_loopback_peer_unless_
     }
     harness.stop().await;
     assert!(
-        !addr.ip().is_loopback(),
-        "a LAN daemon with credentials listens on every interface, not on {addr}"
+        addr.ip().is_loopback(),
+        "LAN credentials must not expose plaintext controls on {addr}"
     );
     for (authorization, status, body) in denied {
         assert_eq!(status, 403, "{authorization:?}: {body}");

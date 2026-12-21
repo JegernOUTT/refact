@@ -85,7 +85,7 @@ where
             normalized.extend(args.iter().skip(2).cloned());
             parse_control(&normalized)
         }
-        "users" | "multi-user" => parse_control(&args),
+        "https" | "users" | "multi-user" => parse_control(&args),
         "ps" | "projects" | "cron" | "restart" | "stop" | "logs" | "events" | "status"
         | "doctor" | "version" | "runtime" | "uninstall" | "update" => parse_control(&args),
         "--version" | "-V" => parse_control(&[OsString::from("refact"), OsString::from("version")]),
@@ -120,7 +120,7 @@ pub fn dispatch(command: RefactCliCommand) -> DispatchResult {
 }
 
 pub fn help_text() -> &'static str {
-    "refact <SUBCOMMAND> [OPTIONS]\n\nUSAGE:\n    refact                       Serve the current folder until stopped\n    refact --background          Start a daemon-managed engine for the current folder\n    refact --status [--json]     Report daemon and worker status\n    refact --set-host=<IP>       Change the daemon HTTP bind and restart active workers\n    refact <SUBCOMMAND> [OPTIONS]\n\nSUBCOMMANDS:\n    worker [engine flags...]    Run the refact worker engine\n    daemon [--foreground] [--port <N>]\n                                Run the refact daemon\n    run [OPTIONS] <prompt>      Run one headless chat turn through the daemon\n    ps                          List daemon workers\n    projects                    Manage daemon project registry\n    users <COMMAND>             List, reset passwords or remove local accounts\n    multi-user <on|off|status>  Manage local multi-user mode\n    cron                        Manage scheduler jobs\n    restart                     Restart a project worker or daemon\n    stop                        Stop a project worker or daemon\n    uninstall [--apply]         Preview or remove a Linux standalone installation\n    logs                        Print daemon or worker logs\n    events                      Print daemon events\n    status                      Print daemon health\n    doctor                      Diagnose daemon setup\n    version                     Print version and build information\n    runtime <COMMAND>           Observe/select/resolve/stage runtime (never activate)\n    update engine <version|local-build-path>\n                                Preview, approve, and install a worker build\n    update <daemon|engine|all> <version|local-build-path> --check\n                                Preview an exact release or local build\n    self-update [OPTIONS]       Update this refact binary from GitHub Releases\n\nRUN OPTIONS:\n    --project <path>            Project root (default: cwd)\n    --read-only                 Use the read-only workspace policy\n    --model <model>             Model id\n    --approve deny|ask|auto     Tool approval policy (default: deny)\n    --json                      Emit final JSON instead of streaming text\n    --timeout-secs <N>          Timeout in seconds (default: 600)\n\nAll management commands support --json. Run `refact worker --help` for engine flags."
+    "refact <SUBCOMMAND> [OPTIONS]\n\nUSAGE:\n    refact                       Serve the current folder until stopped\n    refact --background          Start a daemon-managed engine for the current folder\n    refact --status [--json]     Report daemon and worker status\n    refact --set-host=<IP>       Change the daemon HTTPS bind and restart active workers\n    refact <SUBCOMMAND> [OPTIONS]\n\nSUBCOMMANDS:\n    worker [engine flags...]    Run the refact worker engine\n    daemon [--foreground] [--port <N>]\n                                Run the refact daemon\n    run [OPTIONS] <prompt>      Run one headless chat turn through the daemon\n    ps                          List daemon workers\n    projects                    Manage daemon project registry\n    https <COMMAND>             Manage HTTPS, LAN access and paired devices\n    users <COMMAND>             List, reset passwords or remove local accounts\n    multi-user <on|off|status>  Manage local multi-user mode\n    cron                        Manage scheduler jobs\n    restart                     Restart a project worker or daemon\n    stop                        Stop a project worker or daemon\n    uninstall [--apply]         Preview or remove a Linux standalone installation\n    logs                        Print daemon or worker logs\n    events                      Print daemon events\n    status                      Print daemon health\n    doctor                      Diagnose daemon setup\n    version                     Print version and build information\n    runtime <COMMAND>           Observe/select/resolve/stage runtime (never activate)\n    update engine <version|local-build-path>\n                                Preview, approve, and install a worker build\n    update <daemon|engine|all> <version|local-build-path> --check\n                                Preview an exact release or local build\n    self-update [OPTIONS]       Update this refact binary from GitHub Releases\n\nRUN OPTIONS:\n    --project <path>            Project root (default: cwd)\n    --read-only                 Use the read-only workspace policy\n    --model <model>             Model id\n    --approve deny|ask|auto     Tool approval policy (default: deny)\n    --json                      Emit final JSON instead of streaming text\n    --timeout-secs <N>          Timeout in seconds (default: 600)\n\nAll management commands support --json. Run `refact worker --help` for engine flags."
 }
 
 pub fn daemon_help_text() -> &'static str {
@@ -344,6 +344,26 @@ mod tests {
             assert_eq!(error.exit_code, 2);
             assert!(error.json);
         }
+    }
+
+    #[test]
+    fn https_dispatch_help_and_json_usage() {
+        assert!(matches!(
+            parse_from(["refact", "https", "status", "--json"]).unwrap(),
+            RefactCliCommand::Control(_)
+        ));
+        let RefactCliCommand::Help(help) = parse_from(["refact", "https", "--help"]).unwrap()
+        else {
+            panic!("expected HTTPS help")
+        };
+        assert!(help_text().contains("https <COMMAND>"));
+        assert!(help.contains("enable [--local-only]"));
+        assert!(help.contains("approve <id> <code>"));
+        assert!(help.contains("mDNS"));
+        let error = parse_from(["refact", "https", "approve", "request", "--json"]).unwrap_err();
+        assert_eq!(error.exit_code, 2);
+        assert_eq!(error.kind, Some("usage"));
+        assert!(error.json);
     }
 
     #[test]

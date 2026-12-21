@@ -2,7 +2,8 @@
 
 > **Unreleased.** This guide describes this checkout. Keep trials on an isolated host
 > with disposable accounts. Multi-user mode controls access to the UI and API. It does
-> not sandbox agents. [Native HTTPS](https.md) is a separate opt-in setting.
+> not sandbox agents. [Native HTTPS](https.md) is on locally by default. LAN access
+> and multi-user mode are separate choices.
 
 Contents:
 
@@ -40,7 +41,7 @@ that result.
 
 | Caller | How Refact recognises it | What it may do |
 | --- | --- | --- |
-| **Owner** | The host machine itself: a browser on the host at `localhost`, a VS Code or JetBrains panel, the daemon token, the daemon's shared password, or the standalone HTTPS owner password. This is separate from account sign-in. | Everything, including host-level operations: engine update, runtime selection, bind address and shutdown. |
+| **Owner** | Direct local browser or IDE, paired HTTPS browser, daemon token or configured shared password, or standalone HTTPS owner password. Separate from account sign-in. | Full host access, including tools, engine updates, runtime selection and shutdown. Network access settings and pairing require the local owner. |
 | **Admin** | A signed-in account with the admin role. | Project administration, terminal tabs, the project browser, the Users page, roles, invites, reset links, named access and public links. Not host-level controls such as engine updates or shutdown. |
 | **User** | A signed-in account with the user role. | Only the [operations allowed for users](#what-a-user-cannot-reach), under the conditions listed there. For chats and tasks, they must also have started them or been granted access. |
 | **Public link visitor** | Anyone holding a public link. No sign-in and no account. | Read the one message, chat or published App the link points to. Nothing else. |
@@ -61,20 +62,20 @@ shared layouts. Sharing a chat or publishing a link does not grant browser acces
 
 With the mode on, a request is resolved in this order, the same in both runtimes:
 
-1. The daemon token or the daemon's existing shared password: owner. This applies to the
-   daemon only and keeps the command line and automation working. Standalone HTTPS
-   has its own owner password, accepted only on the TLS listener.
+1. A valid daemon token or shared password, standalone HTTPS owner password, or
+   paired browser over direct HTTPS: owner. These credentials are independent of
+   accounts. Pairing with the daemon grants ownership across all its projects.
 2. A direct loopback caller using a loopback origin or a recognised IDE webview,
    with no forwarding header (`Forwarded`, `X-Forwarded-*` or `X-Real-IP`): owner.
    When a request omits `Origin`, Refact checks `Host` if present.
 3. A valid `refact_session` cookie: that account.
-4. Anything else is not signed in. API calls get a JSON `401` with no
-   `WWW-Authenticate` header, so the browser never shows its own password prompt. The UI
-   page and its static files still load, so the sign-in form can appear.
+4. Anything else is not signed in. Protected API calls normally get a JSON `401`
+   without a browser password prompt. The UI page and static files still load so the
+   sign-in form can appear.
 
-A valid session cookie never outranks rule 2. Opening `localhost` directly on the
-host gives owner access; a custom hostname uses account sign-in even if it resolves
-to loopback. Public links use separate read-only routes.
+An account cookie never outranks owner access. Use an unpaired profile without cached
+owner credentials to sign in as a member. A custom hostname does not grant local owner
+access even if it resolves to loopback. Public links use separate read-only routes.
 
 ### What a user cannot reach
 
@@ -121,18 +122,16 @@ hashes of session and link codes, never the plain values.
 
 ### Standalone engine
 
-A standalone engine (`refact` with no arguments, or `refact-lsp`) serves the UI and the
-API itself.
+A standalone engine (`refact` with no arguments, or `refact-lsp --http-port 8001`)
+serves the UI and API itself. Keep it local during setup. An existing LAN `bind` or
+`--http-host 0.0.0.0` exposes **HTTPS**, not the local HTTP port.
 
-With both HTTPS and the mode off, a standalone engine started with `--http-host 0.0.0.0` logs a
-warning but performs no access check. Keep it isolated before setup and whenever the
-mode is off. Turning the mode on does not make exposure to an untrusted network safe.
-
-1. Open the workspace at its usual address, such as `http://<host>:<port>/`.
+1. On the host, open the workspace at the **Local HTTP** URL from `refact https status`.
 2. Open **Menu → Users** and turn on **Multi-user mode**.
 3. In **Create your admin account**, choose a [username](#managing-people) and a
    nonempty password. The mode turns on and this browser signs in as the first admin.
-4. Invite people from the Users page ([Managing people](#managing-people)).
+4. For LAN users, follow [Safe transport](#safe-transport), then invite people from
+   the Users page ([Managing people](#managing-people)).
 
 For first setup from the command line, use
 `refact multi-user on --admin <name> --password-stdin`. Supply the
@@ -153,34 +152,41 @@ hostname, Refact opens **Users** alone. Turn on the mode there to continue.
 
 With the mode on, the daemon:
 
-- stops sending the browser's Basic password prompt and serves the UI page and static
-  files publicly, so the sign-in form can load;
-- always creates its daemon token;
-- accepts the mode as authentication for a non-loopback `bind`;
+- serves the UI page and static files publicly so the sign-in form can load;
+- accepts account sign-in over LAN HTTPS without a shared owner password;
 - shows members a project picker limited to projects where they have a grant or own work;
 - keeps the daemon dashboard and `/daemon/v1/*` for the owner and admins, apart from
   status and the sign-in routes, because the dashboard shows chat titles across
   projects. Only the owner can add or forget a project, attach engines, change runtime
   settings, update the daemon or shut it down. Admins can manage existing project workers.
 
-The daemon token and the shared password from `daemon.yaml` keep working, and whoever
-holds them is the owner. IDE panels need no change and never sign in.
+Paired browsers and valid daemon credentials still grant owner access. IDE panels
+need no change and never sign in.
 
 ### Docker
 
-The Docker image listens on `0.0.0.0` and requires `REFACT_DAEMON_TOKEN` for that bind.
-Whoever holds the token is the owner and can turn the mode on from the UI.
+The Docker entrypoint writes `daemon.yaml` with `bind: 0.0.0.0` by default and requires
+`REFACT_DAEMON_TOKEN` for that bind. Protect it as an owner credential. Publishing
+`8488` alone does not expose the UI: HTTP is loopback-only, and the entrypoint does
+not set a fixed HTTPS port. Plan the TLS port mapping and hostname resolution first.
 
 ## Safe transport
 
-[Enable native HTTPS](https.md) to encrypt LAN traffic and use Voice Calls in a remote
-browser. With accounts enabled, `/?owner` requests the TLS owner password prompt.
-Encryption protects
-traffic, not the host: [agents still run with the host account's rights](#limits-of-the-design).
+1. [Enable LAN HTTPS](https.md) on the host. Verify and trust the public CA on each
+   client. Use the advertised `.local` name and port. Disabling HTTPS never opens LAN HTTP.
+2. Open the project at its LAN HTTPS address to create **account invites** in **Users**.
+   Invite and reset links use the current browser address, so `localhost` won't work
+   for others. Never send a pairing QR code or link instead. **Pairing grants full
+   owner access, including tools**, even with multi-user mode on. Revoke paired
+   browsers in **Network access**. Signing out of an account is not enough.
+3. For owner password sign-in instead of the account form, open `/?owner` at the
+   HTTPS root. The daemon needs configured Basic credentials for this. Remote Voice
+   Calls require an owner using direct, trusted HTTPS.
 
-- **Plain HTTP is readable on the network.** Passwords and session cookies cross it
-  unencrypted, and browsers label the page "Not secure". Use plain HTTP only on a network
-  you trust. A TLS reverse proxy can encrypt traffic but cannot replace network isolation.
+Encryption protects traffic, not the host: [agents still run with the host account's rights](#limits-of-the-design).
+
+- **Keep plain HTTP local.** A proxy exposing it to the network can leak passwords
+  and session cookies. TLS is not a substitute for network isolation.
 - **The session cookie** is `refact_session`: `HttpOnly`, `SameSite=Strict`, `Path=/`,
   valid for ten years. Native HTTPS sets `Secure`, including on cookies from a proxied
   worker. Plain HTTP does not. Refact never trusts
@@ -201,9 +207,9 @@ traffic, not the host: [agents still run with the host account's rights](#limits
 
 ## Turning the mode off and recovering access
 
-With the mode off, every admitted request is treated as the owner. A
-standalone engine on plain HTTP performs no access check, even on a network address.
-Native standalone HTTPS still requires its owner credential.
+With the mode off, admitted workspace clients have owner access. Standalone loopback
+HTTP has no account check. Remote HTTPS access still needs owner credentials or an
+approved pairing. Turning off accounts does not revoke either.
 
 **Before turning the mode off, even for lockout recovery, isolate every standalone
 engine that shares the account file.** Include engines bound only to loopback if a
@@ -211,9 +217,10 @@ proxy or tunnel makes them reachable remotely. Stop each engine or restrict it t
 loopback and block access through all proxies and tunnels. Verify that remote clients
 cannot reach it. Keep it isolated while the mode is off, including after a restart.
 
-The daemon refuses to turn the mode off while it listens on a network address and has
-no other credential (daemon token or shared password). This guard does not protect a
-standalone engine.
+On a LAN bind the daemon refuses to turn the mode off without a configured daemon
+token or shared password. Pairing does not satisfy this guard. Return to local access
+with `refact https enable --local-only --daemon` first. The guard does not protect
+standalone engines.
 
 - **Normal use:** After isolation, an owner or admin can turn the mode off from the
   Users page, or the owner can run `refact multi-user off` on the host.
@@ -344,7 +351,7 @@ These limits apply even when the access checks work as designed.
 3. **Anyone at `localhost` on the host is the owner,** including through an SSH tunnel.
 4. **Names in brackets can be typed.** The model sees each message prefixed with
    `[username]`, but anyone in a chat can type `[olga] ...` in their own message text.
-5. **Plain standalone HTTP with the mode off stays open.**
+5. **Loopback HTTP can still be exposed through proxies and tunnels.**
    [Isolate it before disabling the mode](#turning-the-mode-off-and-recovering-access).
 6. **Some panels are admin-only** until each one is filtered per person.
 7. **A user's chat list refreshes slightly later than an admin's,** because it is rebuilt
@@ -409,17 +416,20 @@ It does not replace the password-manager, network or IDE checks below.
 
 1. Start a fresh instance without turning the mode on. Do not disable a running instance
    for this check.
-2. Open the UI from the host and, for a network bind on the isolated test network, from
-   another trial machine. Neither browser should show a sign-in form or store a
-   `refact_session` cookie.
-3. On the daemon, the existing daemon token and shared password still work.
-4. From another trial machine, open **Menu → Users** in the project. Set up the first
-   admin and invite a member. Confirm the admin can manage people, but the member cannot.
+2. Open the UI directly on the host. It should show no account sign-in form and store
+   no `refact_session` cookie.
+3. On the isolated network, [enable LAN HTTPS and trust the public CA](https.md).
+   Check that an unpaired browser without credentials cannot open the workspace.
+   Pair a trial browser, confirm owner access, revoke it and retry. Check any
+   configured daemon token and shared password separately.
+4. From **Menu → Users** on the host, set up the first admin. Sign in as that admin
+   over LAN HTTPS in an unpaired browser, then invite a member. Confirm the admin
+   can manage people but the member cannot.
 
 ### Sign-in and password managers
 
-Repeat in Chrome, Firefox and Safari over plain HTTP from another machine on the
-isolated test network:
+Repeat in unpaired Chrome, Firefox and Safari profiles without cached owner credentials,
+using trusted HTTPS from another machine on the isolated test network:
 
 1. Open the UI. The sign-in form appears, showing the host name.
 2. Submit a wrong password. The form shows one generic "Wrong username or password."
@@ -463,9 +473,10 @@ isolated test network:
 
 ### IDE panels
 
-With the mode on under `refact daemon`, bound to a network address:
+With the mode on under `refact daemon` and LAN HTTPS enabled:
 
 1. Open the Refact panel in VS Code on the host. It works with no sign-in, as the owner.
 2. Repeat in JetBrains.
 3. Send a message from each panel. It is signed with the owner's account.
-4. From another machine, the same daemon shows the sign-in form.
+4. On another machine, an unpaired browser without owner credentials shows the
+   daemon's sign-in form over trusted HTTPS.

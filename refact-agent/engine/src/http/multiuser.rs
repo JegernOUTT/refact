@@ -278,7 +278,7 @@ fn http_origin(value: &str) -> Origin {
     }
 }
 
-fn has_forwarding_headers(headers: &HeaderMap) -> bool {
+pub fn has_forwarding_headers(headers: &HeaderMap) -> bool {
     headers.keys().any(|name| {
         name.as_str().starts_with("x-forwarded")
             || matches!(
@@ -362,7 +362,7 @@ pub(crate) fn account_store(app: &AppState) -> Result<Arc<AccountStore>, StatusC
         .map_err(|_| UNAVAILABLE)
 }
 
-fn forwarded_caller<'a>(
+pub fn forwarded_caller<'a>(
     headers: &'a HeaderMap,
     peer: Option<SocketAddr>,
     project: &str,
@@ -384,6 +384,9 @@ fn forwarded_caller<'a>(
     }
     single(headers, CALLER_HEADER).map(Some).ok_or(DENIED)
 }
+
+#[derive(Clone)]
+pub struct PairedDevice(pub String);
 
 #[derive(Clone, Copy)]
 struct HttpsOwner;
@@ -410,7 +413,13 @@ pub async fn standalone_https(
     {
         return refusal(DENIED);
     }
-    if basic_auth_matches(request.headers(), "refact", &password) {
+    let local = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .is_some_and(|peer| direct_owner(Some(peer.0), request.headers(), false));
+    let implicit = !request.headers().contains_key(header::AUTHORIZATION)
+        && (local || request.extensions().get::<PairedDevice>().is_some());
+    if implicit || basic_auth_matches(request.headers(), "refact", &password) {
         request.headers_mut().remove(header::AUTHORIZATION);
         request.extensions_mut().insert(HttpsOwner);
     } else if request.headers().contains_key(header::AUTHORIZATION)

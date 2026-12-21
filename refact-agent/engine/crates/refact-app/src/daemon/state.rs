@@ -5,6 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
 use std::time::Duration;
 
 use parking_lot::{Mutex as SyncMutex, RwLock as SyncRwLock};
@@ -109,6 +110,7 @@ pub struct DaemonState {
     pub auth_token: Option<String>,
     pub(super) accounts: Arc<refact_auth_core::AccountStore>,
     pub(super) listener_ip: std::net::IpAddr,
+    pub(super) network: std::sync::OnceLock<refact_server::http::https::Network>,
     pub started_at_ms: u64,
     pub version: String,
     relaunch_executable: Result<PathBuf, String>,
@@ -120,8 +122,6 @@ pub struct DaemonState {
     buddy_wake_epochs: SyncRwLock<HashMap<String, (String, u64)>>,
     pub proxy_activity: Arc<SyncRwLock<HashMap<String, ProxyActivity>>>,
     pub supervisor: Arc<crate::daemon::supervisor::Supervisor>,
-    pub proxy_client: reqwest::Client,
-    pub proxy_stream_client: reqwest::Client,
     pub(crate) console: crate::daemon::console::Console,
     pub events: EventBus,
     pub(crate) event_bus: super::event_bus::DaemonBus,
@@ -356,19 +356,6 @@ impl DaemonState {
             worker_auth_token,
             relaunch_executable.clone(),
         );
-        let proxy_client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(300))
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .build()
-            .expect("failed to build daemon proxy http client");
-        let proxy_stream_client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .build()
-            .expect("failed to build daemon proxy stream http client");
         warm_current_executable_sha256();
         Arc::new(Self {
             config,
@@ -388,8 +375,7 @@ impl DaemonState {
             buddy_wake_epochs: SyncRwLock::new(HashMap::new()),
             proxy_activity,
             supervisor: supervisor.clone(),
-            proxy_client,
-            proxy_stream_client,
+            network: std::sync::OnceLock::new(),
             console: crate::daemon::console::Console::new(),
             event_bus: supervisor.daemon_bus(),
             events,
@@ -1209,15 +1195,48 @@ impl DaemonState {
         rows
     }
 
+    pub(super) fn public_ip(&self) -> std::net::IpAddr {
+        self.network
+            .get()
+            .map_or(self.listener_ip, |live| live.settings().ip)
+    }
+
+    pub(super) fn network_settings(&self) -> refact_server::http::https::NetworkSettings {
+        self.network.get().map_or_else(
+            || {
+                refact_server::http::https::NetworkSettings::new(
+                    self.config.https,
+                    self.listener_ip,
+                    self.config.mdns.enabled,
+                )
+            },
+            |live| live.settings(),
+        )
+    }
+
+    pub(super) fn effective_config(&self) -> DaemonConfig {
+        let mut config = self.config.clone();
+        if let Some(live) = self.network.get() {
+            let settings = live.settings();
+            config.bind = settings.ip.to_string();
+            config.https = settings.https;
+            config.mdns.enabled = Some(settings.mdns);
+            config.paired_lan = !settings.ip.is_loopback();
+        }
+        config
+    }
+
     pub fn daemon_info(&self, port: u16, bind: String) -> DaemonInfo {
+        let settings = self.network_settings();
+        let https = settings.https;
         let host_local = refact_server::http::local_mdns_browser_host();
         DaemonInfo {
             pid: std::process::id(),
             port,
             bind,
-            https_bind: self.config.https.enabled.then(|| {
-                std::net::SocketAddr::new(self.listener_ip, self.config.https.public_port(port))
-            }),
+            https_bind: https
+                .enabled
+                .then(|| std::net::SocketAddr::new(settings.ip, https.public_port(port))),
             version: self.version.clone(),
             executable_sha256: current_executable_sha256_if_computed(),
             auth_token: self.auth_token.clone(),
@@ -1226,18 +1245,13 @@ impl DaemonState {
             hostname_local: host_local.clone(),
             urls: DaemonUrls {
                 loopback: format!("http://127.0.0.1:{port}/"),
-                https: self.config.https.enabled.then(|| {
-                    format!(
-                        "{}/",
-                        self.config.https.browser_origin(self.listener_ip, port)
-                    )
-                }),
-                mdns: if self.config.https.enabled
-                    && !super::mdns::should_advertise(&self.config, self.listener_ip)
-                {
-                    String::new()
+                https: https
+                    .enabled
+                    .then(|| format!("{}/", https.browser_origin(settings.ip, port))),
+                mdns: if settings.mdns {
+                    format!("{}/", https.mdns_origin(port))
                 } else {
-                    format!("{}/", self.config.https.mdns_origin(port))
+                    String::new()
                 },
             },
         }

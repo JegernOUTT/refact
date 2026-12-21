@@ -84,7 +84,7 @@ async fn authenticate(
         .and_then(|receipt| uuid::Uuid::parse_str(receipt).ok())
         .ok_or_else(forbidden)?;
     let mut daemon = reqwest::Url::parse(&cmdline.daemon_endpoint).map_err(|_| forbidden())?;
-    if daemon.scheme() != "http"
+    if !matches!(daemon.scheme(), "http" | "https")
         || daemon.host_str() != Some("127.0.0.1")
         || cmdline.project_id.is_empty()
     {
@@ -98,11 +98,8 @@ async fn authenticate(
         project: cmdline.project_id.clone(),
         operation: format!("{method} /v1/tasks/{task}/board/{suffix}"),
     };
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(2))
-        .build()
+    let client = crate::daemon_link::daemon_callback_client(&cmdline.daemon_endpoint)
+        .await
         .map_err(|_| forbidden())?;
     let response = client
         .post(daemon)

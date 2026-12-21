@@ -26,6 +26,7 @@ pub mod hooks;
 pub mod idle;
 pub mod mdns;
 mod multiuser;
+mod network;
 pub mod ports;
 pub mod projects;
 pub mod proxy;
@@ -98,6 +99,12 @@ pub async fn run_daemon(foreground: bool, port: Option<u16>) {
             std::process::exit(1);
         }
     };
+    if std::env::var_os(client::LOCAL_START).is_some() {
+        std::env::remove_var(client::LOCAL_START);
+        config.bind = "127.0.0.1".into();
+        config.paired_lan = false;
+        config.mdns.enabled = Some(false);
+    }
     let env_port = std::env::var(config::DAEMON_PORT_ENV).ok();
     match config::resolve_port_override(port, env_port.as_deref()) {
         Ok(Some(value)) => config.port = value,
@@ -132,7 +139,7 @@ pub(crate) async fn run_test_daemon(config: config::DaemonConfig, paths: Runtime
 }
 
 pub(crate) async fn run_daemon_entry_with_paths(
-    mut config: config::DaemonConfig,
+    config: config::DaemonConfig,
     paths: RuntimePaths,
     foreground: bool,
     install_signal_handlers: bool,
@@ -243,7 +250,7 @@ pub(crate) async fn run_daemon_entry_with_paths(
         eprintln!("daemon accounts path has no parent directory");
         return 1;
     };
-    let tls = match config.https.bind(public_ip, config_dir, None).await {
+    let callback = match refact_server::http::https::Listener::internal(0, config_dir).await {
         Ok(tls) => tls,
         Err(error) => {
             eprintln!("{error}");
@@ -271,28 +278,63 @@ pub(crate) async fn run_daemon_entry_with_paths(
     state
         .supervisor
         .set_daemon_bind(actual_addr.ip().to_string());
+    let port = actual_addr.port();
+    if let Err(error) = state
+        .supervisor
+        .enable_worker_https(callback.local_addr(), callback.ca_der())
+    {
+        eprintln!("{error}");
+        return 1;
+    }
+    let host = network::Host {
+        state: state.clone(),
+        local: actual_addr,
+        config_path: config_dir.join("daemon.yaml"),
+        discovery: paths.daemon_json_path.clone(),
+        multi_user,
+    };
+    let settings = refact_server::http::https::NetworkSettings::new(
+        config.https,
+        public_ip,
+        config.mdns.enabled,
+    );
+    let router = server::make_router(state.clone(), port);
+    let live = match refact_server::http::https::NetworkServer::bind(
+        host, settings, port, config_dir, None, "daemon", router,
+    )
+    .await
+    {
+        Ok(live) => live,
+        Err(error) => {
+            eprintln!("{error}");
+            return 1;
+        }
+    };
+    assert!(state.network.set(live.network()).is_ok());
     state.load_projects(paths.projects_json_path.clone()).await;
     let mut shutdown_rx = state.shutdown_receiver();
-    let server = match server::prepare(listener, tls, state.clone(), actual_addr.port()) {
+    let http = match server::prepare(listener, state.clone(), port) {
         Ok(server) => server,
         Err(error) => {
             eprintln!("{error}");
             return 1;
         }
     };
-    let mut server_task = tokio::spawn(server);
-    let mdns_advertisement =
-        mdns::MdnsAdvertisement::start(&config, public_ip, actual_addr.port(), multi_user);
-    let mut info = state.daemon_info(actual_addr.port(), actual_addr.ip().to_string());
-    if mdns_advertisement.is_none() {
-        info.urls.mdns.clear();
-    }
+    let callbacks = server::callback_router(state.clone(), port);
+    let network_state = state.clone();
+    let info = state.daemon_info(port, actual_addr.ip().to_string());
     if let Err(error) = state::write_daemon_info_atomic(&paths.daemon_json_path, &info).await {
         eprintln!("{error}");
         state.request_shutdown("daemon discovery write failed".to_string());
-        let _ = server_task.await;
         return 1;
     }
+    let mut server_task = tokio::spawn(async move {
+        tokio::try_join!(
+            live.serve(http, server::wait_for_shutdown(network_state.clone())),
+            callback.serve_internal(callbacks, server::wait_for_shutdown(network_state))
+        )?;
+        Ok::<(), String>(())
+    });
     tracing::info!("daemon listening on {}", actual_addr);
     if foreground {
         eprintln!("refact daemon listening on {}", actual_addr);
@@ -439,9 +481,6 @@ pub(crate) async fn run_daemon_entry_with_paths(
 
     tracing::info!("daemon shutdown: stopping background tasks");
     let stage = std::time::Instant::now();
-    if let Some(mdns) = mdns_advertisement {
-        mdns.stop();
-    }
 
     if let Some(signal_task) = signal_task {
         signal_task.abort();
@@ -652,6 +691,164 @@ mod tests {
         assert!(owned.exists());
         assert!(!owned_rotation.exists());
         assert!(dir.path().join("unrelated.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn https_live_changes_preserve_daemon_control_and_reject_stale_updates() {
+        use serde_json::{json, Value};
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::in_dir(dir.path());
+        let path = dir.path().join("daemon.yaml");
+        let mut config = loopback_config();
+        config.idle_timeout_secs = 129;
+        config::save_to_path(&config, &path).await.unwrap();
+        let task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(run_test_daemon(
+            config,
+            paths.clone(),
+        )));
+        let before = wait_for_info(&paths.daemon_json_path).await;
+        let origin = chat_client::daemon_base_url(&before);
+        let api = format!("{origin}/_refact/network");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let status = client
+            .get(&api)
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(status["kind"], "daemon");
+        assert_eq!(status["enabled"], true);
+        assert_eq!(status["url"], before.https_url().unwrap());
+        assert_eq!(status["remote"], false);
+        assert_eq!(status["mdns"], false);
+        let configure = |enabled| {
+            client
+                .post(&api)
+                .header("x-refact-network", "1")
+                .json(&json!({"action":"configure","enabled":enabled,"remote":false,"mdns":false}))
+        };
+        assert_eq!(configure(false).send().await.unwrap().status(), 200);
+        let read_info = || state::read_daemon_info(&paths.daemon_json_path);
+        let off = read_info().await.unwrap().unwrap();
+        assert!(off.urls.https.is_none() && off.https_bind.is_none() && off.urls.mdns.is_empty());
+        assert_eq!(off.port, before.port);
+        assert_eq!(off.auth_token, before.auth_token);
+        assert!(tokio::net::TcpStream::connect(before.https_bind.unwrap())
+            .await
+            .is_err());
+        let saved = config::load_from_path(&path).await.unwrap();
+        assert!(!saved.https.enabled && !saved.paired_lan);
+        assert_eq!(saved.bind, "127.0.0.1");
+        assert_eq!(saved.idle_timeout_secs, 129);
+        let invalid_host = client
+            .post(format!("{origin}/daemon/v1/host"))
+            .json(&json!({"host":"::1"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(invalid_host.status(), 400);
+        let stale = client
+            .post(format!("{origin}/daemon/v1/settings"))
+            .json(&json!({"lan_enabled":true,"mdns_enabled":true,"auth_enabled":false}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stale.status(), 409);
+        assert_eq!(config::load_from_path(&path).await.unwrap(), saved);
+        let on = configure(true)
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        let info = read_info().await.unwrap().unwrap();
+        assert_eq!(on["url"], info.https_url().unwrap());
+        assert_eq!(info.pid, before.pid);
+        assert_eq!(info.started_at_ms, before.started_at_ms);
+        assert_eq!(on["fingerprint"], status["fingerprint"]);
+        assert!(config::load_from_path(&path).await.unwrap().https.enabled);
+        assert_eq!(
+            client
+                .post(format!("{origin}/daemon/v1/shutdown"))
+                .json(&json!({"reason":"fixture"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(10), task)
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn https_cannot_replace_an_occupied_fixed_port_when_reenabled() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::in_dir(dir.path());
+        let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = loopback_config();
+        config.https.enabled = false;
+        config.https.port = busy.local_addr().unwrap().port();
+        let task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(run_test_daemon(
+            config,
+            paths.clone(),
+        )));
+        let info = wait_for_info(&paths.daemon_json_path).await;
+        let origin = chat_client::daemon_base_url(&info);
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let enable = || {
+            client
+                .post(format!("{origin}/_refact/network"))
+                .header("x-refact-network", "1")
+                .json(&json!({"action":"configure","enabled":true,"remote":false,"mdns":false}))
+        };
+        assert_eq!(enable().send().await.unwrap().status(), 400);
+        assert!(!dir.path().join("daemon.yaml").exists());
+        assert!(wait_for_info(&paths.daemon_json_path)
+            .await
+            .https_bind
+            .is_none());
+        let addr = busy.local_addr().unwrap();
+        drop(busy);
+        assert_eq!(enable().send().await.unwrap().status(), 200);
+        assert_eq!(
+            wait_for_info(&paths.daemon_json_path).await.https_bind,
+            Some(addr)
+        );
+        assert_eq!(
+            client
+                .post(format!("{origin}/daemon/v1/shutdown"))
+                .json(&json!({"reason":"fixture"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(10), task)
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
     }
 
     #[tokio::test]

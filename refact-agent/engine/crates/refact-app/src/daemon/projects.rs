@@ -934,7 +934,13 @@ mod tests {
         let projects_path = dir.path().join("projects.json");
         state.load_projects(projects_path.clone()).await;
         let server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
-            server::prepare(listener, None, state.clone(), port).unwrap(),
+            server::prepare(listener, state.clone(), port)
+                .unwrap()
+                .serve(
+                    server::make_router(state.clone(), port)
+                        .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                )
+                .with_graceful_shutdown(server::wait_for_shutdown(state.clone())),
         ));
 
         let result = AssertUnwindSafe(async {

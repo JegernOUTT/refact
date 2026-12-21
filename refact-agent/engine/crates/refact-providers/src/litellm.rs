@@ -40,7 +40,7 @@ const METADATA_ENRICHMENT_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_DISCOVERY_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DISCOVERED_CONTEXT_TOKENS: usize = 10_000_000;
 const MAX_DISCOVERED_OUTPUT_TOKENS: usize = 1_000_000;
-const MCP_OAUTH_CALLBACK_PATH: &str = "/v1/mcp/oauth/callback";
+pub const MCP_OAUTH_CALLBACK_PATH: &str = "/v1/mcp/oauth/callback";
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct LiteLLMProvider {
@@ -1621,13 +1621,16 @@ impl LiteLLMProvider {
         }
     }
 
+    pub fn validated_callback_override(&self) -> Result<Option<String>, LiteLLMFailure> {
+        explicit_callback_url(self.oauth_callback_url.as_deref())
+            .map(validate_mcp_oauth_callback_url)
+            .transpose()
+    }
+
     pub fn validated_callback_url(&self, http_port: u16) -> Result<String, LiteLLMFailure> {
-        match explicit_callback_url(self.oauth_callback_url.as_deref()) {
-            Some(raw) => validate_mcp_oauth_callback_url(raw),
-            None => Ok(format!(
-                "http://127.0.0.1:{http_port}{MCP_OAUTH_CALLBACK_PATH}"
-            )),
-        }
+        Ok(self
+            .validated_callback_override()?
+            .unwrap_or_else(|| format!("http://127.0.0.1:{http_port}{MCP_OAUTH_CALLBACK_PATH}")))
     }
 
     pub async fn resolve_bearer(&self, instance_id: &str) -> Result<LiteLLMBearer, LiteLLMFailure> {
@@ -1977,7 +1980,7 @@ fields:
     f_extra: true
   oauth_callback_url:
     f_type: string_long
-    f_desc: "Optional externally reachable URL of this engine's MCP OAuth callback, used for sign-in to managed LiteLLM MCP servers. You must configure an ingress/reverse-proxy route that forwards it to this engine's /v1/mcp/oauth/callback. Must be HTTPS (HTTP only for loopback) and end with /v1/mcp/oauth/callback; a path prefix is allowed. Leave empty to use the local http://127.0.0.1:<port>/v1/mcp/oauth/callback, which only works when the browser runs on the same machine or through a port-forward. Changing it requires reconfirming managed MCP connections."
+    f_desc: "Optional externally reachable URL of this engine's MCP OAuth callback, used for sign-in to managed LiteLLM MCP servers. You must configure an ingress/reverse-proxy route that forwards it to this engine's /v1/mcp/oauth/callback. Must be HTTPS (HTTP only for loopback) and end with /v1/mcp/oauth/callback; a path prefix is allowed. Leave empty to use http://127.0.0.1:<port>/v1/mcp/oauth/callback on the same machine or through a port-forward. Daemon-managed workers use a temporary callback-only port. Changing it requires reconfirming managed MCP connections."
     f_label: "MCP OAuth Callback URL"
     f_placeholder: "https://refact.example.com/v1/mcp/oauth/callback"
     f_extra: true
@@ -2829,6 +2832,10 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(provider.oauth_callback_url.as_deref(), Some(expected));
+            assert_eq!(
+                provider.validated_callback_override().unwrap().as_deref(),
+                Some(expected)
+            );
             assert_eq!(provider.validated_callback_url(8001).unwrap(), expected);
             assert_eq!(
                 provider.provider_settings_as_json()["oauth_callback_url"],
@@ -2846,6 +2853,7 @@ mod tests {
             .unwrap();
         assert!(provider.oauth_callback_url.is_none());
         provider.oauth_callback_url = Some("   ".into());
+        assert_eq!(provider.validated_callback_override().unwrap(), None);
         assert_eq!(
             provider.validated_callback_url(7).unwrap(),
             "http://127.0.0.1:7/v1/mcp/oauth/callback"

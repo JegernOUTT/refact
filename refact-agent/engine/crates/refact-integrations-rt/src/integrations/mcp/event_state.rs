@@ -157,9 +157,12 @@ struct OAuthSummary {
     oauth_available: bool,
 }
 
+pub(crate) const OAUTH_FLOW_TTL: Duration = Duration::from_secs(600);
+
 struct OAuthFlow {
     config_path: String,
     expires_at_ms: i64,
+    _callback: Option<tokio_util::sync::DropGuard>,
 }
 
 pub(crate) fn authorize_operator(app: &AppState, headers: &HeaderMap) -> Result<(), ScratchError> {
@@ -809,7 +812,12 @@ fn poll_deadlines(weak: &Weak<GlobalContext>) -> Option<Option<Duration>> {
     Some(next.map(|next| Duration::from_millis(next.saturating_sub(now) as u64)))
 }
 
-pub(crate) fn remember_oauth_flow(gcx: &GlobalContext, id: &str, path: &str) -> bool {
+pub(crate) fn remember_oauth_flow(
+    gcx: &GlobalContext,
+    id: &str,
+    path: &str,
+    callback: Option<tokio_util::sync::DropGuard>,
+) -> bool {
     let state = gcx.mcp_events().projections.lock();
     if !state.path_is_admitted(gcx, path) {
         return false;
@@ -824,7 +832,8 @@ pub(crate) fn remember_oauth_flow(gcx: &GlobalContext, id: &str, path: &str) -> 
         id.into(),
         OAuthFlow {
             config_path: path.into(),
-            expires_at_ms: now + 600_000,
+            expires_at_ms: now + OAUTH_FLOW_TTL.as_millis() as i64,
+            _callback: callback,
         },
     );
     true

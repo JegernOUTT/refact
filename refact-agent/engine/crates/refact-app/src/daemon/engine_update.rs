@@ -18,6 +18,8 @@ pub(super) struct Selection {
     pub version: String,
     pub sha256: String,
     pub direct: bool,
+    #[serde(default)]
+    pub worker_https: bool,
 }
 
 fn component_dir(daemon_dir: &Path) -> PathBuf {
@@ -191,6 +193,7 @@ impl PreparedEngine {
                 version: info.build.version,
                 sha256: info.sha256,
                 direct,
+                worker_https: true,
             },
         })
     }
@@ -252,6 +255,9 @@ async fn probe(path: &Path, direct: bool) -> Result<(), String> {
         {
             return Err("candidate does not support the daemon's worker launch options".into());
         }
+        if !help.contains("refact-worker-https-v1") {
+            return Err("candidate lacks verified daemon-worker HTTPS support; install an updated Refact worker".into());
+        }
         Ok(())
     })
     .await;
@@ -310,7 +316,7 @@ mod tests {
 
     fn fixture(path: &Path, version: &str, accepts_help: bool) {
         let script = if accepts_help {
-            "#!/bin/sh\n[ \"$#\" -eq 1 ] && [ \"$1\" = --help ] || exit 7\nprintf '%s\\n' --workspace-folder --http-port --http-host --lsp-port --ping-message --project-id --daemon-endpoint --logs-to-file --ast --ast-max-files\nexit 0\n"
+            "#!/bin/sh\n[ \"$#\" -eq 1 ] && [ \"$1\" = --help ] || exit 7\nprintf '%s\\n' --workspace-folder --http-port --http-host --lsp-port --ping-message --project-id --daemon-endpoint --logs-to-file --ast --ast-max-files refact-worker-https-v1\nexit 0\n"
         } else {
             "#!/bin/sh\nprintf '%s\\n' --http-port\nexit 0\n"
         };
@@ -348,6 +354,11 @@ mod tests {
         assert!(approval.take(token).is_err());
         assert!(selected(&path).unwrap().is_none());
         let installed = staged.publish(&path).unwrap();
+        assert!(installed.worker_https);
+        let old = path.join("old-engine");
+        fs::write(&old,"#!/bin/sh\necho --workspace-folder --http-port --http-host --lsp-port --ping-message --project-id --daemon-endpoint --logs-to-file --ast --ast-max-files\n").unwrap();
+        fs::set_permissions(&old, fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(probe(&old, true).await.unwrap_err().contains("HTTPS"));
         let (installed_path, selection) = selected(&path).unwrap().unwrap();
         assert_eq!(selection, installed);
         assert_eq!(selection.version, "8.8.0");

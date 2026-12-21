@@ -14,7 +14,7 @@ use serde_json::json;
 use refact_lsp::host::browser_session_cookie::{
     browser_session_from_headers, BrowserSessionCookie, BrowserSessionToken, BROWSER_SESSION_COOKIE,
 };
-use refact_lsp::http::multiuser::RequestIdentity;
+use refact_lsp::http::multiuser::{PairedDevice, RequestIdentity};
 use refact_runtime_api::caller::{Caller, MultiUserMode};
 
 use crate::daemon::projects::ProjectEntry;
@@ -182,10 +182,18 @@ async fn proxy_to_worker(
     if is_project_browser_path(path)
         && !refact_integrations_rt::http::routers::v1::v1_browser_project::shell::guard::daemon_host_trusted(
             request.headers(),
-            if enabled { state.listener_ip } else { super::server::listener_ip(&state.config) },
+            if enabled || state.network.get().is_some() {
+                state.public_ip()
+            } else {
+                super::server::listener_ip(&state.config)
+            },
             || {
-                (enabled && matches!(identity.caller, Caller::Account(_))) ||
-                crate::daemon::auth::remote_authorized(&request, &super::server::auth_policy(&state))
+                (enabled && matches!(identity.caller, Caller::Account(_)))
+                    || request.extensions().get::<PairedDevice>().is_some()
+                    || crate::daemon::auth::remote_authorized(
+                        &request,
+                        &super::server::auth_policy(&state),
+                    )
             },
         )
     {
@@ -297,12 +305,16 @@ async fn proxy_to_worker(
         }
     };
 
+    let transport = state.supervisor.worker_transport();
     let client = if use_stream_client {
-        &state.proxy_stream_client
+        &transport.stream
     } else {
-        &state.proxy_client
+        &transport.proxy
     };
     let recovery_operation = recovery.then(|| format!("{} {path}", parts.method));
+    upstream
+        .set_scheme(transport.scheme())
+        .expect("worker URL supports the configured HTTP scheme");
     upstream
         .set_port(Some(worker.http_port))
         .expect("HTTP URL has a port");
@@ -569,9 +581,13 @@ async fn worker_access(
     ))
     .map_err(|_| StatusCode::UNAUTHORIZED)?;
     cookie.set_sensitive(true);
-    let request = state
-        .proxy_client
-        .post(target_url(worker.http_port, "/v1/access/check", None))
+    let transport = state.supervisor.worker_transport();
+    let request = transport
+        .proxy
+        .post(format!(
+            "{}/v1/access/check",
+            transport.origin(worker.http_port)
+        ))
         .timeout(Duration::from_secs(5))
         .header(PROJECT_HEADER, &worker.project_id)
         .header(reqwest::header::COOKIE, cookie)
@@ -1046,8 +1062,8 @@ fn ambiguous_browser_path(path: &str) -> bool {
 
 fn target_url(port: u16, path: &str, query: Option<&str>) -> String {
     match crate::daemon::auth::query_without_daemon_token(query) {
-        Some(query) => format!("http://127.0.0.1:{port}{path}?{query}"),
-        None => format!("http://127.0.0.1:{port}{path}"),
+        Some(query) => format!("https://127.0.0.1:{port}{path}?{query}"),
+        None => format!("https://127.0.0.1:{port}{path}"),
     }
 }
 
@@ -1129,10 +1145,9 @@ fn scrub_cookie_header(value: &HeaderValue) -> Option<reqwest::header::HeaderVal
             if cookie.is_empty() {
                 return None;
             }
-            if cookie
-                .split_once('=')
-                .map(|(name, _)| name.trim() == crate::daemon::auth::DAEMON_AUTH_COOKIE)
-                .unwrap_or(false)
+            let name = cookie.split('=').next()?.trim();
+            if name == crate::daemon::auth::DAEMON_AUTH_COOKIE
+                || name.starts_with("__Host-refact-device-")
             {
                 return None;
             }
@@ -1546,7 +1561,7 @@ mod tests {
 
         assert_eq!(
             url,
-            "http://127.0.0.1:1234/v1/chats/subscribe?chat_id=abc&tail=1"
+            "https://127.0.0.1:1234/v1/chats/subscribe?chat_id=abc&tail=1"
         );
         assert!(!url.contains("secret-token"));
         assert!(!url.contains(crate::daemon::auth::DAEMON_AUTH_QUERY));
@@ -1596,7 +1611,9 @@ mod tests {
         );
         headers.insert(
             COOKIE,
-            HeaderValue::from_static("refact_daemon_auth=secret; theme=dark"),
+            HeaderValue::from_static(
+                "refact_daemon_auth=secret; theme=dark; __Host-refact-device-8443=secret",
+            ),
         );
         headers.insert(WORKER_FORWARD_HEADER, HeaderValue::from_static("spoofed"));
         headers.insert(
@@ -1774,7 +1791,7 @@ mod tests {
                 };
                 assert_eq!(
                     outgoing.url().as_str(),
-                    format!("http://127.0.0.1:1234{normalized_path}?limit=3")
+                    format!("https://127.0.0.1:1234{normalized_path}?limit=3")
                 );
                 let authorization = outgoing
                     .headers()
@@ -1832,7 +1849,7 @@ mod tests {
             .unwrap();
             assert_eq!(
                 outgoing.url().as_str(),
-                "http://127.0.0.1:1234/v1/browser/project/start"
+                "https://127.0.0.1:1234/v1/browser/project/start"
             );
             let headers = outgoing.headers();
             assert_eq!(headers[reqwest::header::ORIGIN], "http://devbox.lan:8488");

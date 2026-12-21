@@ -6,7 +6,7 @@ The engine is designed for local-first/BYOK usage: provider credentials and proj
 
 ## What the engine provides
 
-- **HTTP API** on localhost for chat commands, SSE subscriptions, caps, tools, integrations, knowledge, tasks, trajectories, and voice endpoints.
+- **HTTP and HTTPS API** on loopback for chat commands, SSE subscriptions, caps, tools, integrations, knowledge, tasks, trajectories, and voice endpoints.
 - **LSP transport** over stdio or TCP for IDE integrations.
 - **Chat and agent runtime** with streaming deltas, tool calls, pause/confirmation handling, subagents, and trajectory persistence.
 - **Code intelligence** with workspace file tracking, CodeGraph symbol/reference indexes, lexical knowledge search, and code lens.
@@ -47,7 +47,7 @@ cargo build --release
 cargo build --release --no-default-features
 ```
 
-Run a local HTTP endpoint for development:
+Run a standalone server for development:
 
 ```bash
 cargo run -- --http-port 8001 --logs-stderr --workspace-folder /path/to/project
@@ -55,8 +55,8 @@ cargo run -- --http-port 8001 --logs-stderr --workspace-folder /path/to/project
 
 Useful flags:
 
-- `--http-port <port>` binds the HTTP API and embedded GUI to `127.0.0.1:<port>` by default.
-- `--http-host <ip>` changes the HTTP bind address. Use `0.0.0.0` only on trusted networks because chat/tool APIs are reachable from the LAN when firewall rules allow it. With [native HTTPS](../../docs/https.md) enabled this address is used for TLS instead; HTTP stays on loopback.
+- `--http-port <port>` selects the local HTTP port for IDEs and administration. Native HTTPS uses its own automatically assigned port by default.
+- `--http-host <ip>` overrides the standalone HTTPS `bind`. A non-loopback address opts into LAN access. Disabling HTTPS never exposes HTTP on the network.
 - `--lsp-stdin-stdout 1` runs the LSP transport over stdio.
 - `--lsp-port <port>` runs LSP over TCP.
 - `--workspace-folder <path>` seeds workspace indexing before an IDE connects.
@@ -70,25 +70,29 @@ Run `cargo run -- --help` for the full option list.
 
 ## Embedded standalone GUI
 
-The engine serves the standalone chat UI from the same HTTP origin:
-
-```text
-http://127.0.0.1:<http-port>/
-```
+Open `http://127.0.0.1:8001/` on the host for the example above. Run `refact https status --port 8001` to find its HTTPS URL, public CA download and fingerprint. The embedded page uses its own origin for `/v1` and SSE.
 
 `cargo build`, `cargo run`, and release builds automatically run the GUI build from `refact-agent/gui`, copy `dist/chat` into `refact-agent/engine/assets/chat/dist/chat`, and embed those assets into `refact-lsp`. Node.js and npm must be available for normal engine builds. Set `REFACT_SKIP_GUI_BUILD=1` only for API-only developer builds that intentionally do not refresh the embedded GUI assets.
 
-The embedded page uses `window.location.origin` for `/v1` API and SSE calls, so browser clients and LAN clients use the same engine origin that served the page. The engine also advertises a DNS-SD service named `_refact-lsp._tcp.local.` and logs the `http://<hostname>.local:<port>/` URL by default, or the HTTPS URL and port when enabled. See [HTTPS and Voice setup](../../docs/https.md) for standalone and daemon configuration.
+`refact`, standalone `refact-lsp` and the daemon default to loopback HTTPS. Set `https.enabled` and `https.port` (`0` for automatic) in `~/.config/refact/server.yaml` for standalone or `daemon.yaml` for the daemon. Check existing LAN binds before starting.
+
+To change HTTPS, LAN access or mDNS discovery without restarting, use **Settings → General → Network access** in a local project browser, **Settings → Network access** in the daemon dashboard, or `refact https --help` for CLI options. [Verify the public CA and pair a trusted browser](../../docs/https.md) for remote Voice Calls. Approval grants full owner access, including tools. For other people, use [multi-user accounts](../../docs/multiuser.md).
 
 ### OAuth from another machine
 
 Some providers (Claude Code, OpenAI Codex, Google Antigravity, and xAI) redirect the browser to a loopback address after sign-in. Ordinary and LiteLLM-managed MCP integrations can also do this. If the browser cannot reach that address, copy the full URL from its address bar, open **Sign-in didn’t finish?** in Refact, and paste it there. Do not share the callback URL: it contains a one-time authorization code. OpenAI Codex and xAI offer device sign-in in the same recovery section. GitHub Copilot uses a device code from the start.
 
-Use a trusted HTTPS connection to Refact, or open the UI through an SSH local forward. For example, from the browser machine, forward the default daemon UI port with `ssh -N -L 127.0.0.1:8488:127.0.0.1:8488 user@server.local`, then open `http://127.0.0.1:8488/`, select your project, and start sign-in there. Substitute your actual UI port if it differs. Only forward the UI port for this workflow; paste the callback URL back into Refact. The form is intentionally unavailable on plain LAN HTTP.
+Use trusted HTTPS for recovery. If you use an SSH local forward instead, forward only the local UI port (daemon default `8488`), never the OAuth callback. **A loopback tunnel grants owner access.** Paste the callback only into your own sign-in form.
 
 ## Refact daemon
 
-The `refact daemon` control plane exposes `/daemon/v1/*` endpoints for IDEs, the browser GUI, and CLI frontends that attach to daemon-managed workers. If daemon auth is enabled, mutating control routes and project proxy routes require the `Bearer` token from `daemon.json`. `GET /daemon/v1/status` is intentionally public and read-only: clients may use it for liveness and version discovery before they have loaded local credentials, while authenticated clients still send Bearer when they have one.
+The daemon serves `/daemon/v1/*` and proxies `/p/<project>/v1/*` to the project worker. `GET /daemon/v1/status` is public and read-only. Keep the `Bearer` token in `daemon.json` private: it grants owner access.
+
+Managed workers serve their API only over loopback HTTPS. The daemon verifies worker certificates against the local CA. Workers verify the daemon the same way for callbacks, even if browser HTTPS is off. Workers ignore `server.yaml`. Only explicitly selected custom worker fixtures (`REFACT_DAEMON_WORKER_CMD`) retain the legacy HTTP transport.
+
+If you previously installed a separate worker build, reselect a compatible build with `refact update engine <version|local-build-path>`. Older selections lack verified HTTPS support and are refused rather than launched with HTTP.
+
+For MCP OAuth redirects without a configured callback URL, managed workers use a separate, ephemeral HTTP port on `127.0.0.1`. It serves only `GET /v1/mcp/oauth/callback`, not the worker API.
 
 ## Tests
 

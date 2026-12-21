@@ -253,6 +253,7 @@ pub async fn logout_gateway(config_path: &str) -> Result<bool, String> {
         binding.auth_epoch = uuid::Uuid::new_v4().to_string();
     }
     crate::integrations::mcp::mcp_auth::gateway_oauth::cancel_for_config(config_path).await;
+    crate::integrations::mcp::event_state::forget_oauth_flows_for_config(&owner, config_path);
     crate::integrations::mcp::mcp_auth::clear_tokens_from_config(config_path)
         .await
         .map_err(|_| "Cannot clear managed OAuth session".to_string())?;
@@ -282,16 +283,12 @@ pub async fn check_dispatch(_gcx: &Arc<GlobalContext>, config_path: &str) -> Res
     active_binding(config_path).await.map(|_| ())
 }
 
-pub async fn gateway_callback_url(
-    config_path: &str,
-    http_port: u16,
-) -> Result<Option<String>, String> {
-    let Some((_, provider)) = active_binding(config_path).await? else {
-        return Ok(None);
-    };
+pub(crate) async fn gateway_callback_override(config_path: &str) -> Result<Option<String>, String> {
+    let (_, provider) = active_binding(config_path)
+        .await?
+        .ok_or("Managed LiteLLM connection is no longer active")?;
     provider
-        .validated_callback_url(http_port)
-        .map(Some)
+        .validated_callback_override()
         .map_err(|failure| failure.message)
 }
 

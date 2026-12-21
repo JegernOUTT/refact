@@ -255,8 +255,9 @@ async fn forward_to_worker(
     worker: &WorkerInfo,
     payload: &WorkerHookFire,
 ) -> Result<Value, HookError> {
-    let url = format!("http://127.0.0.1:{}/v1/hooks/fire", worker.http_port);
-    let mut request = state.proxy_client.post(url).json(payload);
+    let transport = state.supervisor.worker_transport();
+    let url = format!("{}/v1/hooks/fire", transport.origin(worker.http_port));
+    let mut request = transport.proxy.post(url).json(payload);
     if let Some(token) = worker_forward_token(state) {
         request = request.bearer_auth(token);
     }

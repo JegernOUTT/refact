@@ -726,7 +726,23 @@ fn concerns_discovery_file(event: &notify::Event, discovery_path: &Path) -> bool
         .any(|path| name.is_some() && path.file_name() == name)
 }
 
+pub(super) const LOCAL_START: &str = "REFACT_DAEMON_LOCAL_START";
+
+pub(super) async fn start_local_daemon() -> Result<DaemonInfo, String> {
+    ensure_daemon_running_with_starter(Some(uuid::Uuid::new_v4().to_string()), |nonce| {
+        spawn_daemon(nonce, true)
+    })
+    .await
+}
+
 fn spawn_detached_daemon(nonce: Option<&str>) -> Result<Option<tokio::process::Child>, String> {
+    spawn_daemon(nonce, false)
+}
+
+fn spawn_daemon(
+    nonce: Option<&str>,
+    local_only: bool,
+) -> Result<Option<tokio::process::Child>, String> {
     let exe =
         std::env::current_exe().map_err(|error| format!("failed to find current exe: {error}"))?;
     let mut command = Command::new(exe);
@@ -735,6 +751,9 @@ fn spawn_detached_daemon(nonce: Option<&str>) -> Result<Option<tokio::process::C
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if local_only {
+        command.env(LOCAL_START, "1");
+    }
     if let Some(nonce) = nonce {
         command.env("REFACT_DAEMON_LAUNCH_NONCE", nonce);
     }

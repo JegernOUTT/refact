@@ -80,6 +80,12 @@ const daemonUrl = (path: string) =>
 describe("RefactDaemonPage", () => {
   beforeEach(() => {
     requests.length = 0;
+    server.use(
+      http.get(
+        "*/_refact/network",
+        () => new HttpResponse(null, { status: 404 }),
+      ),
+    );
     server.events.on("request:start", recordRequest);
   });
 
@@ -191,7 +197,11 @@ describe("RefactDaemonPage", () => {
       expect(request.credentials).toBe("same-origin");
       expect(request.headers.has("authorization")).toBe(false);
     }
-    expect(requests).toEqual([
+    const capabilityProbe = `GET ${window.location.origin}/_refact/network`;
+    expect(requests.filter((request) => request === capabilityProbe)).toEqual([
+      capabilityProbe,
+    ]);
+    expect(requests.filter((request) => request !== capabilityProbe)).toEqual([
       `GET ${daemonUrl("event-bus")}`,
       ...bus.controls.map(() => `POST ${daemonUrl("event-bus/control")}`),
     ]);

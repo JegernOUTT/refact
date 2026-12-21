@@ -24,6 +24,7 @@ import {
   useSaveSkillsSettingsMutation,
 } from "../../services/refact/skillsSettings";
 import { Button, FieldSwitch, Select, SettingItem } from "../../components/ui";
+import { NetworkAccess } from "./NetworkAccess";
 import { SettingsGroup, SettingsSection } from "./SettingsSection";
 import styles from "./GeneralSettingsSection.module.css";
 
@@ -142,6 +143,8 @@ export const GeneralSettingsSection: React.FC = () => {
           }
         />
       </SettingsGroup>
+
+      {config.host === "web" && config.engineServed && <NetworkAccess />}
 
       <SettingsGroup title="Project context">
         <SettingItem

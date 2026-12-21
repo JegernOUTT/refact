@@ -665,12 +665,8 @@ fn daemon_origin_candidates(
     port: u16,
     project_id: Option<&str>,
 ) -> GuiPublicOriginCandidates {
-    let mut candidates = state.config.https.candidates(state.listener_ip, port);
-    if !state.config.https.enabled {
-        candidates
-            .origins
-            .insert(0, format!("http://127.0.0.1:{port}"));
-    }
+    let active = state.network_settings();
+    let mut candidates = active.https.candidates(active.ip, port);
     if let Some(id) = project_id {
         let prefix = project_api_prefix(id);
         for origin in &mut candidates.origins {

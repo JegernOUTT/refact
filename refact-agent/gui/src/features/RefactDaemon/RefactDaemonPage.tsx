@@ -48,6 +48,7 @@ import {
 } from "../../services/refact/daemon";
 import { useBusConnection } from "../../services/refact/eventBus/store";
 import styles from "./RefactDaemonPage.module.css";
+import { DaemonSection } from "../DaemonDashboard/Settings/DaemonSection";
 import { RuntimeVersionsSummary } from "../RuntimeVersions/RuntimeVersions";
 
 const MINUTE_SECONDS = 60;
@@ -979,7 +980,7 @@ function RootDaemonPage({
             />
           </Surface>
 
-          <NetworkAccessCard />
+          <DaemonSection legacy={<NetworkAccessCard />} />
           <ActionsCard />
           <UpdatesCard
             version={status.version}

@@ -6,7 +6,6 @@ use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
-use axum::Extension;
 use hyper::Server;
 use mdns_sd::{ServiceDaemon, ServiceInfo};
 use serde::{Deserialize, Serialize};
@@ -125,8 +124,8 @@ struct MdnsRegistration {
     fullname: String,
 }
 
-impl MdnsRegistration {
-    fn shutdown(self) {
+impl Drop for MdnsRegistration {
+    fn drop(&mut self) {
         if let Err(error) = self.daemon.unregister(&self.fullname) {
             tracing::warn!(
                 "failed to unregister mDNS service {}: {}",
@@ -145,7 +144,7 @@ pub struct MdnsConfig {
     pub enabled: Option<bool>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct StandaloneConfig {
     bind: Option<IpAddr>,
@@ -156,7 +155,9 @@ struct StandaloneConfig {
 impl StandaloneConfig {
     async fn load(gcx: &GlobalContext) -> Result<Self, String> {
         if !is_standalone(&gcx.cmdline) {
-            return Ok(Self::default());
+            let mut disabled = Self::default();
+            disabled.https.enabled = false;
+            return Ok(disabled);
         }
         let path = gcx.config_dir.join("server.yaml");
         match tokio::fs::read_to_string(&path).await {
@@ -241,124 +242,230 @@ fn start_mdns_advertisement(
     })
 }
 
+struct StandaloneHost {
+    path: std::path::PathBuf,
+    app_id: String,
+    port: u16,
+    startup: StandaloneConfig,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedNetwork {
+    startup: StandaloneConfig,
+    enabled: bool,
+    ip: IpAddr,
+    mdns: bool,
+}
+
+impl StandaloneHost {
+    async fn settings(&self) -> Result<https::NetworkSettings, String> {
+        let mut https = self.startup.https;
+        let mut ip = self.startup.bind.unwrap_or(Ipv4Addr::LOCALHOST.into());
+        let mut mdns = self.startup.mdns.enabled;
+        match tokio::fs::read(&self.path).await {
+            Ok(data) => {
+                let saved: SavedNetwork = serde_yaml::from_slice(&data)
+                    .map_err(|e| format!("parse {}: {e}", self.path.display()))?;
+                if saved.startup == self.startup {
+                    https.enabled = saved.enabled;
+                    ip = saved.ip;
+                    mdns = Some(saved.mdns);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(format!("read {}: {e}", self.path.display())),
+        }
+        Ok(https::NetworkSettings::new(https, ip, mdns))
+    }
+}
+
+impl https::NetworkHost for StandaloneHost {
+    type Advertisement = MdnsRegistration;
+    fn validate(&self, next: https::NetworkSettings) -> Result<(), String> {
+        next.https.validate_bind(next.ip)
+    }
+    fn advertise(&self, next: https::NetworkSettings) -> Option<MdnsRegistration> {
+        start_mdns_advertisement(next.https, self.port, self.app_id.clone())
+    }
+    async fn save(&self, next: https::NetworkSettings) -> Result<(), String> {
+        let path = self.path.clone();
+        let saved = SavedNetwork {
+            startup: self.startup.clone(),
+            enabled: next.https.enabled,
+            ip: next.ip,
+            mdns: next.mdns,
+        };
+        let yaml = serde_yaml::to_string(&saved).map_err(|e| e.to_string())?;
+        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            let mut temp = tempfile::NamedTempFile::new_in(
+                path.parent().expect("network settings directory"),
+            )?;
+            temp.write_all(yaml.as_bytes())?;
+            temp.as_file().sync_all()?;
+            temp.persist(path)?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("network settings task: {e}"))?
+        .map_err(|e| format!("save network settings: {e}"))
+    }
+    fn pairing_dir(&self, dir: &std::path::Path) -> std::path::PathBuf {
+        let parent = self.path.parent().expect("network settings directory");
+        if parent == dir {
+            dir.join("tls")
+        } else {
+            parent.to_owned()
+        }
+    }
+    async fn published(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+fn standalone_scope(gcx: &GlobalContext) -> String {
+    use crate::host::lock::{workspace_lease_key, normalize_workspace_roots};
+    let roots = normalize_workspace_roots(
+        &gcx.cache_dir,
+        &[std::path::PathBuf::from(&gcx.cmdline.workspace_folder)],
+    );
+    if !gcx.cmdline.workspace_folder.is_empty() {
+        if let [root] = roots.as_slice() {
+            return format!("standalone-{}", workspace_lease_key(root));
+        }
+    }
+    format!("standalone-session-{}", uuid::Uuid::new_v4().simple())
+}
+
 pub(crate) fn start_server(
     gcx: Arc<GlobalContext>,
     ask_shutdown_receiver: std::sync::mpsc::Receiver<String>,
     foreground_workspace: bool,
 ) -> JoinHandle<Result<(), String>> {
-    let (port, is_inside_container, http_host) = {
-        (
-            gcx.cmdline.http_port,
-            gcx.cmdline.inside_container,
-            gcx.cmdline.http_host.clone(),
-        )
-    };
-    let app_searchable_id = gcx.app_searchable_id.lock().unwrap().clone();
     tokio::spawn(async move {
-        let mut config = StandaloneConfig::load(&gcx).await?;
-        let requested = resolve_http_bind_addr(http_host.as_deref(), is_inside_container, port)?;
-        let mut public_ip = requested.ip();
-        if config.https.enabled && http_host.is_none() {
-            public_ip = config.bind.unwrap_or(public_ip);
-        }
-        let addr = SocketAddr::new(config.https.http_ip(public_ip), port);
-        if !addr.ip().is_loopback() {
-            tracing::warn!(
-                "HTTP server is listening on non-loopback address {}; local Refact APIs are reachable from the network if firewall rules allow it",
-                addr
-            );
-        }
-        let builder = Server::try_bind(&addr).map_err(|e| {
-            let _ = write!(std::io::stderr(), "PORT_BUSY {}\n", e);
-            format!("port busy, address {}: {}", addr, e)
-        });
-        match builder {
-            Ok(builder) => {
-                let addr = builder.local_addr();
-                let port = addr.port();
-                info!("HTTP server listening on {}", addr);
-                let app_state = crate::app_state::AppState::from_gcx(gcx.clone()).await;
-                let tls = config
-                    .https
-                    .bind(public_ip, &gcx.config_dir, Some(app_state.clone()))
-                    .await?;
-                let mdns = if is_standalone(&gcx.cmdline)
-                    && config.mdns.enabled.unwrap_or(true)
-                    && (!config.https.enabled || !public_ip.is_loopback())
-                {
-                    start_mdns_advertisement(config.https, port, app_searchable_id)
+        use futures::FutureExt;
+        let port = gcx.cmdline.http_port;
+        let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
+        let router = make_refact_http_server(app.clone());
+        let (stop_listener, listener_stopped) = tokio::sync::oneshot::channel();
+        let stop = async move {
+            let _ = listener_stopped.await;
+        };
+        let server = if gcx.cmdline.daemon_endpoint.starts_with("https://") {
+            let worker = https::worker::prepare(app, router, port).await?;
+            worker.serve(stop).boxed()
+        } else {
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+            let builder = Server::try_bind(&addr).map_err(|e| {
+                let _ = writeln!(std::io::stderr(), "PORT_BUSY {}", e);
+                format!("port busy, address {addr}: {e}")
+            })?;
+            let addr = builder.local_addr();
+            let port = addr.port();
+            info!("Local HTTP server listening on {addr}");
+            if is_standalone(&gcx.cmdline) {
+                let mut startup = StandaloneConfig::load(&gcx).await?;
+                if let Some(host) = gcx.cmdline.http_host.as_deref() {
+                    startup.bind = Some(resolve_http_bind_addr(Some(host), false, port)?.ip());
+                }
+                let scope = standalone_scope(&gcx);
+                let session_dir = if scope.starts_with("standalone-session-") {
+                    Some(
+                        tempfile::Builder::new()
+                            .prefix("network-")
+                            .tempdir_in(&gcx.config_dir)
+                            .map_err(|e| format!("create session directory: {e}"))?,
+                    )
                 } else {
                     None
                 };
-                let gui_origins = config.https.candidates(public_ip, port);
-                let router = make_refact_http_server(app_state).layer(Extension(gui_origins));
+                let storage = session_dir
+                    .as_ref()
+                    .map_or(gcx.config_dir.as_path(), |dir| dir.path());
+                let host = StandaloneHost {
+                    startup,
+                    path: storage.join(format!("network-{scope}.yaml")),
+                    port,
+                    app_id: gcx.app_searchable_id.lock().unwrap().clone(),
+                };
+                let settings = host.settings().await?;
+                let live = https::NetworkServer::bind(
+                    host,
+                    settings,
+                    port,
+                    &gcx.config_dir,
+                    Some(app),
+                    &scope,
+                    router,
+                )
+                .await?;
+                let active = live.network().settings();
+                let leases = gcx.workspace_leases.clone();
+                tokio::task::spawn_blocking(move || leases.lock().unwrap().publish_http_port(port))
+                    .await
+                    .map_err(|e| format!("publish network control port task: {e}"))?
+                    .map_err(|e| format!("publish network control port: {e}"))?;
                 if foreground_workspace {
                     println!("Refact is running in the foreground. Press Ctrl-C to stop.");
-                    if config.https.enabled {
-                        println!("UI: {}/", config.https.browser_origin(public_ip, port));
-                        println!(
-                            "Owner: refact (password file: {})",
-                            gcx.config_dir.join("tls/owner-password").display()
-                        );
+                    println!("Local UI: http://{addr}/");
+                    if active.https.enabled {
+                        println!("UI: {}/", active.https.browser_origin(active.ip, port));
                         println!("Local CA: http://{addr}/refact-ca.crt");
-                    } else {
-                        println!("UI: http://{addr}/");
                     }
                     std::io::stdout()
                         .flush()
-                        .map_err(|error| format!("print UI address: {error}"))?;
+                        .map_err(|e| format!("print UI address: {e}"))?;
                 }
-                gcx.http_listening.send_replace(true);
-                let gcx_for_shutdown = gcx.clone();
-                let (stop_listener, listener_stopped) = tokio::sync::oneshot::channel();
-                let shutdown =
-                    tokio::spawn(async move {
-                        crate::global_context::block_until_signal(
-                            ask_shutdown_receiver,
-                            &gcx_for_shutdown,
-                        )
-                        .await;
-                        gcx_for_shutdown.client_state.close();
-                        gcx_for_shutdown.event_bus.close();
-                        gcx_for_shutdown.http_listening.send_replace(false);
-                        gcx_for_shutdown.chat_sessions.1.activity.close();
-                        let _ = stop_listener.send(());
-                        if let Some(mdns) = mdns {
-                            mdns.shutdown();
-                        }
-                        let app = crate::app_state::AppState::from_gcx(gcx_for_shutdown).await;
-                        app.runtime
-                            .tool_jobs
-                            .scopes
-                            .begin_shutdown_requested("signal");
-                        crate::chat::close_all_chat_sessions(app.clone()).await.map_err(|error| {
-                        format!("graceful shutdown could not confirm tool effects stopped: {error}")
-                    })?;
-                        crate::chat::trajectories::flush_all_trajectories(app)
-                            .await
-                            .map_err(|errors| {
-                                format!(
-                                    "graceful shutdown trajectory flush failed: {}",
-                                    errors.join("; ")
-                                )
-                            })
-                    });
-                let resp = https::serve(builder, tls, router, async move {
-                    let _ = listener_stopped.await;
-                })
-                .await;
-                if let Err(e) = resp {
-                    error!("server error: {}", e);
-                    shutdown.abort();
-                    let _ = shutdown.await;
-                    return Err(e);
+                async move {
+                    let _session_dir = session_dir;
+                    live.serve(builder, stop).await
                 }
-                shutdown
-                    .await
-                    .map_err(|error| format!("shutdown worker failed: {error}"))??;
+                .boxed()
+            } else {
+                builder
+                    .serve(router.into_make_service_with_connect_info::<SocketAddr>())
+                    .with_graceful_shutdown(stop)
+                    .map(|r| r.map_err(|e| format!("worker server: {e}")))
+                    .boxed()
             }
-            Err(e) => return Err(e),
+        };
+        gcx.http_listening.send_replace(true);
+        let gcx_for_shutdown = gcx.clone();
+        let shutdown = tokio::spawn(async move {
+            crate::global_context::block_until_signal(ask_shutdown_receiver, &gcx_for_shutdown)
+                .await;
+            gcx_for_shutdown.client_state.close();
+            gcx_for_shutdown.event_bus.close();
+            gcx_for_shutdown.http_listening.send_replace(false);
+            gcx_for_shutdown.chat_sessions.1.activity.close();
+            let _ = stop_listener.send(());
+            let app = crate::app_state::AppState::from_gcx(gcx_for_shutdown).await;
+            app.runtime
+                .tool_jobs
+                .scopes
+                .begin_shutdown_requested("signal");
+            crate::chat::close_all_chat_sessions(app.clone())
+                .await
+                .map_err(|error| {
+                    format!("graceful shutdown could not confirm tool effects stopped: {error}")
+                })?;
+            crate::chat::trajectories::flush_all_trajectories(app)
+                .await
+                .map_err(|errors| {
+                    format!(
+                        "graceful shutdown trajectory flush failed: {}",
+                        errors.join("; ")
+                    )
+                })
+        });
+        if let Err(e) = server.await {
+            error!("server error: {e}");
+            shutdown.abort();
+            let _ = shutdown.await;
+            return Err(e);
         }
-        Ok(())
+        shutdown
+            .await
+            .map_err(|e| format!("shutdown worker failed: {e}"))?
     })
 }

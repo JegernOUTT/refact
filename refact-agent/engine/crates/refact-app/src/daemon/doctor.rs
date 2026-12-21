@@ -82,7 +82,7 @@ async fn doctor_report_with_cache_root(
         Box::pin(timed_check(
             "lan_without_auth",
             CHECK_TIMEOUT,
-            ready(lan_without_auth_check(&state.config)),
+            ready(lan_without_auth_check(&state.effective_config())),
         )),
         Box::pin(timed_check(
             "binary_path",
@@ -360,15 +360,17 @@ fn lan_without_auth_check(config: &DaemonConfig) -> Option<Finding> {
         .parse::<IpAddr>()
         .map(|ip| !ip.is_loopback())
         .unwrap_or(false);
-    (lan_enabled && !config.auth.enabled).then(|| {
-        finding(
-            "lan_without_auth",
-            FindingSeverity::Critical,
-            "LAN access is enabled without authentication",
-            Some(format!("Daemon bind address: {}", config.bind)),
-            Some("open_settings".to_string()),
-        )
-    })
+    (lan_enabled && !config.auth.enabled && !(config.https.enabled && config.paired_lan)).then(
+        || {
+            finding(
+                "lan_without_auth",
+                FindingSeverity::Critical,
+                "LAN access is enabled without authentication",
+                Some(format!("Daemon bind address: {}", config.bind)),
+                Some("open_settings".to_string()),
+            )
+        },
+    )
 }
 
 async fn binary_path_check() -> Option<Finding> {
@@ -429,6 +431,11 @@ mod tests {
             ..Default::default()
         };
         let finding = lan_without_auth_check(&config).unwrap();
+        let mut paired = config.clone();
+        paired.paired_lan = true;
+        assert!(lan_without_auth_check(&paired).is_none());
+        paired.https.enabled = false;
+        assert!(lan_without_auth_check(&paired).is_some());
         assert_eq!(finding.severity, FindingSeverity::Critical);
         assert_eq!(finding.fix_action.as_deref(), Some("open_settings"));
     }

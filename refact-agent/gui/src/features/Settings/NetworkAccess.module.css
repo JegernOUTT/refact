@@ -1,0 +1,109 @@
+.panel,
+.request,
+.link {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  gap: var(--rf-row-gap);
+}
+
+.panel {
+  padding: var(--rf-panel-pad);
+  overflow-wrap: anywhere;
+  font: var(--rf-weight-regular) var(--rf-text-2) / var(--rf-line-2)
+    var(--rf-font-ui);
+}
+
+.row,
+.header,
+.invitation {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--rf-space-2);
+}
+
+.header {
+  justify-content: space-between;
+}
+
+.header > *,
+.row > * {
+  min-width: 0;
+}
+
+.row > a[href]:not([download]),
+.note a {
+  color: var(--rf-color-accent);
+}
+
+.note,
+.header {
+  margin: 0;
+  color: var(--rf-color-muted);
+  font: var(--rf-weight-regular) var(--rf-text-1) / var(--rf-line-1)
+    var(--rf-font-ui);
+}
+
+.header strong {
+  color: var(--rf-color-fg);
+}
+
+.fingerprint,
+.code {
+  font: var(--rf-weight-medium) var(--rf-text-2) / var(--rf-line-2)
+    var(--rf-font-mono);
+  user-select: all;
+}
+
+.code {
+  color: var(--rf-color-fg);
+  font: var(--rf-weight-bold) var(--rf-text-5) / var(--rf-line-5)
+    var(--rf-font-mono);
+}
+
+.request,
+.invitation {
+  padding: var(--rf-panel-pad);
+  border: var(--rf-hairline) solid var(--rf-border);
+  border-radius: var(--rf-radius-ctl);
+}
+
+.invitation {
+  gap: var(--rf-space-4);
+}
+
+.invitation [role="img"] {
+  width: calc(var(--rf-control-h-lg) * 5);
+}
+
+.link {
+  flex: 1 1 var(--rf-settings-copy-min);
+}
+
+.link input {
+  width: 100%;
+  min-width: 0;
+  height: var(--rf-control-h);
+  padding: 0 var(--rf-space-2);
+  border: var(--rf-hairline) solid var(--rf-border);
+  border-radius: var(--rf-radius-ctl);
+  background: var(--rf-surface-1);
+  color: var(--rf-color-fg);
+  font: var(--rf-weight-medium) var(--rf-text-1) / var(--rf-line-1)
+    var(--rf-font-mono);
+}
+
+.confirm {
+  display: flex;
+  align-items: center;
+  gap: var(--rf-space-2);
+  min-height: var(--rf-control-h);
+  cursor: pointer;
+}
+
+.confirm input {
+  margin: 0;
+  accent-color: var(--rf-color-accent);
+}

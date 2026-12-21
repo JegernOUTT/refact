@@ -21,6 +21,8 @@ use crate::daemon::runtime_coordinator::{RevisionRequest, SelectRequest, StageKe
 
 mod accounts;
 pub use accounts::AccountCommand;
+mod https;
+pub use https::HttpsCommand;
 #[cfg(target_os = "linux")]
 mod uninstall;
 
@@ -43,6 +45,10 @@ const API_PATH_SEGMENT: &AsciiSet = &CONTROLS
 pub enum CliCommand {
     Accounts {
         command: AccountCommand,
+        json: bool,
+    },
+    Https {
+        command: HttpsCommand,
         json: bool,
     },
     Runtime {
@@ -204,6 +210,9 @@ impl CliOptions {
             | CliCommand::Accounts {
                 json, ..
             }
+            | CliCommand::Https {
+                json, ..
+            }
             | CliCommand::UpdateCheck {
                 json, ..
             } => *json,
@@ -336,7 +345,7 @@ pub fn parse_cli_args(args: &[std::ffi::OsString]) -> Result<CliOptions, String>
         },
         "--set-host" => {
             let json = take_flag(&mut args, "--json")?;
-            let host = take_one(&mut args, "HTTP bind address")?
+            let host = take_one(&mut args, "HTTPS bind address")?
                 .parse()
                 .map_err(|_| "--set-host requires an IPv4 or IPv6 address")?;
             CliOptions {
@@ -352,6 +361,7 @@ pub fn parse_cli_args(args: &[std::ffi::OsString]) -> Result<CliOptions, String>
             },
         },
         "users" | "multi-user" => return accounts::parse(&subcommand, &args),
+        "https" => return https::parse(&args),
         "cron" => parse_cron(&mut args)?,
         "runtime" => parse_runtime(&mut args)?,
         "update" => parse_update_check(&mut args)?,
@@ -856,6 +866,10 @@ async fn run_inner(options: CliOptions, out: &mut dyn Write) -> Result<i32, CliE
             command,
             json,
         } => accounts::run(command, json, out).await,
+        CliCommand::Https {
+            command,
+            json,
+        } => https::run(command, json, out).await,
         CliCommand::UpdateEngine {
             source,
         } => run_engine_update(source, out).await,
@@ -2737,15 +2751,16 @@ pub fn runtime_help_text() -> &'static str {
 }
 
 pub fn usage_text() -> &'static str {
-    "refact <SUBCOMMAND> [OPTIONS]\n\nSUBCOMMANDS:\n    --background [--json]\n    --status [--json]\n    --set-host=<IP> [--json]\n    ps [--json]\n    users <list|reset-password <name> --password-stdin|remove <name>> [--json]\n    multi-user <on|off|status> [--json]\n    projects [--json] [open <path>|pin <id|path>|unpin <id|path>|forget <id|path>|prune [--apply]]\n    cron [--json] <list|add|run|rm|pause|resume> [--project <id|path>]\n    restart [--json] (--daemon|<id|path>)\n    stop [--json] (--daemon|<id|path>)\n    logs [--json] [-f] [--daemon|<id|path>]\n    events [--json] [-f] [--kind <kind>]\n    status [--json]\n    doctor [--json]\n    version [--json]\n    runtime <status|select|resolve|stage|plan> [--json]"
+    "refact <SUBCOMMAND> [OPTIONS]\n\nSUBCOMMANDS:\n    --background [--json]\n    --status [--json]\n    --set-host=<IP> [--json]\n    ps [--json]\n    https <status|enable|disable|pair|approve|reject|revoke> [--daemon|--port <N>] [--json]\n    users <list|reset-password <name> --password-stdin|remove <name>> [--json]\n    multi-user <on|off|status> [--json]\n    projects [--json] [open <path>|pin <id|path>|unpin <id|path>|forget <id|path>|prune [--apply]]\n    cron [--json] <list|add|run|rm|pause|resume> [--project <id|path>]\n    restart [--json] (--daemon|<id|path>)\n    stop [--json] (--daemon|<id|path>)\n    logs [--json] [-f] [--daemon|<id|path>]\n    events [--json] [-f] [--kind <kind>]\n    status [--json]\n    doctor [--json]\n    version [--json]\n    runtime <status|select|resolve|stage|plan> [--json]"
 }
 
 pub fn subcommand_usage_text(subcommand: &str) -> Option<&'static str> {
     match subcommand {
         "--background" => Some("refact --background [--json]\n\nStart the current folder under the daemon and print its project UI URL."),
-        "--set-host" => Some("refact --set-host=<IP> [--json]\n\nChange the daemon HTTP bind and reopen its active project workers. LAN access requires daemon authentication."),
+        "--set-host" => Some("refact --set-host=<IP> [--json]\n\nChange the daemon HTTPS bind and reopen its active project workers. For live access and pairing use `refact https enable`."),
         "users" => Some(accounts::USERS_HELP),
         "multi-user" => Some(accounts::MODE_HELP),
+        "https" => Some(https::HELP),
         "runtime" => Some(runtime_help_text()),
         "update" => Some("refact update engine <version|local-build-path>\nrefact update <daemon|engine|all> <version|local-build-path> --check [--json]\n\nEngine installation uses the running local daemon and requires interactive approval and stopped project workers. With --check, only report candidate metadata; no executable is downloaded or installed."),
         "ps" => Some("refact ps [--json]\n\nList daemon workers."),
@@ -3966,6 +3981,88 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("failed to read daemon.json"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(daemon)]
+    async fn https_daemon_status_is_passive_and_wrong_runtime_is_not_modified() {
+        use axum::http::HeaderMap;
+        use std::sync::{Arc, Mutex};
+
+        async fn invoke(action: &str, code: i32) -> Value {
+            let args = ["https", action, "--daemon", "--json"].map(std::ffi::OsString::from);
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let options = parse_cli_args(&args).unwrap();
+            assert_eq!(run_with_io(options, &mut out, &mut err).await, code);
+            assert!(err.is_empty());
+            serde_json::from_slice(&out).unwrap()
+        }
+
+        let cache = tempfile::tempdir().unwrap();
+        let config = tempfile::tempdir().unwrap();
+        let _guard = EnvGuard::set_basic(cache.path(), config.path());
+        let discovery = crate::daemon::paths::daemon_json_path();
+        assert_eq!(
+            invoke("status", 1).await["error"],
+            "daemon not running: daemon.json not found"
+        );
+        assert!(!discovery.exists());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        crate::daemon::state::write_daemon_info_atomic(&discovery, &daemon_info(port))
+            .await
+            .unwrap();
+        let status = json!({
+            "kind": "daemon", "enabled": false, "remote": false, "mdns": false,
+            "local_url": format!("http://127.0.0.1:{port}"), "url": null, "ca_url": null,
+            "fingerprint": null, "expires_at_ms": null, "devices": [], "pending": []
+        });
+        let reply = Arc::new(Mutex::new(status.clone()));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let observed = requests.clone();
+        let data = reply.clone();
+        let app = axum::Router::new().route(
+            "/_refact/network",
+            axum::routing::any(move |method: axum::http::Method, headers: HeaderMap| {
+                observed.lock().unwrap().push((method, headers));
+                let body = data.lock().unwrap().clone();
+                async move { axum::Json(body) }
+            }),
+        );
+        let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+            axum::Server::from_tcp(listener.into_std().unwrap())
+                .unwrap()
+                .serve(app.into_make_service()),
+        ));
+        assert_eq!(invoke("status", 0).await, status);
+        assert!(invoke("pair", 1).await["error"]
+            .as_str()
+            .unwrap()
+            .contains("LAN HTTPS"));
+        reply.lock().unwrap()["kind"] = json!("standalone");
+        assert_eq!(
+            invoke("enable", 1).await["error"],
+            "unexpected Refact runtime or local control URL"
+        );
+        reply.lock().unwrap()["kind"] = json!("daemon");
+        reply.lock().unwrap()["local_url"] = json!("http://example.invalid:80");
+        assert_eq!(
+            invoke("disable", 1).await["error"],
+            "unexpected Refact runtime or local control URL"
+        );
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        for (method, headers) in requests.iter() {
+            assert_eq!(method, &axum::http::Method::GET);
+            assert_eq!(
+                headers["host"].to_str().unwrap(),
+                format!("127.0.0.1:{port}")
+            );
+            assert!(!headers.contains_key("authorization"));
+            assert!(!headers.contains_key("cookie"));
+        }
     }
 
     #[tokio::test]

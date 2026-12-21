@@ -21,7 +21,7 @@ const PASSWORD: &str = "owner-password";
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-fn private_file(path: &Path) -> io::Result<bool> {
+pub(super) fn private_file(path: &Path) -> io::Result<bool> {
     let metadata = match path.symlink_metadata() {
         Ok(metadata) => metadata,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -88,11 +88,14 @@ fn create_ca(dir: &Path) -> Result<()> {
     write_new(dir, CA, cert.der())
 }
 
-pub(super) fn load(
-    dir: &Path,
-    hostname: &str,
-    standalone: bool,
-) -> Result<(TlsAcceptor, Bytes, Option<Arc<str>>)> {
+pub(super) struct Material {
+    pub acceptor: TlsAcceptor,
+    pub ca: Bytes,
+    pub password: Option<Arc<str>>,
+    pub expires_at_ms: u64,
+}
+
+pub(super) fn load(dir: &Path, hostname: &str, standalone: bool) -> Result<Material> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
@@ -141,6 +144,7 @@ pub(super) fn load(
     leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     leaf.use_authority_key_identifier_extension = true;
     let server_key = KeyPair::generate()?;
+    let expires_at_ms = u64::try_from(leaf.not_after.unix_timestamp())? * 1000;
     let cert = leaf.signed_by(&server_key, &issuer)?;
     let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
@@ -178,9 +182,10 @@ pub(super) fn load(
         dir.join(CA).display(),
         hex::encode(Sha256::digest(&der))
     );
-    Ok((
-        TlsAcceptor::from(Arc::new(config)),
-        Bytes::from(der),
+    Ok(Material {
+        acceptor: TlsAcceptor::from(Arc::new(config)),
+        ca: Bytes::from(der),
         password,
-    ))
+        expires_at_ms,
+    })
 }

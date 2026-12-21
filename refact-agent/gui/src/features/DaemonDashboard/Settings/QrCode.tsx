@@ -5,9 +5,10 @@ import styles from "./SettingsPage.module.css";
 
 export type QrCodeProps = {
   url: string;
+  label?: string;
 };
 
-export function QrCode({ url }: QrCodeProps) {
+export function QrCode({ url, label }: QrCodeProps) {
   const [svg, setSvg] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
 
@@ -21,7 +22,6 @@ export function QrCode({ url }: QrCodeProps) {
         qrcode.toString(url, {
           type: "svg",
           errorCorrectionLevel: "M",
-          margin: 1,
         }),
       )
       .then((nextSvg) => {
@@ -46,7 +46,7 @@ export function QrCode({ url }: QrCodeProps) {
 
   return (
     <div
-      aria-label={`QR code for ${url}`}
+      aria-label={label ?? `QR code for ${url}`}
       className={styles.qrCode}
       dangerouslySetInnerHTML={{ __html: svg }}
       role="img"

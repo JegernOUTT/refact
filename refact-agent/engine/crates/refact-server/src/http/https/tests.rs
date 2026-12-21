@@ -1,4 +1,6 @@
 use std::fs;
+use hyper::Server;
+use axum::middleware;
 use std::net::Ipv4Addr;
 
 use refact_chat_api::versioned_settings::{SettingsIncarnation, SettingsRevision};
@@ -12,9 +14,22 @@ use crate::http::{routers::make_refact_http_server, StandaloneConfig};
 const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
 #[tokio::test]
-async fn opt_in_is_strict_and_managed_workers_ignore_server_yaml() {
+async fn https_is_automatic_unless_disabled_and_managed_workers_ignore_server_yaml() {
     let mut gcx = crate::global_context::tests::make_test_gcx().await;
     let path = gcx.config_dir.join("server.yaml");
+    Arc::get_mut(&mut gcx)
+        .unwrap()
+        .cmdline
+        .workspace_folder
+        .clear();
+    assert_ne!(
+        crate::http::standalone_scope(&gcx),
+        crate::http::standalone_scope(&gcx)
+    );
+    let initial = StandaloneConfig::load(&gcx).await.unwrap();
+    assert!(initial.https.enabled);
+    assert_eq!(initial.https.port, 0);
+    fs::write(&path, "https: {enabled: false}").unwrap();
     let mut default = StandaloneConfig::load(&gcx).await.unwrap();
     assert!(default
         .https
@@ -25,14 +40,17 @@ async fn opt_in_is_strict_and_managed_workers_ignore_server_yaml() {
     assert!(!gcx.config_dir.join("tls").exists());
     fs::write(
         &path,
-        "mdns: {enabled: true}\nhttps: {enabled: true, certificate: auto}\n",
+        "mdns: {enabled: true}\nhttps: {enabled: true, port: 8443, certificate: auto}\n",
     )
     .unwrap();
     let mut config = StandaloneConfig::load(&gcx).await.unwrap();
     assert_eq!(config.mdns.enabled, Some(true));
     assert_eq!(config.https.public_port(8001), 8443);
     let lan = IpAddr::from([0, 0, 0, 0]);
-    assert_eq!(config.https.http_ip(lan), LOCAL);
+    assert_eq!(
+        NetworkSettings::new(default.https, lan, Some(true)).ip,
+        LOCAL
+    );
     assert_eq!(
         config.https.candidates(lan, 8001).origins,
         [format!("https://{}:8443", local_mdns_browser_host())]
@@ -71,6 +89,7 @@ fn standalone_mdns_reports_the_browser_transport_and_port() {
     ] {
         let config = HttpsConfig {
             enabled,
+            port: 8443,
             ..Default::default()
         };
         let record = crate::http::mdns_service_info(config, 8001, "fixture".into()).unwrap();
@@ -86,8 +105,16 @@ fn standalone_mdns_reports_the_browser_transport_and_port() {
 fn ca_survives_renames_and_damaged_storage_never_rotates_trust_silently() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path().join("tls");
-    let (_, first, password) = certificate::load(&dir, "first.local", true).unwrap();
-    let (_, second, again) = certificate::load(&dir, "renamed.local", true).unwrap();
+    let certificate::Material {
+        ca: first,
+        password,
+        ..
+    } = certificate::load(&dir, "first.local", true).unwrap();
+    let certificate::Material {
+        ca: second,
+        password: again,
+        ..
+    } = certificate::load(&dir, "renamed.local", true).unwrap();
     assert_eq!(first, second);
     assert!(password.is_some() && password == again);
     #[cfg(unix)]
@@ -108,6 +135,176 @@ fn ca_survives_renames_and_damaged_storage_never_rotates_trust_silently() {
 }
 
 #[tokio::test]
+async fn renewal_keeps_ca_and_listener_and_fails_closed_on_changed_trust() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut listener = Listener::internal(0, temp.path()).await.unwrap();
+    let addr = listener.local_addr();
+    let now = crate::host::clock::now_ms();
+    let ca = listener.ca.clone();
+    let old = listener.acceptor.clone();
+    listener.renew(now).await.unwrap();
+    assert!(Arc::ptr_eq(old.config(), listener.acceptor.config()));
+    listener.expires_at_ms = now + 1000;
+    listener.renew(now).await.unwrap();
+    assert!(!Arc::ptr_eq(old.config(), listener.acceptor.config()));
+    assert!(listener.expires_at_ms > now + 90 * 86400 * 1000);
+    assert_eq!(listener.ca, ca);
+    assert_eq!(listener.local_addr(), addr);
+    let replacement = Listener::internal(0, &temp.path().join("other"))
+        .await
+        .unwrap();
+    listener.dir = replacement.dir;
+    listener.expires_at_ms = now;
+    assert!(listener.renew(now).await.is_err());
+    assert_eq!(listener.ca, ca);
+}
+
+#[tokio::test]
+async fn network_requires_a_direct_local_owner_and_keeps_control_during_tls_changes() {
+    use serde_json::Value;
+    let temp = tempfile::tempdir().unwrap();
+    let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+        temp.path().join("cache"),
+        temp.path().join("config"),
+    )
+    .await;
+    let app = AppState::from_gcx(gcx.clone()).await;
+    let http = Server::try_bind(&SocketAddr::new(LOCAL, 0)).unwrap();
+    let local = format!("http://{}", http.local_addr());
+    let port = http.local_addr().port();
+    let host = || crate::http::StandaloneHost {
+        path: gcx.config_dir.join("network-test.yaml"),
+        app_id: "test".into(),
+        port,
+        startup: StandaloneConfig::default(),
+    };
+    let router = make_refact_http_server(app.clone());
+    let live = NetworkServer::bind(
+        host(),
+        host().settings().await.unwrap(),
+        port,
+        &gcx.config_dir,
+        Some(app),
+        "local-test",
+        router,
+    )
+    .await
+    .unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server = AbortOnDropHandle::new(tokio::spawn(
+        live.serve(http, async move { stopped.await.unwrap() }),
+    ));
+    let url = format!("{local}/_refact/network");
+    let ca = fs::read(gcx.config_dir.join("tls/ca.der")).unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .tls_certs_only([reqwest::Certificate::from_der(&ca).unwrap()])
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let get = || client.get(&url);
+    let response = get().send().await.unwrap();
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert!(!response
+        .headers()
+        .contains_key("access-control-allow-origin"));
+    let initial = response.json::<Value>().await.unwrap();
+    assert_eq!(initial["kind"], "standalone");
+    assert_eq!(initial["local_url"], local);
+    assert_eq!(initial["enabled"], true);
+    assert_eq!(initial["remote"], false);
+    assert_eq!(initial["mdns"], false);
+    assert_eq!(
+        initial["fingerprint"],
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&ca))
+    );
+    let tls = initial["url"].as_str().unwrap();
+    let secure = format!("{tls}/_refact/network");
+    assert_eq!(client.get(&secure).send().await.unwrap().status(), 200);
+    let post = || client.post(&url).header("x-refact-network", "1");
+    let configure =
+        |enabled| json!({"action":"configure","enabled":enabled,"remote":false,"mdns":false});
+    for bad in [
+        get().header("host", "evil.invalid"),
+        get().header("host", "127.0.0.1:0"),
+        get().header("origin", tls),
+        get().header("via", "proxy"),
+        get().header("x-forwarded-for", "127.0.0.1"),
+        get().header("x-refact-worker-forward", "forged"),
+        get().header("sec-fetch-site", "cross-site"),
+        client.post(&url).json(&configure(false)),
+        post()
+            .header("origin", "http://example.org")
+            .json(&configure(false)),
+        post()
+            .header("sec-fetch-site", "same-origin")
+            .json(&configure(false)),
+    ] {
+        assert_eq!(bad.send().await.unwrap().status(), 403);
+    }
+    for body in [
+        json!({"action":"pair"}),
+        json!({"action":"discovery","mdns":false}),
+        json!({"action":"discovery","mdns":true}),
+        json!({"action":"configure","enabled":false,"remote":true,"mdns":true}),
+        json!({"action":"pair","name":"forged"}),
+        json!({"action":"approve","id":"x","code":"0".repeat(1024)}),
+    ] {
+        assert_eq!(post().json(&body).send().await.unwrap().status(), 400);
+    }
+    assert_eq!(
+        get().send().await.unwrap().json::<Value>().await.unwrap(),
+        initial
+    );
+    let changed = post()
+        .header("origin", &local)
+        .header("sec-fetch-site", "same-origin")
+        .json(&configure(false))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(changed["enabled"], false);
+    assert!(changed["url"].is_null() && changed["fingerprint"].is_null());
+    assert!(!host().settings().await.unwrap().https.enabled);
+    assert!(
+        tokio::net::TcpStream::connect(tls.strip_prefix("https://").unwrap())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        client
+            .get(initial["ca_url"].as_str().unwrap())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    let updated = post()
+        .json(&configure(true))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(updated["enabled"], true);
+    assert_eq!(updated["fingerprint"], initial["fingerprint"]);
+    let base = updated["url"].as_str().unwrap();
+    assert_eq!(client.get(base).send().await.unwrap().status(), 200);
+    assert!(host().settings().await.unwrap().https.enabled);
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 async fn standalone_tls_verifies_mdns_name_and_requires_owner_for_voice() {
     let temp = tempfile::tempdir().unwrap();
     let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
@@ -118,25 +315,35 @@ async fn standalone_tls_verifies_mdns_name_and_requires_owner_for_voice() {
     let app = AppState::from_gcx(gcx.clone()).await;
     let http = Server::try_bind(&SocketAddr::new(LOCAL, 0)).unwrap();
     let local = format!("http://{}", http.local_addr());
-    let mut config = HttpsConfig {
-        enabled: true,
-        port: 0,
-        ..Default::default()
+    let port = http.local_addr().port();
+    let host = crate::http::StandaloneHost {
+        path: gcx.config_dir.join("network-test.yaml"),
+        app_id: "test".into(),
+        port,
+        startup: StandaloneConfig::default(),
     };
-    let tls = config
-        .bind(LOCAL, &gcx.config_dir, Some(app.clone()))
-        .await
-        .unwrap();
+    let settings = host.settings().await.unwrap();
+    let router = make_refact_http_server(app.clone());
+    let live = NetworkServer::bind(
+        host,
+        settings,
+        port,
+        &gcx.config_dir,
+        Some(app),
+        "test",
+        router,
+    )
+    .await
+    .unwrap();
+    let config = live.network().settings().https;
     assert_eq!(config.port, 0);
-    let addr = tls.as_ref().unwrap().incoming.local_addr();
-    assert_eq!(config.public_port(http.local_addr().port()), addr.port());
-    let base = config.mdns_origin(http.local_addr().port());
-    let candidates = config.candidates(IpAddr::from([0, 0, 0, 0]), http.local_addr().port());
-    let router = make_refact_http_server(app).layer(Extension(candidates));
+    let addr = SocketAddr::new(LOCAL, config.public_port(port));
+    assert_ne!(addr.port(), 0);
+    let base = config.mdns_origin(port);
     let (stop, stopped) = tokio::sync::oneshot::channel();
-    let server = AbortOnDropHandle::new(tokio::spawn(serve(http, tls, router, async move {
-        stopped.await.unwrap()
-    })));
+    let server = AbortOnDropHandle::new(tokio::spawn(
+        live.serve(http, async move { stopped.await.unwrap() }),
+    ));
     let _stalled = tokio::net::TcpStream::connect(addr).await.unwrap();
     let client = || {
         reqwest::Client::builder()
@@ -181,7 +388,11 @@ async fn standalone_tls_verifies_mdns_name_and_requires_owner_for_voice() {
     let owner = |req: reqwest::RequestBuilder| req.basic_auth("refact", Some(&password));
     let index = owner(client.get(&base)).send().await.unwrap();
     assert_eq!(index.status(), 200);
-    assert!(index.text().await.unwrap().contains(&base));
+    assert!(index
+        .text()
+        .await
+        .unwrap()
+        .contains(&format!("https://{addr}")));
     assert_eq!(
         owner(client.get(format!("{base}/ca.key")))
             .send()

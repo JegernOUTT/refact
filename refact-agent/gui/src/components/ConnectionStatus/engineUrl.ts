@@ -17,6 +17,13 @@ function normalizeDisplayUrl(value: string): string {
   return value.replace(/\/+$/, "");
 }
 
+// Network status describes the host, not the project mounted on it. Keep only
+// the project prefix, never the current page's query, hash or deeper routes.
+export function projectBrowserUrl(address: string): string {
+  const mount = /^\/p\/[^/]+/.exec(window.location.pathname)?.[0] ?? "";
+  return new URL(address).origin + mount;
+}
+
 function isLocalhostUrl(value: string): boolean {
   try {
     const { hostname } = new URL(value);

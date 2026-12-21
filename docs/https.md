@@ -1,95 +1,134 @@
-# HTTPS and Voice on a trusted LAN
+# Connect to Refact over HTTPS
 
-HTTPS is opt-in. It gives browsers a secure context for microphone access without a
-reverse proxy or a browser security override. It does **not** sandbox Refact: an
-owner can run tools as the host user. Restrict access to trusted devices and use a
-firewall. Do not forward these ports to the Internet.
+`refact`, `refact-lsp --http-port 8001 --workspace-folder .` and `refact daemon` default to **local only**.
+They serve HTTPS on an automatically assigned port and keep a separate HTTP port on
+`127.0.0.1` for IDEs and local administration. In a second terminal in the project
+folder, run `refact https status` for both URLs. Open **Local HTTP** on the host.
 
-## 1. Choose one server
+**Upgrading?** Check `bind` and `--http-host` before starting. A standalone LAN bind opts into LAN
+HTTPS. A daemon LAN bind without credentials or multi-user mode remains local
+until you explicitly enable remote access.
 
-Merge these keys into **one** file, then restart that server. Do not overwrite other
-settings. `bind: 0.0.0.0` deliberately exposes the TLS listener on all IPv4 interfaces;
-keep `127.0.0.1` for a host-only trial. Enabling mDNS alone never enables LAN access.
+**Pair only your own trusted browsers.** Approval grants **full host-owner access**,
+including files and tools that can run commands as the host user. On the daemon it
+covers **all projects**. For other people, use [multi-user accounts](multiuser.md)
+instead. Restrict the port to a trusted LAN with your firewall. Never expose it to
+the Internet. Refact does not change firewall rules, DNS or system trust stores.
+
+## 1. Turn on LAN access on the host
+
+As the local owner, choose either method. Both enable LAN HTTPS and **mDNS discovery**
+without a restart and save the change. You can turn discovery off separately in Settings.
+
+- **Browser:** open **Settings → General → Network access** in the project, or
+  **Settings → Network access** on the daemon dashboard. Turn on **HTTPS**, then
+  **Remote access**.
+- **CLI:** run `refact https enable`. The CLI targets the standalone server in the
+  current folder, otherwise the daemon. Append `--daemon` or `--port 8001` to any
+  `refact https` command to select the daemon or a specific **local HTTP** port.
+  Only `enable` can start a missing daemon. For `refact-lsp` without an initial
+  workspace, specify `--port 8001` (or your actual port); live settings and
+  device grants for such sessions do not carry over after restart.
+
+Use **Copy HTTPS link** or **Show link QR code** for the ordinary browser address.
+It grants no access.
+Use the exact `.local` hostname and current port, not the LAN IP. If mDNS is off
+or unavailable, map that name to the host in trusted local DNS.
+
+## 2. Trust the host once per client
+
+1. On the host, choose **Download public CA** or use the local download URL from
+   `refact https status`. Transfer only the public certificate (`refact-ca.crt`,
+   also stored as `tls/ca.der`) over a trusted channel such as SSH.
+2. Before trusting it, compare its full SHA-256 fingerprint with the one shown on
+   the host (**Copy fingerprint**). Ignore colons and letter case. For a DER file:
+
+   ```sh
+   openssl x509 -inform DER -in refact-ca.crt -noout -fingerprint -sha256
+   ```
+
+3. If it matches, install the certificate as a trusted root for websites in the
+   client OS or browser. On iOS, enable full trust for the installed root. Restart
+   the browser if needed. **Never bypass a certificate warning** or trust a root
+   based only on a network download. Trust verifies the host; it doesn't sign you in.
+
+## 3. Pair your browser
+
+1. **Host:** choose **Create pairing link** or run `refact https pair`. The single-use
+   invitation expires after five minutes. Keep the link and QR code private. Hiding
+   the invitation does not cancel it. Pair directly over HTTPS, not through a proxy.
+2. **Device:** scan the QR code or open the link from **Copy pairing link** in the
+   browser you'll use. Enter a device name, choose **Request pairing** and keep the
+   page open.
+3. **Host:** compare **all six digits** on both screens. If they match, check the
+   confirmation box and choose **Approve**. Choose **Reject** for unexpected requests
+   or mismatches.
+   From the CLI run `refact https status` for the pending ID, then
+   `refact https approve <id> <code>` or `refact https reject <id>`.
+4. **Device:** choose **Open Refact**. Return using the ordinary HTTPS link in the
+   same browser profile. The secure device cookie lasts up to 365 days. If you clear
+   it, pair again. No daemon username or password is needed for pairing.
+
+## Revoke access or go local
+
+| On the host, in Network access | CLI equivalent |
+| --- | --- |
+| Find the device under **Paired devices** → **Revoke** → **Confirm revoke** | `refact https status` for the device ID, then `refact https revoke <id>` |
+| Turn off **Remote access** (also stops discovery), keeping local HTTPS | `refact https enable --local-only` |
+| Turn off **HTTPS**, LAN access and discovery | `refact https disable` |
+
+Turning off HTTPS never exposes HTTP on the LAN. Use the local HTTP URL to reconnect.
+Disabling remote access is not revocation. Revoke lost devices separately; account
+sessions and passwords are independent credentials.
+
+## Passwords and Voice
+
+- **Standalone:** On first HTTPS startup, Refact generates an owner password for
+  username `refact` in `~/.config/refact/tls/owner-password`. Read it privately on the
+  host for password sign-in. Never put credentials in URLs, shell arguments or chat.
+- **Daemon:** Basic authentication is optional. If needed, configure a username and
+  strong, unique password in the local dashboard. Credential changes may restart the
+  daemon.
+- **With accounts enabled:** open `/?owner` at the HTTPS root for the owner password
+  prompt (daemon requires configured credentials). Browsers can cache Basic credentials;
+  use a dedicated profile.
+- **Voice Calls:** open the chat over trusted native HTTPS as an owner and allow
+  microphone access. A signed-in admin is not an owner. Remote signaling requires
+  an exact same-origin request; forwarded headers don't count as TLS. Browser and
+  provider support, transcription and model permissions still apply.
+
+## Set startup defaults or a fixed port
+
+Merge the keys you need into `~/.config/refact/server.yaml` for standalone, or
+`~/.config/refact/daemon.yaml` for `refact daemon` and `refact --background`
+(daemon directory override: `REFACT_DAEMON_DIR`). Restart after hand-editing YAML.
 
 ```yaml
-bind: 0.0.0.0
-mdns:
-  enabled: true
+bind: 127.0.0.1
 https:
   enabled: true
-  port: 8443
+  port: 0
   certificate: auto
 ```
 
-- **Standalone** (`refact` in the project, or `refact-lsp --http-port 8001`):
-  use `~/.config/refact/server.yaml`. An explicit `--http-host` overrides `bind`.
-  Without an explicit bind, the normal host default applies. The standalone server
-  creates a random owner password in `~/.config/refact/tls/owner-password`; the
-  username is `refact`. Read the file privately on the host. Never put its contents
-  in a URL, shell argument or chat.
-- **Daemon** (`refact daemon --foreground` or `refact --background`): use
-  `~/.config/refact/daemon.yaml` (under `REFACT_DAEMON_DIR` if set). Configure the
-  daemon's existing LAN username and strong unique password in the local dashboard
-  or set `auth.enabled: true`, `auth.username` and `auth.password` in the private
-  file before restarting. Without configured credentials or multi-user mode, the
-  daemon falls back to loopback. An explicit daemon token also works for API clients;
-  use the username/password option for the browser. `refact --status` shows the UI
-  and project URLs. Managed workers never load `server.yaml` or start TLS.
-
-The HTTP port stays on `127.0.0.1` for IDEs, local clients, and worker callbacks
-(default daemon port `8488`; standalone uses `--http-port` or prints its local URL).
-Only TLS uses the network bind. The two ports must be distinct. A busy HTTPS port or
-broken CA stops startup instead of opening a plaintext LAN listener. `certificate: auto`
-is the only certificate mode. If you run both servers, use different HTTPS ports.
-`https.port: 0` selects an available port on each start. Use a native IPv4 or IPv6
-address, not an IPv4-mapped IPv6 address. For loopback, bind `127.0.0.1` or `::1`
-and open the printed loopback URL; Refact does not advertise a loopback TLS listener.
-
-## 2. Trust the public CA once per client
-
-1. On the **server**, download `http://127.0.0.1:8001/refact-ca.crt` (substitute the
-   actual local port) or copy `tls/ca.der` beside the configuration file. These are
-   the same public DER certificate. The download is also available at the HTTPS root
-   path `/refact-ca.crt`, including on the daemon, without a login.
-2. Transfer the certificate to the client over a trusted channel, such as SSH.
-   Compare its SHA-256 fingerprint with the value on the host **before** trusting it:
-   `openssl x509 -inform DER -in refact-ca.crt -noout -fingerprint -sha256`.
-   Never trust a CA solely on the basis of an unauthenticated network download.
-3. Import it into the client OS or browser's trusted certificate authorities for
-   website authentication. On iOS, enable full trust for the installed root. Restart
-   the browser if necessary. Refact never modifies your trust store. **Do not install
-   or transfer `ca.key`**. A stolen CA key can impersonate sites on trusting clients;
-   not all trust stores enforce root name constraints. Keep the entire `tls/` directory
-   private (Unix: `0700`, files `0600`; on Windows use a user-only profile directory).
-
-## 3. Connect and verify
-
-Open `https://<hostname>.local:8443/` using the advertised hostname, not the LAN IP.
-Refact keeps its existing DNS label (for example, `dev.example` becomes
-`dev-example.local`). The `_refact-lsp._tcp.local.` service advertises the HTTPS
-port and `scheme=https`.
-The client and network must support mDNS; otherwise map that exact name to the host
-in trusted local DNS. The certificate also covers `localhost`, `127.0.0.1` and `::1`.
-For a command-line check, use `curl --cacert refact-ca.pem https://<hostname>.local:8443/refact-ca.crt -o received.crt`
-after converting with `openssl x509 -inform DER -in refact-ca.crt -out refact-ca.pem`.
-
-Sign in at the browser's password prompt. With [multi-user mode](multiuser.md) on,
-use `/?owner` at the HTTPS root to request the owner prompt instead of the normal
-account sign-in page. On the daemon this requires a configured username and password.
-Use a dedicated browser profile: browsers can cache Basic credentials. Close that
-profile to end owner access. A signed-in admin is **not** a host owner.
-Open the project and chat, start Voice and allow the site's microphone
-permission. A trusted certificate alone does not grant access. Remote Voice Call
-signaling requires an authenticated host owner, native TLS and an exact same-origin
-request. A forwarded scheme header is not TLS. Existing transcription and model
-permissions are separate. The browser and Voice provider must also support the call.
-
-The server issues a fresh leaf certificate on startup (up to 180 days, in-memory key).
-Restart before expiry or after a hostname change. The same local CA is reused across
-restarts and by both servers sharing a config directory. Restore the original pair if
-storage becomes incomplete. For compromise or CA expiry, stop the servers, remove the
-old root from all clients, securely retire the old `tls/` directory and repeat setup.
-To disable HTTPS, **first restore the loopback bind** (including any `--http-host`),
-then set `https.enabled: false` and restart. Otherwise the original network HTTP
-behavior resumes. IDE webviews and their default local links stay on HTTP; use the
-advertised HTTPS URL instead of a manually configured IDE LAN browser host.
+- `https.port: 0` picks a free port, which can change. For a stable URL, set a free
+  port such as `8443`, distinct from HTTP (daemon default `8488`) and other servers.
+  `https.enabled: false` keeps only local HTTP for clients. It doesn't disable the
+  [daemon's private worker TLS](../refact-agent/engine/README.md#refact-daemon).
+- Live settings for standalone servers are saved per workspace in
+  `~/.config/refact/network-standalone-<id>.yaml`. They override the startup defaults
+  until you change those defaults. Daemon changes update `daemon.yaml`; enabling
+  remote access sets `paired_lan: true` so credentials are optional after restart.
+- An explicit `--http-host` on `refact-lsp` overrides the default `bind`. Use `127.0.0.1` or
+  `::1` for local HTTPS. `0.0.0.0` listens on all IPv4 interfaces. `mdns.enabled`
+  controls discovery, not access. A busy port or invalid CA never triggers a
+  fallback to plaintext LAN access.
+- `auto` is the only certificate mode. Servers sharing the same `tls/` directory
+  reuse the local certificate authority (CA) for about 10 years. Refact renews active
+  server certificates (valid up to 180 days) automatically before expiry. They cover
+  the advertised name, `localhost`, `127.0.0.1` and `::1`. Restart after a hostname change.
+- Keep `tls/` private (Unix: directory `0700`, files `0600`; Windows: user-only
+  profile). **Never transfer or install `ca.key`.** A stolen key can impersonate
+  sites on trusting clients. If the CA is incomplete, restore the original pair.
+  For compromise or expiry, stop the servers, remove the old root from all clients,
+  securely retire the old `tls/` directory and repeat setup.

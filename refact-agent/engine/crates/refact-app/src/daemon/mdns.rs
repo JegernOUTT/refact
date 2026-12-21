@@ -51,8 +51,10 @@ impl MdnsAdvertisement {
             fullname,
         })
     }
+}
 
-    pub(crate) fn stop(self) {
+impl Drop for MdnsAdvertisement {
+    fn drop(&mut self) {
         if let Err(e) = self.daemon.unregister(&self.fullname) {
             tracing::warn!("failed to unregister daemon mDNS {}: {e}", self.fullname);
         }
@@ -63,7 +65,7 @@ impl MdnsAdvertisement {
 }
 
 pub(crate) fn should_advertise(config: &DaemonConfig, bind_ip: IpAddr) -> bool {
-    if config.https.enabled && bind_ip.is_loopback() {
+    if !config.https.enabled || bind_ip.is_loopback() {
         return false;
     }
     config
@@ -89,7 +91,8 @@ fn service_info(
     multi_user: bool,
 ) -> mdns_sd::Result<ServiceInfo> {
     let host_name = refact_server::http::local_mdns_host_name();
-    let mut properties = service_properties(config.auth.enabled || multi_user);
+    let mut properties =
+        service_properties(config.https.enabled || config.auth.enabled || multi_user);
     properties.insert("scheme".into(), config.https.transport().scheme().into());
     ServiceInfo::new(
         refact_server::http::MDNS_SERVICE_TYPE,
@@ -136,7 +139,8 @@ mod tests {
             ..DaemonConfig::default()
         };
 
-        assert!(should_advertise(&enabled, "127.0.0.1".parse().unwrap()));
+        assert!(!should_advertise(&enabled, "127.0.0.1".parse().unwrap()));
+        assert!(should_advertise(&enabled, "0.0.0.0".parse().unwrap()));
         assert!(!should_advertise(&disabled, "0.0.0.0".parse().unwrap()));
     }
 

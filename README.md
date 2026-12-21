@@ -153,7 +153,7 @@ Static plans are the uncrushable spine—`set_plan` pins the base, `update_plan`
 
 Refact runs where your code already lives: on your machine, pointed only at the models, runtimes, and integrations you choose. No bundled cloud is required, no account is mandatory, and local/BYOK usage keeps the whole AI stack inspectable, forkable, and yours.
 
-- The engine runs as local `refact` daemon and worker processes; network traffic is limited to configured providers and integrations, from hosted APIs to local Ollama/LM Studio-style runtimes.
+- Refact runs locally. The browser UI is local by default; [LAN access](docs/https.md) uses HTTPS. You choose which model providers and integrations to connect.
 - Project state is plain project state: trajectories, knowledge, tasks, integration settings, and schedules live under `<project>/.refact/`.
 - User-level knobs stay local too: privacy rules and provider definitions live under `~/.config/refact/`, while caches, logs, telemetry artifacts, shadow repos, and integration runtime state live under `~/.cache/refact/`.
 - Bring your own keys and keep credentials on your machine; BYOK provider settings can target cloud APIs or fully offline local inference with no Refact-hosted control plane in the loop.
@@ -217,8 +217,8 @@ Refact is BYOK all the way down: hosted frontier APIs, local runtimes, self-host
 Run `refact` in a project to serve that folder in the foreground and print its browser URL. Run `refact --background` instead to have the resident daemon supervise the project worker and print its URL.
 
 - The daemon owns the control plane: `/daemon/v1/*` handles status, workers, projects, logs, events, shutdown, and health checks, while `/p/{id}/v1/*` proxies each registered project's worker API.
-- Project workers run the Rust engine surfaces you already expect — Axum HTTP, tower-lsp, chat commands, caps, tools, SSE snapshots, background indexers, provider routing, and exec runtime.
-- Browser GUI, VS Code, and JetBrains are all thin clients to the same resident daemon. The UI you choose changes the shell around the agent, not the sessions, tools, memory, or project state underneath.
+- The daemon and its managed workers communicate over CA-verified HTTPS on loopback, even when browser HTTPS is off.
+- The browser GUI, VS Code, and JetBrains can use the same daemon-backed project, sessions, tools, and memory.
 - `refact projects open .` registers the current workspace and starts its worker; `refact ps`, `refact status`, `refact logs`, `refact events`, and `refact doctor` inspect the same local runtime.
 - `refact daemon --foreground` runs the control process for service supervision; `refact --background` starts it when needed.
 - IDE plugins provide file context and editor actions through LSP, HTTP, and a postMessage bridge; they attach to the daemon-backed project instead of being the only way to run Refact.
@@ -234,11 +234,12 @@ Git workspace checkpoints and their Undo action are no longer available. Existin
 
 Use the one-line installer at the top of this README, or download a binary manually from [GitHub Releases](https://github.com/JegernOUTT/refact/releases). The standalone binary gives you the daemon, in-browser GUI, worker supervisor, and CLI controls in one local package.
 
+From the project folder, run `refact` for a standalone server (Ctrl-C to stop) or `refact --background` for a daemon-managed project. No IDE is required. HTTPS starts on an available loopback port by default. Run `refact https status` for both URLs and open **Local HTTP** on the host for initial setup.
 
+**Connect a trusted device:**
 
-Alternatively, use Refact entirely from the terminal — no editor or plugin required. See [Refact without an IDE](docs/refact-without-ide.md) for the full headless, browser, and LAN-access guide.
-
-From the project folder, run `refact` and open the printed URL. Stop the foreground engine with Ctrl-C. To leave the engine running, use `refact --background` instead. `refact --status` shows daemon-managed workers, HTTP addresses, and mDNS when available. `refact --set-host=0.0.0.0` enables authenticated LAN access and restarts active daemon-managed workers; their internal listeners stay on loopback. For browser microphone access from another device, [enable native HTTPS and trust the local CA](docs/https.md).
+1. On the host, run `refact https enable` or turn on **Remote access** in **Settings → General → Network access** (daemon dashboard: **Settings → Network access**). Both enable LAN HTTPS and discovery without restarting.
+2. [Trust the public CA once, then pair by QR code or link](docs/https.md). Approve only matching codes: pairing grants **full host-owner access, including tools**. Use [multi-user accounts](docs/multiuser.md) for other people.
 
 IDE plugins are optional clients for the same daemon-backed projects:
 
@@ -251,26 +252,16 @@ After installation, configure a provider or local runtime with [BYOK](https://gi
 
 ## Daily use: daemon, GUI, and worker
 
-Refact now has one user-facing binary with a resident daemon behind it:
-
-- `refact` and `refact --background` are the primary interactive entrypoints. They open the in-browser GUI and start or reuse the local daemon.
-- `refact daemon` is the resident control plane. It supervises project workers, logs, events, project registration, health checks, and browser/IDE attachment.
-- The project worker, also called the engine, is the per-project backend. It runs chat, tools, LSP/HTTP, indexing, scheduler work, and SSE streams; normal users usually do not start it directly.
-- The browser GUI, VS Code, and JetBrains all attach to the same daemon-managed project, so they share the same sessions, tools, memory, and project state.
-
-Fastest start from a repo:
-
-```sh
-refact projects open .
-refact
-```
-
-Most useful day-to-day commands:
+The daemon supervises one worker per project. Open the daemon's project URL in your browser to use the same project as your IDE.
 
 | Command | Use it for |
 | --- | --- |
-| `refact` | Open the dashboard in your browser (same as `refact --background`) |
-| `refact --background .` | Open the GUI workspace for an explicit project path |
+| `refact` | Serve the current folder in the foreground and print its URL |
+| `refact --background` | Start or reuse the daemon for this folder and print its project URL |
+| `refact --status` | Show daemon and worker status |
+| `refact https status` | Show URLs, CA fingerprint, paired devices and pending codes |
+| `refact https enable --local-only` | Turn off LAN access and discovery, keeping local HTTPS |
+| `refact https disable` | Turn off browser HTTPS and LAN access without restarting |
 | `refact run --project . "…"` | Run one headless agent turn through the daemon |
 | `refact projects open .` | Register or wake the current project worker |
 | `refact ps` | List daemon-managed workers |
@@ -282,7 +273,7 @@ Most useful day-to-day commands:
 | `refact restart --daemon` | Restart the daemon after config or binary changes |
 | `refact self-update` | Update the installed binary from GitHub Releases |
 
-Use daemon-backed `refact`, `refact --background`, and `refact run` for normal work. Use direct `refact worker` only when you are debugging the low-level engine process itself.
+Use `refact worker` only when debugging the low-level engine process itself.
 
 Full guide: [CLI and daemon installation guide](https://github.com/JegernOUTT/refact/wiki/Installation-CLI).
 
@@ -299,7 +290,7 @@ Full guide: [CLI and daemon installation guide](https://github.com/JegernOUTT/re
 | MCP / skills / subagents          | MCP lazy discovery, skills, slash commands, hooks, subagents, and marketplaces        | Varies by vendor                           |
 | Worktree isolation                | Per-card isolated git worktrees for task-agent execution                              | Rarely built in                            |
 | Scheduler / cron                  | Basic `cron_create`, `cron_list`, `cron_delete`, and `sleep` tick events              | Usually absent or external                 |
-| Cross-device UI                   | Browser UI works anywhere that can reach the local engine                             | Usually app-specific                       |
+| Cross-device UI                   | Browser access over HTTPS on a trusted LAN                                            | Usually app-specific                       |
 | Telemetry-free                    | Local/BYOK usage does not require a Refact cloud account                              | Often account and service telemetry based  |
 
 ## Supported providers & models

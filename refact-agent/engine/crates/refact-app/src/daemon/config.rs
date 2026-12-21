@@ -101,6 +101,8 @@ pub struct DaemonConfig {
     #[serde(default)]
     pub https: HttpsConfig,
     #[serde(default)]
+    pub paired_lan: bool,
+    #[serde(default)]
     pub scheduler: SchedulerConfig,
 }
 
@@ -114,6 +116,7 @@ impl Default for DaemonConfig {
             hooks: HooksConfig::default(),
             mdns: MdnsConfig::default(),
             https: HttpsConfig::default(),
+            paired_lan: false,
             scheduler: SchedulerConfig::default(),
         }
     }

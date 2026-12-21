@@ -376,6 +376,21 @@ pub struct WorkspaceLeaseSet {
 }
 
 impl WorkspaceLeaseSet {
+    pub fn publish_http_port(&self, port: u16) -> io::Result<()> {
+        for lease in &self.leases {
+            let mut info = read_workspace_lease_holder(lease.info_path())
+                .ok_or_else(|| io::Error::other("Cannot read owned workspace lease"))?;
+            if info.pid != std::process::id() {
+                return Err(io::Error::other("Workspace lease owner changed"));
+            }
+            if info.http_port != port {
+                info.http_port = port;
+                write_lease_info(lease.info_path(), &info)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn roots(&self) -> Vec<PathBuf> {
         self.leases.iter().map(|lease| lease.root.clone()).collect()
     }

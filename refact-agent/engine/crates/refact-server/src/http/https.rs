@@ -1,35 +1,35 @@
 mod certificate;
+mod network;
+mod pairing;
+pub(super) mod worker;
+pub use network::{
+    Network, NetworkSettings, NetworkHost, NetworkServer, direct_host, standalone_control_port,
+};
 #[cfg(test)]
 mod tests;
 
-use std::convert::Infallible;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::extract::ConnectInfo;
 use axum::http::{header, HeaderValue, Method, Request, StatusCode};
-use axum::middleware::{self, Next};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use tokio_util::sync::CancellationToken;
 use axum::{Extension, Router};
-use futures::{stream, FutureExt, StreamExt};
-use hyper::server::accept::{from_stream, Accept};
-use hyper::server::conn::{AddrIncoming, AddrStream};
-use hyper::service::make_service_fn;
-use hyper::Server;
+use hyper::server::accept::Accept;
+use hyper::server::conn::AddrIncoming;
 use serde::{Deserialize, Serialize};
-use tokio_rustls::{server::TlsStream, TlsAcceptor};
+use tokio_rustls::TlsAcceptor;
 use tower::Layer;
 
 use crate::app_state::AppState;
-use crate::host::auth_tokens::browser_origin::{
-    verify_browser_same_origin, ListenerAddr, TrustedTransport,
-};
-use super::{gui_public_origin_candidates, local_mdns_browser_host, GuiPublicOriginCandidates};
+use crate::host::auth_tokens::browser_origin::{verify_browser_same_origin, TrustedTransport};
+use super::{local_mdns_browser_host, GuiPublicOriginCandidates};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -50,8 +50,8 @@ pub struct HttpsConfig {
 impl Default for HttpsConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
-            port: 8443,
+            enabled: true,
+            port: 0,
             certificate: Certificate::Auto,
             bound_port: None,
         }
@@ -59,14 +59,6 @@ impl Default for HttpsConfig {
 }
 
 impl HttpsConfig {
-    pub fn http_ip(self, public_ip: IpAddr) -> IpAddr {
-        if self.enabled {
-            IpAddr::from([127, 0, 0, 1])
-        } else {
-            public_ip
-        }
-    }
-
     pub fn transport(self) -> TrustedTransport {
         if self.enabled {
             TrustedTransport::Https
@@ -106,7 +98,9 @@ impl HttpsConfig {
 
     pub fn candidates(self, ip: IpAddr, http_port: u16) -> GuiPublicOriginCandidates {
         if !self.enabled {
-            return gui_public_origin_candidates(http_port);
+            return GuiPublicOriginCandidates {
+                origins: vec![format!("http://127.0.0.1:{http_port}")],
+            };
         }
         let origin = self.browser_origin(ip, http_port);
         GuiPublicOriginCandidates {
@@ -138,57 +132,120 @@ impl HttpsConfig {
         config_dir: &Path,
         standalone: Option<AppState>,
     ) -> Result<Option<Listener>, String> {
+        self.bound_port = None;
         if !self.enabled {
             return Ok(None);
         }
         self.validate_bind(ip)?;
         let addr = SocketAddr::new(ip, self.port);
-        let incoming =
-            AddrIncoming::bind(&addr).map_err(|e| format!("bind HTTPS at {addr}: {e}"))?;
+        let incoming = bind_socket(addr)?;
         let dir = config_dir.join("tls");
-        let hostname = local_mdns_browser_host();
-        let generate_password = standalone.is_some();
-        let (acceptor, ca, password) = tokio::task::spawn_blocking(move || {
-            certificate::load(&dir, &hostname, generate_password)
-                .map_err(|e| format!("initialize HTTPS in {}: {e}", dir.display()))
-        })
-        .await
-        .map_err(|e| format!("HTTPS initialization task: {e}"))??;
+        let material = load_material(dir.clone(), standalone.is_some()).await?;
         self.bound_port = Some(incoming.local_addr().port());
         tracing::info!("HTTPS listening on {}", incoming.local_addr());
         Ok(Some(Listener {
             incoming,
-            acceptor,
-            ca,
-            owner: standalone.zip(password),
+            dir,
+            acceptor: material.acceptor,
+            ca: material.ca,
+            owner: standalone.zip(material.password),
+            expires_at_ms: material.expires_at_ms,
         }))
     }
 }
 
+fn bind_socket(addr: SocketAddr) -> Result<AddrIncoming, String> {
+    AddrIncoming::bind(&addr).map_err(|e| format!("bind HTTPS at {addr}: {e}"))
+}
+
+async fn load_material(dir: PathBuf, password: bool) -> Result<certificate::Material, String> {
+    tokio::task::spawn_blocking(move || {
+        certificate::load(&dir, &local_mdns_browser_host(), password)
+            .map_err(|e| format!("initialize HTTPS in {}: {e}", dir.display()))
+    })
+    .await
+    .map_err(|e| format!("HTTPS initialization task: {e}"))?
+}
+
 pub struct Listener {
     incoming: AddrIncoming,
+    dir: PathBuf,
     acceptor: TlsAcceptor,
     ca: Bytes,
     owner: Option<(AppState, Arc<str>)>,
+    expires_at_ms: u64,
 }
 
-fn with_ca(router: Router, ca: Bytes) -> Router {
-    router.route(
-        "/refact-ca.crt",
-        get(move || async move {
+impl Listener {
+    pub fn local_addr(&self) -> SocketAddr {
+        self.incoming.local_addr()
+    }
+    pub fn ca_der(&self) -> &[u8] {
+        &self.ca
+    }
+
+    pub async fn internal(port: u16, config_dir: &Path) -> Result<Self, String> {
+        let mut config = HttpsConfig {
+            port,
+            ..Default::default()
+        };
+        config
+            .bind(LOOPBACK, config_dir, None)
+            .await?
+            .ok_or("internal TLS disabled".into())
+    }
+
+    async fn renew(&mut self, now_ms: u64) -> Result<(), String> {
+        if self.expires_at_ms.saturating_sub(now_ms)
+            > Duration::from_secs(30 * 86400).as_millis() as u64
+        {
+            return Ok(());
+        }
+        let updated = load_material(self.dir.clone(), false).await?;
+        if updated.ca != self.ca {
+            return Err("Local CA changed; restart and verify the new CA before use".into());
+        }
+        if updated.expires_at_ms <= self.expires_at_ms {
+            return Err("Local CA expires soon; replace it and update client trust".into());
+        }
+        self.acceptor = updated.acceptor;
+        self.expires_at_ms = updated.expires_at_ms;
+        tracing::info!("Renewed HTTPS certificate for {}", self.local_addr());
+        Ok(())
+    }
+
+    pub async fn serve_internal(
+        self,
+        router: Router,
+        stop: impl Future<Output = ()> + Send,
+    ) -> Result<(), String> {
+        let mut server = TlsServer::new(Some(self), router);
+        tokio::pin!(stop);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut stop => return server.drain().await,
+                step = server.step() => step?,
+            }
+        }
+    }
+}
+
+const LOOPBACK: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+
+fn ca_response(ca: Bytes) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "application/x-x509-ca-cert"),
             (
-                [
-                    (header::CONTENT_TYPE, "application/x-x509-ca-cert"),
-                    (
-                        header::CONTENT_DISPOSITION,
-                        "attachment; filename=refact-ca.crt",
-                    ),
-                    (header::CACHE_CONTROL, "no-store"),
-                ],
-                ca,
-            )
-        }),
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=refact-ca.crt",
+            ),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        ca,
     )
+        .into_response()
 }
 
 async fn tls_boundary(mut request: Request<Body>, next: Next<Body>) -> Response {
@@ -219,9 +276,14 @@ async fn tls_boundary(mut request: Request<Body>, next: Next<Body>) -> Response 
     }
     request.extensions_mut().insert(TrustedTransport::Https);
     let mut response = next.run(request).await;
-    // This is also the TLS boundary for session cookies issued by HTTP workers.
     for (name, value) in response.headers_mut() {
-        if name == header::SET_COOKIE {
+        if name == header::SET_COOKIE
+            && !value
+                .as_bytes()
+                .split(|b| *b == b';')
+                .skip(1)
+                .any(|attr| attr.trim_ascii().eq_ignore_ascii_case(b"secure"))
+        {
             let mut bytes = value.as_bytes().to_vec();
             bytes.extend_from_slice(b"; Secure");
             *value =
@@ -232,78 +294,100 @@ async fn tls_boundary(mut request: Request<Body>, next: Next<Body>) -> Response 
     response
 }
 
-impl Listener {
-    async fn serve(self, mut router: Router, stop: impl Future<Output = ()>) -> Result<(), String> {
-        if let Some(owner) = self.owner {
-            router = router.layer(middleware::from_fn_with_state(
-                owner,
-                refact_lsp::http::multiuser::standalone_https,
-            ));
-        }
-        let router = with_ca(router, self.ca)
-            .layer(middleware::from_fn(tls_boundary))
-            .layer(Extension(ListenerAddr(self.incoming.local_addr())));
-        let mut incoming = self.incoming;
-        let acceptor = self.acceptor;
-        let connections =
-            stream::poll_fn(move |cx| std::pin::Pin::new(&mut incoming).poll_accept(cx))
-                .map(move |result| {
-                    let acceptor = acceptor.clone();
-                    async move {
-                        let stream = match result {
-                            Ok(stream) => stream,
-                            Err(e) => return Some(Err(e)),
-                        };
-                        match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream))
-                            .await
-                        {
-                            Ok(Ok(tls)) => Some(Ok(tls)),
-                            Ok(Err(e)) => {
-                                tracing::debug!("TLS handshake failed: {e}");
-                                None
-                            }
-                            Err(_) => {
-                                tracing::debug!("TLS handshake timed out");
-                                None
-                            }
-                        }
-                    }
-                })
-                .buffer_unordered(64)
-                .filter_map(futures::future::ready);
-        let services = make_service_fn(move |tls: &TlsStream<AddrStream>| {
-            let peer = tls.get_ref().0.remote_addr();
-            let service = Extension(ConnectInfo(peer)).layer(router.clone());
-            async move { Ok::<_, Infallible>(service) }
-        });
-        Server::builder(from_stream(Box::pin(connections)))
-            .serve(services)
-            .with_graceful_shutdown(stop)
-            .await
-            .map_err(|e| format!("HTTPS server error: {e}"))
-    }
+struct TlsServer {
+    listener: Option<Listener>,
+    router: Router,
+    tasks: tokio::task::JoinSet<()>,
+    handshakes: Arc<tokio::sync::Semaphore>,
+    retire: CancellationToken,
+    renewal: tokio::time::Interval,
 }
 
-pub async fn serve(
-    http: hyper::server::Builder<AddrIncoming>,
-    https: Option<Listener>,
-    router: Router,
-    stop: impl Future<Output = ()> + Send + 'static,
-) -> Result<(), String> {
-    let stop = stop.boxed().shared();
-    let local = match &https {
-        Some(listener) => with_ca(router.clone(), listener.ca.clone())
-            .layer(Extension(ListenerAddr(http.local_addr()))),
-        None => router.clone(),
-    };
-    let http = http
-        .serve(local.into_make_service_with_connect_info::<SocketAddr>())
-        .with_graceful_shutdown(stop.clone())
-        .map(|result| result.map_err(|e| format!("HTTP server error: {e}")));
-    if let Some(https) = https {
-        tokio::try_join!(http, https.serve(router, stop))?;
-    } else {
-        http.await?;
+impl TlsServer {
+    fn new(listener: Option<Listener>, router: Router) -> Self {
+        Self {
+            listener,
+            router,
+            tasks: tokio::task::JoinSet::new(),
+            handshakes: Arc::new(tokio::sync::Semaphore::new(64)),
+            retire: CancellationToken::new(),
+            renewal: tokio::time::interval(Duration::from_secs(24 * 3600)),
+        }
     }
-    Ok(())
+
+    fn retire_connections(&mut self) {
+        self.retire.cancel();
+        self.retire = CancellationToken::new();
+    }
+
+    async fn drain(mut self) -> Result<(), String> {
+        self.listener = None;
+        self.retire.cancel();
+        while let Some(result) = self.tasks.join_next().await {
+            result.map_err(|e| format!("HTTPS connection task: {e}"))?;
+        }
+        Ok(())
+    }
+
+    async fn step(&mut self) -> Result<(), String> {
+        let incoming = async {
+            let Some(listener) = &mut self.listener else {
+                return std::future::pending().await;
+            };
+            let permit = self
+                .handshakes
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|e| e.to_string())?;
+            let stream = futures::future::poll_fn(|cx| {
+                std::pin::Pin::new(&mut listener.incoming).poll_accept(cx)
+            })
+            .await
+            .ok_or("HTTPS listener closed")?
+            .map_err(|e| format!("accept HTTPS: {e}"))?;
+            Ok::<_, String>((stream, permit, listener.acceptor.clone()))
+        };
+        let (stream, permit, acceptor) = tokio::select! {
+            biased;
+            _ = self.renewal.tick() => {
+                if let Some(listener) = &mut self.listener {
+                    if let Err(error) = listener.renew(crate::host::clock::now_ms()).await {
+                        tracing::error!("HTTPS renewal: {error}");
+                    }
+                }
+                return Ok(());
+            }
+            Some(result) = self.tasks.join_next(), if !self.tasks.is_empty() => return result.map_err(|e|format!("HTTPS connection task: {e}")),
+            result = incoming => result?,
+        };
+        let peer = stream.remote_addr();
+        let service = Extension(ConnectInfo(peer)).layer(self.router.clone());
+        let retire = self.retire.clone();
+        self.tasks.spawn(async move {
+            let result = tokio::select! {
+                _ = retire.cancelled() => return,
+                result = tokio::time::timeout(Duration::from_secs(10),acceptor.accept(stream)) => result,
+            };
+            drop(permit);
+            let stream = match result {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(e)) => { tracing::debug!("TLS handshake failed: {e}"); return; },
+                Err(_) => { tracing::debug!("TLS handshake timed out"); return; },
+            };
+            let connection = hyper::server::conn::Http::new().serve_connection(stream,service);
+            tokio::pin!(connection);
+            tokio::select! {
+                result = &mut connection => if let Err(e) = result { tracing::debug!("HTTPS connection: {e}"); },
+                _ = retire.cancelled() => {
+                    // A local HTTPS tab may itself have issued the change. Never drain remote streams.
+                    if peer.ip().is_loopback() {
+                        connection.as_mut().graceful_shutdown();
+                        let _ = tokio::time::timeout(Duration::from_secs(2),connection).await;
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
 }

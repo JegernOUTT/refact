@@ -162,11 +162,111 @@ function recordCommand({ request }: { request: Request }) {
 describe("DaemonDashboard Settings", () => {
   beforeEach(() => {
     commands.length = 0;
+    server.use(
+      http.get(
+        "*/_refact/network",
+        () => new HttpResponse(null, { status: 404 }),
+      ),
+    );
     server.events.on("request:start", recordCommand);
   });
 
   afterEach(() => {
     server.events.removeListener("request:start", recordCommand);
+  });
+
+  it("keeps credential edits local without stale LAN values or duplicate controls", async () => {
+    const live = {
+      kind: "daemon",
+      enabled: true,
+      remote: true,
+      mdns: false,
+      url: "https://refact.local:8443/",
+      local_url: "http://127.0.0.1:8488/",
+      ca_url: "http://127.0.0.1:8488/_refact/ca.crt",
+      fingerprint: "cd".repeat(32),
+      expires_at_ms: null,
+      pending: [],
+      devices: [],
+    };
+    let credentials: unknown;
+    let discovery: unknown;
+    server.use(
+      http.get("*/_refact/network", () => HttpResponse.json(live)),
+      http.post("*/_refact/network", async ({ request }) => {
+        discovery = await request.json();
+        return HttpResponse.json({ ...live, mdns: true });
+      }),
+      http.post("*/daemon/v1/settings", async ({ request }) => {
+        credentials = await request.json();
+        return HttpResponse.json({ success: true, restarting: true });
+      }),
+    );
+    const { user } = renderPage();
+    await screen.findByRole("heading", { name: "Network access" });
+    expect(
+      screen.queryByRole("switch", { name: "Local network access" }),
+    ).toBeNull();
+    expect(screen.queryByText("Reachable URLs")).toBeNull();
+    const mdns = screen.getByRole("switch", { name: "mDNS discovery" });
+    await user.click(mdns);
+    await waitFor(() => expect(mdns).toBeChecked());
+    expect(discovery).toEqual({ action: "discovery", mdns: true });
+    expect(commands).toEqual([]);
+    await user.type(screen.getByLabelText("Basic-auth username"), "user");
+    await user.tab();
+    await waitFor(() =>
+      expect(credentials).toEqual({
+        lan_enabled: true,
+        mdns_enabled: true,
+        auth_enabled: false,
+        username: "user",
+      }),
+    );
+    expect(commands).toEqual(["POST /daemon/v1/settings"]);
+  });
+
+  it("clears matching codes on daemon replacement and does not fall back to LAN or credentials if denied", async () => {
+    let allowed = true;
+    server.use(
+      http.get("*/_refact/network", () =>
+        allowed
+          ? HttpResponse.json({
+              kind: "daemon",
+              enabled: true,
+              remote: true,
+              mdns: false,
+              url: "https://refact.local:8443/",
+              local_url: "http://127.0.0.1:8488/",
+              ca_url: "http://127.0.0.1:8488/_refact/ca.crt",
+              fingerprint: "cd".repeat(32),
+              expires_at_ms: null,
+              devices: [],
+              pending: [
+                {
+                  id: "phone",
+                  name: "Phone",
+                  code: "007655",
+                  expires_at_ms: Date.now() + 60_000,
+                },
+              ],
+            })
+          : HttpResponse.json({ error: "host only" }, { status: 403 }),
+      ),
+    );
+    const { bus, user } = renderPage();
+    await screen.findByText("007655");
+    await user.click(screen.getByRole("checkbox", { name: /code matches/ }));
+    expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled();
+    allowed = false;
+    act(() => bus.restart());
+    await screen.findByText("Manage on the host");
+    expect(screen.queryByText("007655")).toBeNull();
+    expect(
+      screen.queryByRole("switch", { name: "Local network access" }),
+    ).toBeNull();
+    expect(screen.queryByLabelText("Basic-auth username")).toBeNull();
+    expect(commands).toEqual([]);
   });
 
   it("refuses LAN without credentials and does not call the mutation", async () => {

@@ -2,7 +2,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use refact_lsp::host::auth_tokens::browser_origin::TrustedTransport;
-use refact_lsp::http::multiuser::{resolve, RequestIdentity};
+use refact_lsp::http::multiuser::{resolve, PairedDevice, RequestIdentity};
 use refact_runtime_api::caller::{Caller, MultiUserMode};
 
 use super::{multiuser, state::DaemonState};
@@ -149,7 +149,20 @@ fn loopback_trust_allowed<B>(req: &Request<B>) -> bool {
     }
 }
 
+fn paired<B>(req: &Request<B>) -> Option<&PairedDevice> {
+    if TrustedTransport::of(req) == TrustedTransport::Https
+        && !req.headers().contains_key(header::AUTHORIZATION)
+    {
+        req.extensions().get::<PairedDevice>()
+    } else {
+        None
+    }
+}
+
 pub(crate) fn remote_authorized<B>(req: &Request<B>, policy: &DaemonAuthPolicy) -> bool {
+    if paired(req).is_some() {
+        return true;
+    }
     if let Some((username, password)) = policy.basic_credentials() {
         if basic_auth_matches(req.headers(), username, password) {
             return true;
@@ -607,6 +620,16 @@ fn bus_authorize<B>(
             .and_then(|value| value.parse::<axum::http::uri::Authority>().ok())
             .is_some_and(|authority| origin_is_loopback(authority.host()))
     });
+    if let Some(device) = paired(request) {
+        return Ok(BusAccess {
+            route_project: route_project.map(str::to_owned),
+            principal: refact_lsp::event_bus::hub::Principal::new(format!(
+                "daemon:device:{}:{}",
+                device.0,
+                route_project.unwrap_or("")
+            )),
+        });
+    }
     let authority = if let Some(value) = bearer_token_from_headers(headers) {
         if !token.is_some_and(|token| token_matches(value, token)) {
             return Err(StatusCode::UNAUTHORIZED);
@@ -709,7 +732,8 @@ where
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|info| info.0);
-    let legacy = policy.requires_auth() && remote_authorized(&req, &policy);
+    let legacy =
+        paired(&req).is_some() || (policy.requires_auth() && remote_authorized(&req, &policy));
     let transport = state
         .auth_token
         .as_deref()
@@ -732,8 +756,9 @@ where
         let local = loopback_trust_allowed(&req)
             && (scheme == TrustedTransport::Http || identity.is_host_owner());
         // A running network listener can outlive the account file or a CLI mode change.
-        if !state.listener_ip.is_loopback()
+        if !state.public_ip().is_loopback()
             && !daemon_lan_auth_ok(&state.config)
+            && paired(&req).is_none()
             && peer.is_some()
             && !(local && identity.is_host_owner())
             && !is_public_request(&req)
@@ -743,7 +768,7 @@ where
         let project_setup = req.method() == Method::POST
             && multiuser::api_path(req.uri().path()) == Some("auth/enable")
             && requested_project_id(req.uri().path()).is_some()
-            && state.listener_ip.is_loopback()
+            && state.public_ip().is_loopback()
             && peer.is_some_and(|addr| addr.ip().is_loopback())
             && !policy.requires_auth();
         if bus.is_none() && !local && !is_public_request(&req) && !legacy && !project_setup {

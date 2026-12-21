@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useState } from "react";
 import type { FetchBaseQueryError } from "@reduxjs/toolkit/query";
 import { Lock } from "lucide-react";
 
@@ -11,12 +11,16 @@ import {
   SettingItem,
   Surface,
 } from "../../../components/ui";
+import { useAppSelector } from "../../../hooks";
 import {
+  selectConnectedDaemonInstance,
   type DaemonSettings,
   type DaemonSettingsUpdate,
   useGetDaemonSettingsQuery,
   useUpdateDaemonSettingsMutation,
 } from "../../../services/refact/daemon";
+import { NetworkAccess } from "../../Settings/NetworkAccess";
+import type { NetworkStatus } from "../../Settings/useNetworkAccess";
 import { SettingsGroup } from "../../Settings/SettingsSection";
 import { QrCode } from "./QrCode";
 import styles from "./SettingsPage.module.css";
@@ -63,46 +67,101 @@ function errorMessage(error: unknown): string {
   return "Could not save daemon settings.";
 }
 
-export function DaemonSection() {
+export function DaemonSection({ legacy }: { legacy?: ReactNode }) {
+  const instance = useAppSelector(selectConnectedDaemonInstance);
   const { data, error, isLoading } = useGetDaemonSettingsQuery();
+  if (error)
+    return <FieldError>Live daemon settings are unavailable.</FieldError>;
+  if (isLoading || !data || !instance) {
+    return <LoadingState kind="skeleton" label="Loading daemon settings" />;
+  }
+  if (data.access === "auth_hidden") {
+    return (
+      legacy ?? (
+        <EmptyState
+          icon={Lock}
+          title="Daemon settings require authentication"
+          description="Authenticate with the daemon before changing network access settings."
+        />
+      )
+    );
+  }
+  return (
+    <DaemonEditor key={instance} legacy={legacy} settings={data.settings} />
+  );
+}
+
+function DaemonEditor({
+  settings,
+  legacy,
+}: {
+  settings: DaemonSettings;
+  legacy?: ReactNode;
+}) {
   const [updateSettings, updateState] = useUpdateDaemonSettingsMutation();
-  const [form, setForm] = useState<DaemonSettingsForm | null>(null);
+  const formProps = {
+    settings,
+    saveSettings: updateSettings,
+    saving: updateState.isLoading,
+  };
+  return (
+    <NetworkAccess
+      disabled={updateState.isLoading}
+      legacy={legacy ?? <DaemonForm {...formProps} />}
+    >
+      {(network, busy) => (
+        <DaemonForm {...formProps} disabled={busy} network={network} />
+      )}
+    </NetworkAccess>
+  );
+}
+
+function DaemonForm({
+  settings,
+  saveSettings,
+  saving,
+  disabled = false,
+  network,
+}: {
+  settings: DaemonSettings;
+  saveSettings: ReturnType<typeof useUpdateDaemonSettingsMutation>[0];
+  saving: boolean;
+  disabled?: boolean;
+  network?: NetworkStatus;
+}) {
+  const [form, setForm] = useState(() => settingsToForm(settings));
   const [guardError, setGuardError] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
-  const [saved, setSaved] = useState(false);
-
-  const settings = data?.settings ?? null;
-  const authHidden = data?.access === "auth_hidden";
+  const [saved, setSaved] = useState<"saved" | "restarting">();
+  const busy = disabled || saving;
 
   useEffect(() => {
-    if (settings) {
-      setForm(settingsToForm(settings));
-      setSaved(false);
-    }
+    setForm(settingsToForm(settings));
+    setSaved(undefined);
   }, [settings]);
 
   const reachableUrls = useMemo(() => {
-    if (!settings || !form?.lan_enabled) return [];
+    if (!form.lan_enabled) return [];
     if (settings.urls.https) return [settings.urls.https];
     return [settings.urls.mdns, settings.urls.loopback].filter(
       (url, index, urls) => url.trim() && urls.indexOf(url) === index,
     );
-  }, [form?.lan_enabled, settings]);
+  }, [form.lan_enabled, settings]);
 
   const qrUrl = reachableUrls[0];
 
   function hasLanCredentials(next: DaemonSettingsForm): boolean {
     return (
       next.auth_enabled &&
-      (next.username.trim().length > 0 || settings?.has_username === true) &&
-      (next.password.length > 0 || settings?.has_password === true)
+      (next.username.trim().length > 0 || settings.has_username) &&
+      (next.password.length > 0 || settings.has_password)
     );
   }
 
   async function save(next: DaemonSettingsForm) {
-    setSaved(false);
+    setSaved(undefined);
     setSaveError(null);
-    if (next.lan_enabled && !hasLanCredentials(next)) {
+    if (!network && next.lan_enabled && !hasLanCredentials(next)) {
       setGuardError(
         "LAN access requires authentication with a username and password.",
       );
@@ -110,40 +169,27 @@ export function DaemonSection() {
     }
     setGuardError(null);
     try {
-      await updateSettings(buildSettingsPayload(next)).unwrap();
-      setSaved(true);
+      const payload = buildSettingsPayload(next);
+      if (network) {
+        payload.lan_enabled = network.remote;
+        payload.mdns_enabled = network.mdns;
+      }
+      const { restarting } = await saveSettings(payload).unwrap();
+      setSaved(restarting ? "restarting" : "saved");
+      setForm((previous) => ({ ...previous, password: "" }));
     } catch (error) {
       setSaveError(errorMessage(error));
     }
   }
 
   function changeForm(patch: Partial<DaemonSettingsForm>) {
-    setSaved(false);
+    setSaved(undefined);
     setGuardError(null);
     setSaveError(null);
-    setForm((current) => (current ? { ...current, ...patch } : current));
+    setForm((current) => ({ ...current, ...patch }));
   }
 
-  if (error)
-    return <FieldError>Live daemon settings are unavailable.</FieldError>;
-
-  if (isLoading || !data) {
-    return <LoadingState kind="skeleton" label="Loading daemon settings" />;
-  }
-
-  if (authHidden) {
-    return (
-      <EmptyState
-        icon={Lock}
-        title="Daemon settings require authentication"
-        description="Authenticate with the daemon before changing network access settings."
-      />
-    );
-  }
-
-  if (!form || !settings) return null;
-
-  const saveStatus = updateState.isLoading
+  const saveStatus = saving
     ? "saving"
     : saveError
       ? "error"
@@ -154,54 +200,69 @@ export function DaemonSection() {
   return (
     <SettingsGroup title="Daemon">
       <Surface className={styles.sectionSurface} variant="glass">
-        <SettingItem
-          title="Bind address"
-          description="The active address reported by the daemon."
-          control={<code className={styles.value}>{settings.bind}</code>}
-        />
-        <SettingItem
-          title="Local network access"
-          description="Listen beyond loopback. LAN access requires Basic-auth credentials."
-          saveStatus={saveStatus}
-          saveStatusLabel={saved ? "Restarting…" : undefined}
-          control={
-            <FieldSwitch
-              aria-label="Local network access"
-              checked={form.lan_enabled}
-              onChange={(lan_enabled) =>
-                changeForm({
-                  lan_enabled,
-                  auth_enabled: lan_enabled || form.auth_enabled,
-                })
+        {!network && (
+          <>
+            <SettingItem
+              title="Bind address"
+              description="The active address reported by the daemon."
+              control={<code className={styles.value}>{settings.bind}</code>}
+            />
+            <SettingItem
+              title="Local network access"
+              description="Listen beyond loopback. LAN access requires Basic-auth credentials."
+              saveStatus={saveStatus}
+              saveStatusLabel={
+                saved === "restarting" ? "Restarting…" : undefined
               }
-              onCommit={(lan_enabled) =>
-                void save({
-                  ...form,
-                  lan_enabled,
-                  auth_enabled: lan_enabled || form.auth_enabled,
-                })
+              control={
+                <FieldSwitch
+                  aria-label="Local network access"
+                  checked={form.lan_enabled}
+                  onChange={(lan_enabled) =>
+                    changeForm({
+                      lan_enabled,
+                      auth_enabled: lan_enabled || form.auth_enabled,
+                    })
+                  }
+                  onCommit={(lan_enabled) =>
+                    void save({
+                      ...form,
+                      lan_enabled,
+                      auth_enabled: lan_enabled || form.auth_enabled,
+                    })
+                  }
+                />
               }
             />
-          }
-        />
-        <SettingItem
-          title="mDNS discovery"
-          description="Advertise the daemon on the local network."
-          control={
-            <FieldSwitch
-              aria-label="mDNS discovery"
-              checked={form.mdns_enabled}
-              onChange={(mdns_enabled) => changeForm({ mdns_enabled })}
-              onCommit={(mdns_enabled) => void save({ ...form, mdns_enabled })}
+            <SettingItem
+              title="mDNS discovery"
+              description="Advertise the daemon on the local network."
+              control={
+                <FieldSwitch
+                  aria-label="mDNS discovery"
+                  checked={form.mdns_enabled}
+                  onChange={(mdns_enabled) => changeForm({ mdns_enabled })}
+                  onCommit={(mdns_enabled) =>
+                    void save({ ...form, mdns_enabled })
+                  }
+                />
+              }
             />
-          }
-        />
+          </>
+        )}
         <SettingItem
           title="Basic authentication"
-          description="Require a username and password for protected daemon APIs."
+          saveStatus={network ? saveStatus : "idle"}
+          saveStatusLabel={saved === "restarting" ? "Restarting…" : undefined}
+          description={
+            network
+              ? "Require a username and password for protected daemon APIs. Credential changes may restart the daemon."
+              : "Require a username and password for protected daemon APIs."
+          }
           control={
             <FieldSwitch
               aria-label="Basic authentication"
+              disabled={busy}
               checked={form.auth_enabled}
               onChange={(auth_enabled) => changeForm({ auth_enabled })}
               onCommit={(auth_enabled) => void save({ ...form, auth_enabled })}
@@ -219,6 +280,7 @@ export function DaemonSection() {
           control={
             <FieldText
               aria-label="Basic-auth username"
+              disabled={busy}
               placeholder={settings.has_username ? "unchanged" : undefined}
               value={form.username}
               onChange={(username) => changeForm({ username })}
@@ -232,11 +294,14 @@ export function DaemonSection() {
           description={
             settings.has_password
               ? "Leave empty to keep the current password."
-              : "Set a password before enabling LAN access."
+              : network
+                ? "Saved when the field loses focus."
+                : "Set a password before enabling LAN access."
           }
           control={
             <FieldText
               aria-label="Basic-auth password"
+              disabled={busy}
               placeholder={
                 settings.has_password ? "unchanged" : "Set a password"
               }
@@ -249,7 +314,7 @@ export function DaemonSection() {
         />
         {guardError ? <FieldError>{guardError}</FieldError> : null}
         {saveError ? <FieldError>{saveError}</FieldError> : null}
-        {form.lan_enabled && reachableUrls.length > 0 ? (
+        {!network && form.lan_enabled && reachableUrls.length > 0 ? (
           <div className={styles.reachable}>
             <div className={styles.urlList}>
               <strong>Reachable URLs</strong>

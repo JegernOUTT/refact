@@ -574,7 +574,7 @@ impl WorkerFeed {
         guard: Arc<parking_lot::Mutex<()>>,
         client: reqwest::Client,
         project_id: String,
-        port: u16,
+        origin: String,
         nonce: &str,
         broker_secret: &str,
         managed_chats: ManagedChats,
@@ -590,7 +590,7 @@ impl WorkerFeed {
             guard,
             client,
             project_id,
-            port,
+            origin,
             instance,
             broker_secret.to_owned(),
             cancel.clone(),
@@ -614,7 +614,7 @@ async fn worker_feed(
     guard: Arc<parking_lot::Mutex<()>>,
     client: reqwest::Client,
     project: String,
-    port: u16,
+    origin: String,
     instance: String,
     token: String,
     cancel: CancellationToken,
@@ -624,7 +624,7 @@ async fn worker_feed(
     updates: watch::Sender<u64>,
     access: watch::Receiver<u64>,
 ) {
-    let url = format!("http://127.0.0.1:{port}{BUS_PATH}");
+    let url = format!("{origin}{BUS_PATH}");
     let mut attempt = 0u32;
     loop {
         let result = tokio::select! {
@@ -2314,7 +2314,7 @@ mod tests {
             Arc::new(parking_lot::Mutex::new(())),
             reqwest::Client::new(),
             PROJECT.into(),
-            port,
+            format!("http://127.0.0.1:{port}"),
             nonce,
             refact_lsp::event_bus::TEST_BROKER_SECRET,
             ManagedChats::default(),

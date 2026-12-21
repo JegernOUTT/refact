@@ -61,7 +61,11 @@ fn requested_bind_ip(config: &DaemonConfig) -> Result<IpAddr, String> {
 }
 
 fn effective_bind_ip(config: &DaemonConfig, requested_ip: IpAddr) -> IpAddr {
-    if !requested_ip.is_loopback() && !crate::daemon::auth::daemon_lan_auth_ok(config) {
+    if !config.https.enabled
+        || (!requested_ip.is_loopback()
+            && !config.paired_lan
+            && !crate::daemon::auth::daemon_lan_auth_ok(config))
+    {
         IpAddr::from([127, 0, 0, 1])
     } else {
         requested_ip
@@ -86,18 +90,15 @@ pub(super) fn bind_listener_for_mode(
     let requested_ip = requested_bind_ip(config)?;
     config.https.validate_bind(requested_ip)?;
     crate::daemon::auth::validate_hooks_auth_policy(config, requested_ip)?;
-    let ip = if multi_user {
+    let ip = if multi_user && config.https.enabled {
         requested_ip
     } else {
         effective_bind_ip(config, requested_ip)
     };
     if ip != requested_ip {
-        tracing::warn!(
-            "daemon bind {requested_ip} is non-loopback but no auth credentials are configured; \
-             falling back to 127.0.0.1 (enable auth with a username/password to allow LAN access)"
-        );
+        tracing::warn!("Daemon LAN bind {requested_ip} inactive; enable authenticated HTTPS with refact https enable");
     }
-    let addr = SocketAddr::new(config.https.http_ip(ip), config.port);
+    let addr = SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), config.port);
     let listener = TcpListener::bind(addr)
         .map_err(|error| format!("failed to bind daemon control API at {addr}: {error}"))?;
     listener
@@ -122,9 +123,26 @@ pub(crate) fn auth_policy(state: &DaemonState) -> crate::daemon::auth::DaemonAut
         password,
         hook_token: state.config.hooks.token.clone(),
         open_hooks_allowed: crate::daemon::auth::hooks_unauthenticated_allowed_for_bind(
-            &state.config.bind,
+            &state.public_ip().to_string(),
         ),
     }
+}
+
+fn worker_routes() -> Router<(Arc<DaemonState>, u16)> {
+    Router::new()
+        .route(
+            "/daemon/v1/internal/board-owner-recovery/operator",
+            post(verify_board_owner_recovery_operator).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route("/daemon/v1/worker-status", post(worker_status))
+        .route(
+            "/daemon/v1/internal/worker-ready",
+            post(worker_ready).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/daemon/v1/buddy/worker-projection",
+            post(buddy_worker_projection).layer(DefaultBodyLimit::max(65_536)),
+        )
 }
 
 pub fn make_router(state: Arc<DaemonState>, port: u16) -> Router {
@@ -153,8 +171,14 @@ pub fn make_router(state: Arc<DaemonState>, port: u16) -> Router {
             get(crate::daemon::web::handle_daemon_gui_asset),
         )
         .route("/daemon/v1/doctor", get(doctor))
-        .route("/daemon/v1/settings", post(update_settings))
-        .route("/daemon/v1/host", post(update_host))
+        .route(
+            "/daemon/v1/settings",
+            post(update_settings).route_layer(middleware::from_fn(local_network_change)),
+        )
+        .route(
+            "/daemon/v1/host",
+            post(update_host).route_layer(middleware::from_fn(local_network_change)),
+        )
         .route("/daemon/v1/restart", post(restart))
         .route("/daemon/v1/update/check", get(update_check))
         .route("/daemon/v1/update/install", post(update_install))
@@ -181,10 +205,6 @@ pub fn make_router(state: Arc<DaemonState>, port: u16) -> Router {
         .route(
             "/daemon/v1/projects/:id/operator/policy/confirm",
             post(confirm_operator_policy).layer(DefaultBodyLimit::max(16384)),
-        )
-        .route(
-            "/daemon/v1/internal/board-owner-recovery/operator",
-            post(verify_board_owner_recovery_operator).layer(DefaultBodyLimit::max(4096)),
         )
         .route(
             "/daemon/v1/projects/:id/host-release/prepare",
@@ -220,15 +240,7 @@ pub fn make_router(state: Arc<DaemonState>, port: u16) -> Router {
             "/daemon/v1/fs/browse",
             post(crate::daemon::fs_browse::browse),
         )
-        .route("/daemon/v1/worker-status", post(worker_status))
-        .route(
-            "/daemon/v1/internal/worker-ready",
-            post(worker_ready).layer(DefaultBodyLimit::max(4096)),
-        )
-        .route(
-            "/daemon/v1/buddy/worker-projection",
-            post(buddy_worker_projection).layer(DefaultBodyLimit::max(65_536)),
-        )
+        .merge(worker_routes())
         .route(
             "/daemon/v1/projects/:id/buddy-wake-grant",
             get(buddy_wake_get)
@@ -413,23 +425,34 @@ async fn count_in_flight<B>(
 
 pub(super) fn prepare(
     listener: TcpListener,
-    tls: Option<refact_server::http::https::Listener>,
     state: Arc<DaemonState>,
     port: u16,
-) -> Result<impl std::future::Future<Output = Result<(), String>>, String> {
-    let router = make_router(state.clone(), port);
+) -> Result<hyper::server::Builder<hyper::server::conn::AddrIncoming>, String> {
     let listener = Server::from_tcp(listener)
         .map_err(|error| format!("failed to create daemon server: {error}"))?;
-    super::event_bus::start_local_sources(state.clone(), port);
-    Ok(refact_server::http::https::serve(
-        listener,
-        tls,
-        router,
-        wait_for_shutdown(state),
-    ))
+    super::event_bus::start_local_sources(state, port);
+    Ok(listener)
 }
 
-async fn wait_for_shutdown(state: Arc<DaemonState>) {
+pub(super) fn callback_router(state: Arc<DaemonState>, port: u16) -> Router {
+    let guard = state.clone();
+    worker_routes()
+        .layer(middleware::from_fn(
+            move |req: hyper::Request<hyper::Body>, next: middleware::Next<hyper::Body>| {
+                let authenticated = buddy_transport_authorized(&guard, req.headers())
+                    && !super::auth::has_multiple_authorization_headers(req.headers());
+                async move {
+                    if !authenticated {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    next.run(req).await
+                }
+            },
+        ))
+        .with_state((state, port))
+}
+
+pub(super) async fn wait_for_shutdown(state: Arc<DaemonState>) {
     let mut shutdown = state.shutdown_receiver();
     if !state.is_shutting_down() {
         let _ = shutdown.recv().await;
@@ -1310,7 +1333,7 @@ async fn execute_host_release(
     Ok(json!({"action_result": outcome, "native_observation": record.map(|r| r.value)}))
 }
 
-fn update_phase_active(phase: &UpdatePhase) -> bool {
+pub(super) fn update_phase_active(phase: &UpdatePhase) -> bool {
     matches!(
         phase,
         UpdatePhase::Checking | UpdatePhase::Downloading | UpdatePhase::Restarting
@@ -1450,11 +1473,12 @@ fn bind_is_loopback(bind: &str) -> bool {
 }
 
 pub(super) fn bus_settings(state: &DaemonState, port: u16) -> SettingsResponse {
-    let info = state.daemon_info(port, state.config.bind.clone());
-    let lan_enabled = !bind_is_loopback(&state.config.bind);
-    let mdns_enabled = state.config.mdns.enabled.unwrap_or(lan_enabled);
+    let config = state.effective_config();
+    let info = state.daemon_info(port, "127.0.0.1".into());
+    let lan_enabled = !bind_is_loopback(&config.bind);
+    let mdns_enabled = config.mdns.enabled.unwrap_or(lan_enabled);
     SettingsResponse {
-        bind: state.config.bind.clone(),
+        bind: config.bind,
         lan_enabled,
         mdns_enabled,
         auth_enabled: state.config.auth.enabled,
@@ -1483,20 +1507,34 @@ struct UpdateHost {
     host: IpAddr,
 }
 
-async fn update_host(
-    State((state, _)): State<(Arc<DaemonState>, u16)>,
-    axum::Extension(identity): axum::Extension<RequestIdentity>,
-    headers: HeaderMap,
-    Json(request): Json<UpdateHost>,
+async fn local_network_change(
+    req: hyper::Request<hyper::Body>,
+    next: middleware::Next<hyper::Body>,
 ) -> Response {
-    if !crate::daemon::auth::protected_origin_allowed(&headers) {
+    if !refact_server::http::https::direct_host(&req) {
         return (
             StatusCode::FORBIDDEN,
-            Json(json!({"error": "untrusted host-change request origin"})),
+            Json(json!({"error":"Network settings require a direct local connection"})),
         )
             .into_response();
     }
-    let mut config = state.config.clone();
+    next.run(req).await
+}
+
+async fn update_host(
+    State((state, _)): State<(Arc<DaemonState>, u16)>,
+    axum::Extension(identity): axum::Extension<RequestIdentity>,
+    Json(request): Json<UpdateHost>,
+) -> Response {
+    let _guard = match state.network.get() {
+        Some(live) => Some(live.lock().await),
+        None => None,
+    };
+    let mut config = state.effective_config();
+    let old_bind = config.bind.clone();
+    if request.host != std::net::Ipv4Addr::LOCALHOST && !config.https.enabled {
+        return settings_error("Enable HTTPS before changing the listener address.");
+    }
     if let Err(error) = config.https.validate_bind(request.host) {
         return settings_error(&error);
     }
@@ -1510,7 +1548,7 @@ async fn update_host(
     if let Err(error) = crate::daemon::auth::validate_hooks_auth_policy(&config, request.host) {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": error}))).into_response();
     }
-    if config.bind == state.config.bind {
+    if config.bind == old_bind {
         return Json(json!({"restarting": false})).into_response();
     }
     if let Err(error) = TcpListener::bind(SocketAddr::new(request.host, 0)) {
@@ -1530,10 +1568,25 @@ async fn update_settings(
     axum::Extension(identity): axum::Extension<RequestIdentity>,
     Json(request): Json<UpdateSettingsRequest>,
 ) -> Response {
-    let config = match settings_config(state.config.clone(), request, identity.mode) {
+    let _guard = match state.network.get() {
+        Some(live) => Some(live.lock().await),
+        None => None,
+    };
+    let current = state.effective_config();
+    if let Some(live) = state.network.get() {
+        let settings = live.settings();
+        if request.lan_enabled == settings.ip.is_loopback() || request.mdns_enabled != settings.mdns
+        {
+            return (StatusCode::CONFLICT,Json(json!({"error":"Network settings changed. Refresh before editing credentials."}))).into_response();
+        }
+    }
+    let mut config = match settings_config(current.clone(), request, identity.mode) {
         Ok(config) => config,
         Err(error) => return settings_error(error),
     };
+    if state.network.get().is_some() {
+        config.bind = current.bind;
+    }
     if let Err(error) = crate::daemon::auth::validate_hooks_auth_policy(
         &config,
         config.bind.parse().expect("validated bind"),
@@ -1595,7 +1648,7 @@ fn settings_config(
     if let Some(password) = request.password.filter(|value| !value.is_empty()) {
         config.auth.password = Some(password);
     }
-    if request.lan_enabled && mode == MultiUserMode::Off {
+    if request.lan_enabled && mode == MultiUserMode::Off && !config.paired_lan {
         if !config.auth.enabled {
             return Err("Enabling LAN access requires authentication to be enabled.");
         }
@@ -3107,7 +3160,7 @@ mod tests {
     }
 
     #[test]
-    fn listener_ip_is_the_address_bind_listener_binds() {
+    fn daemon_control_is_always_loopback_and_public_ip_requires_opt_in() {
         use crate::daemon::config::AuthConfig;
         let with_token = AuthConfig {
             enabled: true,
@@ -3140,7 +3193,9 @@ mod tests {
             let expected: IpAddr = expected.parse().unwrap();
             assert_eq!(listener_ip(&config), expected, "{bind}");
             let bound = bind_listener(&config).unwrap().local_addr().unwrap().ip();
-            assert_eq!(bound, expected, "{bind}");
+            assert_eq!(bound, std::net::Ipv4Addr::LOCALHOST, "{bind}");
+            let (_, public) = bind_listener_for_mode(&config, false).unwrap();
+            assert_eq!(public, expected);
         }
     }
 
@@ -3551,6 +3606,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn https_legacy_host_and_credentials_reject_remote_owners_and_forwarding() {
+        use axum::extract::ConnectInfo;
+        use refact_lsp::host::auth_tokens::browser_origin::{ListenerAddr, TrustedTransport};
+        use refact_lsp::http::multiuser::PairedDevice;
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = DaemonConfig::default();
+        config.auth.enabled = true;
+        config.auth.username = Some("user".into());
+        config.auth.password = Some("pass".into());
+        let state = DaemonState::new_with_daemon_dir(
+            config,
+            EventBus::new(dir.path().join("events")),
+            Some("token".into()),
+            dir.path().to_owned(),
+            8488,
+        );
+        let router = make_router(state.clone(), 8488);
+        for route in ["/daemon/v1/host", "/daemon/v1/settings"] {
+            for paired in [false, true] {
+                for (peer, host, forwarded) in [
+                    ("192.0.2.4:1", "127.0.0.1:8443", false),
+                    ("127.0.0.1:1", "host.local:8443", false),
+                    ("127.0.0.1:1", "127.0.0.1:8443", true),
+                ] {
+                    let mut req = hyper::Request::post(route)
+                        .header("host", host)
+                        .header("origin", format!("https://{host}"))
+                        .extension(ConnectInfo(peer.parse::<SocketAddr>().unwrap()))
+                        .extension(ListenerAddr("0.0.0.0:8443".parse().unwrap()))
+                        .extension(TrustedTransport::Https)
+                        .header("content-type", "application/json");
+                    req = if paired {
+                        req.extension(PairedDevice("device".into()))
+                    } else {
+                        req.header("authorization", "Basic dXNlcjpwYXNz")
+                    };
+                    if forwarded {
+                        req = req.header("via", "proxy");
+                    }
+                    let response = router
+                        .clone()
+                        .oneshot(req.body(hyper::Body::from("{}")).unwrap())
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        response.status(),
+                        403,
+                        "{route} {peer} {host} paired={paired}"
+                    );
+                }
+            }
+        }
+        assert!(!state.is_shutting_down());
+    }
+
+    #[tokio::test]
     async fn update_settings_rejects_lan_without_credentials() {
         use hyper::{Body, Request, StatusCode};
         use tower::ServiceExt;
@@ -3562,6 +3674,14 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/daemon/v1/settings")
+                    .header("host", "127.0.0.1:8488")
+                    .extension(axum::extract::ConnectInfo(SocketAddr::from((
+                        [127, 0, 0, 1],
+                        5151,
+                    ))))
+                    .extension(refact_lsp::host::auth_tokens::browser_origin::ListenerAddr(
+                        SocketAddr::from(([127, 0, 0, 1], 8488)),
+                    ))
                     .header("content-type", "application/json")
                     .body(Body::from(
                         r#"{"lan_enabled":true,"mdns_enabled":true,"auth_enabled":false}"#,

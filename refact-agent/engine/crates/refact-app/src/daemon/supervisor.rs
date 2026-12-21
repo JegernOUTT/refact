@@ -7,9 +7,10 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::future::Future;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures::stream::{self, StreamExt};
@@ -169,6 +170,46 @@ struct WorkerSlot {
     ready_changes: watch::Sender<u64>,
 }
 
+pub(super) struct WorkerTransport {
+    callback: Option<SocketAddr>,
+    pub(super) proxy: reqwest::Client,
+    pub(super) stream: reqwest::Client,
+    bus: reqwest::Client,
+    stop: reqwest::Client,
+}
+
+impl WorkerTransport {
+    fn new(tls: Option<(SocketAddr, &[u8])>) -> reqwest::Result<Self> {
+        let builder = || refact_lsp::daemon_link::worker_client_builder(tls.map(|(_, ca)| ca));
+        let proxy_connect = Duration::from_secs(5);
+        Ok(Self {
+            callback: tls.map(|(addr, _)| addr),
+            proxy: builder()?
+                .connect_timeout(proxy_connect)
+                .timeout(Duration::from_secs(300))
+                .build()?,
+            stream: builder()?.connect_timeout(proxy_connect).build()?,
+            bus: builder()?.connect_timeout(Duration::from_secs(2)).build()?,
+            stop: builder()?
+                .timeout(Duration::from_secs(2))
+                .pool_max_idle_per_host(0)
+                .build()?,
+        })
+    }
+
+    pub(super) fn scheme(&self) -> &'static str {
+        if self.callback.is_some() {
+            "https"
+        } else {
+            "http"
+        }
+    }
+
+    pub(super) fn origin(&self, port: u16) -> String {
+        format!("{}://127.0.0.1:{port}", self.scheme())
+    }
+}
+
 pub struct Supervisor {
     pub(crate) native_exec: Arc<refact_lsp::exec::ExecRegistry>,
     pub(crate) native_shutdown: Arc<std::sync::atomic::AtomicBool>,
@@ -183,7 +224,7 @@ pub struct Supervisor {
     bus_chats: event_bus::ManagedChats,
     bus_updates: watch::Sender<u64>,
     bus_access: watch::Sender<u64>,
-    bus_client: reqwest::Client,
+    transport: OnceLock<WorkerTransport>,
     daemon_dir: PathBuf,
     daemon_auth_token: Option<String>,
     worker_forward_key: [u8; 32],
@@ -207,7 +248,6 @@ pub struct Supervisor {
     test_port_pairs: SyncMutex<VecDeque<PortPair>>,
     idle_timeout_secs: u64,
     worker_executable: Result<PathBuf, String>,
-    client: reqwest::Client,
     shutdown_tx: watch::Sender<Option<String>>,
 }
 
@@ -250,12 +290,7 @@ impl Supervisor {
             bus_chats: event_bus::ManagedChats::new(SyncRwLock::new(Default::default())),
             bus_updates: watch::channel(0).0,
             bus_access: watch::channel(0).0,
-            bus_client: reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(2))
-                .redirect(reqwest::redirect::Policy::none())
-                .no_proxy()
-                .build()
-                .expect("failed to build supervisor event-bus client"),
+            transport: OnceLock::new(),
             daemon_dir,
             daemon_auth_token,
             worker_forward_key: rand::random(),
@@ -275,13 +310,38 @@ impl Supervisor {
             test_port_pairs: SyncMutex::new(VecDeque::new()),
             idle_timeout_secs,
             worker_executable,
-            client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(2))
-                .pool_max_idle_per_host(0)
-                .no_proxy()
-                .build()
-                .expect("failed to build daemon supervisor http client"),
             shutdown_tx,
+        })
+    }
+
+    pub(super) fn enable_worker_https(
+        &self,
+        callback_addr: SocketAddr,
+        ca_der: &[u8],
+    ) -> Result<(), String> {
+        if callback_addr.ip() != Ipv4Addr::LOCALHOST || callback_addr.port() == 0 {
+            return Err("worker HTTPS callback must bind to 127.0.0.1 on a nonzero port".into());
+        }
+        let tls = std::env::var_os("REFACT_DAEMON_WORKER_CMD")
+            .is_none()
+            .then_some((callback_addr, ca_der));
+        let transport =
+            WorkerTransport::new(tls).map_err(|e| format!("build daemon worker transport: {e}"))?;
+        self.transport
+            .set(transport)
+            .map_err(|_| "worker transport already configured".into())
+    }
+
+    pub(super) fn worker_transport(&self) -> &WorkerTransport {
+        self.transport
+            .get()
+            .expect("worker launch established transport")
+    }
+
+    fn custom_worker_transport(&self) -> &WorkerTransport {
+        // In-process harnesses can install a custom worker without a daemon startup.
+        self.transport.get_or_init(|| {
+            WorkerTransport::new(None).expect("failed to build custom worker HTTP clients")
         })
     }
 
@@ -361,12 +421,13 @@ impl Supervisor {
             Health::Starting,
             Some(event_bus::worker_instance(nonce)),
         );
+        let transport = self.worker_transport();
         record.feed = Some(WorkerFeed::start(
             self.bus_hub.clone(),
             slot.feed_guard.clone(),
-            self.bus_client.clone(),
+            transport.bus.clone(),
             record.info.project_id.clone(),
-            record.info.http_port,
+            transport.origin(record.info.http_port),
             nonce,
             record.broker_secret.as_deref().unwrap_or_default(),
             self.bus_chats.clone(),
@@ -1002,6 +1063,7 @@ impl Supervisor {
         state: WorkerState,
         instance_token: &str,
     ) {
+        self.custom_worker_transport();
         let slot = self.slot_for(project_id).await;
         let mut record = slot.record.lock().await;
         record.generation = record.generation.saturating_add(1);
@@ -1690,9 +1752,21 @@ impl Supervisor {
         log_path: &Path,
     ) -> Result<tokio::process::Command, String> {
         let mut command = self.worker_command_base()?;
-        let daemon_port = *self.daemon_port.read().await;
-        let daemon_host = super::chat_client::connect_host(&self.daemon_bind.read());
-        let daemon_endpoint = format!("http://{daemon_host}:{daemon_port}");
+        let daemon_endpoint = match self.worker_transport().callback {
+            Some(addr) => format!("https://{addr}"),
+            None => {
+                let daemon_port = *self.daemon_port.read().await;
+                let daemon_host = super::chat_client::connect_host(&self.daemon_bind.read());
+                let addr = format!("{daemon_host}:{daemon_port}");
+                if !addr
+                    .parse::<SocketAddr>()
+                    .is_ok_and(|a| a.ip().is_loopback())
+                {
+                    return Err("custom HTTP worker callbacks require a loopback address".into());
+                }
+                format!("http://{addr}")
+            }
+        };
         command.args(worker_args(spec, ports, nonce, &daemon_endpoint, log_path));
         command.env(event_bus::BROKER_SECRET_ENV, broker_secret);
         command.env(super::proxy::WORKER_FORWARD_ENV, self.forward_token(nonce));
@@ -1716,6 +1790,9 @@ impl Supervisor {
 
     fn worker_command_base(&self) -> Result<tokio::process::Command, String> {
         if let Ok(command) = std::env::var("REFACT_DAEMON_WORKER_CMD") {
+            if self.custom_worker_transport().callback.is_some() {
+                return Err("cannot switch worker transport after startup".into());
+            }
             let parts = shell_words::split(&command)
                 .map_err(|error| format!("failed to parse REFACT_DAEMON_WORKER_CMD: {error}"))?;
             let Some((program, args)) = parts.split_first() else {
@@ -1725,7 +1802,13 @@ impl Supervisor {
             cmd.args(args);
             return Ok(cmd);
         }
+        if self.transport.get().and_then(|t| t.callback).is_none() {
+            return Err("worker HTTPS callback was not initialized".into());
+        }
         if let Some((path, selection)) = super::engine_update::selected(&self.daemon_dir)? {
+            if !selection.worker_https {
+                return Err("Selected engine predates verified worker HTTPS; use `refact update engine` to install a compatible build before opening projects".into());
+            }
             let mut command = tokio::process::Command::new(path);
             if !selection.direct {
                 command.arg("worker");
@@ -2029,6 +2112,17 @@ impl Supervisor {
         }
     }
 
+    fn worker_shutdown_request(&self, port: u16) -> reqwest::RequestBuilder {
+        let transport = self.worker_transport();
+        let request = transport
+            .stop
+            .post(format!("{}/v1/graceful-shutdown", transport.origin(port)));
+        match (transport.callback, &self.daemon_auth_token) {
+            (Some(_), Some(token)) => request.bearer_auth(token),
+            _ => request,
+        }
+    }
+
     async fn stop_slot_locked(
         &self,
         slot: &Arc<WorkerSlot>,
@@ -2069,12 +2163,7 @@ impl Supervisor {
         if had_child && was_ready {
             tracing::info!("worker {project_id} (pid {pid:?}): requesting graceful shutdown");
             let stage = std::time::Instant::now();
-            let answer = match self
-                .client
-                .post(format!("http://127.0.0.1:{http_port}/v1/graceful-shutdown"))
-                .send()
-                .await
-            {
+            let answer = match self.worker_shutdown_request(http_port).send().await {
                 Ok(response) => response.status().to_string(),
                 Err(error) => error.to_string(),
             };
@@ -2650,11 +2739,32 @@ mod tests {
     const HANG_GUARD: Duration =
         Duration::from_secs(READINESS_TIMEOUT.as_secs() + KILL_WAIT_TIMEOUT.as_secs());
 
+    struct RestoreDaemonDir(Option<OsString>);
+
+    impl Drop for RestoreDaemonDir {
+        fn drop(&mut self) {
+            let key = super::super::paths::DAEMON_DIR_ENV;
+            match self.0.take() {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+
     struct EnvGuard {
         keys: Vec<(&'static str, Option<String>)>,
     }
 
     impl EnvGuard {
+        fn bundled_worker() -> Self {
+            let key = "REFACT_DAEMON_WORKER_CMD";
+            let value = std::env::var(key).ok();
+            std::env::remove_var(key);
+            Self {
+                keys: vec![(key, value)],
+            }
+        }
+
         fn fake_worker() -> Option<Self> {
             let python = std::env::var("PYTHON3").unwrap_or_else(|_| "python3".to_string());
             if std::process::Command::new(&python)
@@ -2704,6 +2814,95 @@ mod tests {
                     None => std::env::remove_var(key),
                 }
             }
+        }
+    }
+
+    async fn enable_https(
+        supervisor: &Supervisor,
+        dir: &Path,
+    ) -> refact_server::http::https::Listener {
+        let listener = refact_server::http::https::Listener::internal(0, dir)
+            .await
+            .unwrap();
+        supervisor
+            .enable_worker_https(listener.local_addr(), listener.ca_der())
+            .unwrap();
+        listener
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(daemon)]
+    async fn worker_https_verifies_the_local_ca_and_refuses_redirects_and_plaintext() {
+        use axum::{response::Redirect, routing::get, Router};
+        use refact_server::http::https::Listener;
+        use tokio_util::task::AbortOnDropHandle;
+
+        let _worker_command = EnvGuard::bundled_worker();
+        let dir = tempfile::tempdir().unwrap();
+        let supervisor = Supervisor::new(
+            EventBus::new(dir.path().join("events.jsonl")),
+            dir.path().join("daemon"),
+            8488,
+        );
+        let callback = enable_https(&supervisor, dir.path()).await;
+        assert!(supervisor
+            .enable_worker_https(callback.local_addr(), callback.ca_der())
+            .is_err());
+        let worker = Listener::internal(0, dir.path()).await.unwrap();
+        let other = Listener::internal(0, &dir.path().join("other"))
+            .await
+            .unwrap();
+        let transport = supervisor.worker_transport();
+        let endpoint = transport.origin(worker.local_addr().port());
+        let untrusted = transport.origin(other.local_addr().port());
+        let other_client = refact_lsp::daemon_link::worker_client_builder(Some(other.ca_der()))
+            .unwrap()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let callback_client = {
+            use refact_lsp::daemon_link::daemon_callback_client;
+            let key = super::super::paths::DAEMON_DIR_ENV;
+            let _restore = RestoreDaemonDir(std::env::var_os(key));
+            std::env::set_var(key, dir.path().join("missing"));
+            assert!(daemon_callback_client(&endpoint).await.is_err());
+            std::env::set_var(key, dir.path());
+            daemon_callback_client(&endpoint).await.unwrap()
+        };
+        let router = Router::new()
+            .route("/", get(|| async { Redirect::temporary("/redirected") }))
+            .route("/redirected", get(|| async { "redirect followed" }));
+        let _worker = AbortOnDropHandle::new(tokio::spawn(
+            worker.serve_internal(router.clone(), std::future::pending()),
+        ));
+        let _other = AbortOnDropHandle::new(tokio::spawn(
+            other.serve_internal(router, std::future::pending()),
+        ));
+        let server = axum::Server::try_bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let plain = format!("http://{}", server.local_addr());
+        let plain_router = Router::new().route("/", get(|| async { "plaintext accepted" }));
+        let _plain =
+            AbortOnDropHandle::new(tokio::spawn(server.serve(plain_router.into_make_service())));
+        assert_eq!(
+            other_client.get(&untrusted).send().await.unwrap().status(),
+            307
+        );
+        let legacy = refact_lsp::daemon_link::daemon_callback_client(&plain)
+            .await
+            .unwrap();
+        assert_eq!(legacy.get(&plain).send().await.unwrap().status(), 200);
+        let clients = [
+            &transport.proxy,
+            &transport.stream,
+            &transport.bus,
+            &transport.stop,
+            &callback_client,
+        ];
+        for client in clients {
+            let get = |url: &str| client.get(url).timeout(Duration::from_secs(5)).send();
+            assert_eq!(get(&endpoint).await.unwrap().status(), 307);
+            assert!(get(&untrusted).await.unwrap_err().is_connect());
+            assert!(get(&plain).await.is_err());
         }
     }
 
@@ -2770,12 +2969,7 @@ mod tests {
         use refact_server::http::routers::v1::bug_report::{read_redacted_lines, resolve_engine_log};
         use std::io::Write;
 
-        let _worker_command = std::env::var("REFACT_DAEMON_WORKER_CMD").ok().map(|value| {
-            std::env::remove_var("REFACT_DAEMON_WORKER_CMD");
-            EnvGuard {
-                keys: vec![("REFACT_DAEMON_WORKER_CMD", Some(value))],
-            }
-        });
+        let _worker_command = EnvGuard::bundled_worker();
         let dir = tempfile::tempdir().unwrap();
         let daemon_dir = dir.path().join(native_file_name("daemon-", ""));
         let supervisor = Supervisor::new(
@@ -2783,6 +2977,7 @@ mod tests {
             daemon_dir.clone(),
             0,
         );
+        let _listener = enable_https(&supervisor, dir.path()).await;
         let spec = test_launch_spec(dir.path().join("project"));
         let path = supervisor.worker_log_path(&spec).unwrap();
         let logs_dir = daemon_dir.join("logs");
@@ -2934,22 +3129,15 @@ mod tests {
     #[serial_test::serial(daemon)]
     async fn worker_command_preserves_relative_daemon_dir_across_project_cwd() {
         const KEY: &str = super::super::paths::DAEMON_DIR_ENV;
-        struct Restore(Option<OsString>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                match self.0.take() {
-                    Some(value) => std::env::set_var(KEY, value),
-                    None => std::env::remove_var(KEY),
-                }
-            }
-        }
-        let _restore = Restore(std::env::var_os(KEY));
+        let _restore = RestoreDaemonDir(std::env::var_os(KEY));
+        let _worker_command = EnvGuard::bundled_worker();
         let dir = tempfile::tempdir().unwrap();
         let supervisor = Supervisor::new(
             EventBus::new(dir.path().join("events.jsonl")),
             dir.path().join("daemon"),
             8488,
         );
+        let _listener = enable_https(&supervisor, dir.path()).await;
         let spec = test_launch_spec(dir.path().join("project"));
         let log = supervisor.worker_log_path(&spec).unwrap();
         let ports = PortPair {
@@ -2984,7 +3172,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(daemon)]
     async fn worker_command_sets_daemon_auth_token_env() {
+        let _worker_command = EnvGuard::bundled_worker();
         let dir = tempfile::tempdir().unwrap();
         let supervisor = Supervisor::new_with_cron_pending(
             EventBus::new(dir.path().join("events.jsonl")),
@@ -2996,6 +3186,8 @@ mod tests {
             Some("secret-token".to_string()),
             crate::daemon::state::resolve_current_executable(),
         );
+        assert!(supervisor.worker_command_base().is_err());
+        let listener = enable_https(&supervisor, dir.path()).await;
         let spec = test_launch_spec(dir.path().join("project"));
         let log_path = supervisor.worker_log_path(&spec).unwrap();
         let command = supervisor
@@ -3025,6 +3217,16 @@ mod tests {
 
         assert_eq!(token.as_deref(), Some("secret-token"));
         assert!(!args.iter().any(|arg| arg.contains("secret-token")));
+        let endpoint = format!("https://{}", listener.local_addr());
+        assert!(args
+            .windows(2)
+            .any(|pair| pair[0] == "--daemon-endpoint" && pair[1] == endpoint));
+        let shutdown = supervisor.worker_shutdown_request(8111).build().unwrap();
+        assert_eq!(
+            shutdown.url().as_str(),
+            "https://127.0.0.1:8111/v1/graceful-shutdown"
+        );
+        assert_eq!(shutdown.headers()["authorization"], "Bearer secret-token");
         assert_eq!(
             args.windows(2)
                 .find(|pair| pair[0] == "--logs-to-file")
@@ -3042,19 +3244,66 @@ mod tests {
         );
         assert_eq!(env("REFACT_EVENT_BUS_BROKER_TOKEN"), None);
         assert!(!args.iter().any(|arg| arg.contains("broker-secret")));
+        std::env::set_var("REFACT_DAEMON_WORKER_CMD", "custom-worker");
+        assert!(supervisor.worker_command_base().is_err());
+        let custom = Supervisor::new(
+            EventBus::new(dir.path().join("custom-events.jsonl")),
+            dir.path().join("custom"),
+            8488,
+        );
+        custom
+            .enable_worker_https(listener.local_addr(), listener.ca_der())
+            .unwrap();
+        let custom_command = custom.worker_command_base().unwrap();
+        assert_eq!(custom_command.as_std().get_program(), "custom-worker");
+        assert_eq!(
+            custom.worker_transport().origin(8111),
+            "http://127.0.0.1:8111"
+        );
+        std::env::remove_var("REFACT_DAEMON_WORKER_CMD");
+        assert!(custom.worker_command_base().is_err());
     }
 
     #[cfg(unix)]
-    #[test]
+    #[tokio::test]
     #[serial_test::serial(daemon)]
-    fn worker_command_uses_supplied_executable_after_atomic_replacement() {
-        let _worker_command = EnvGuard {
-            keys: vec![(
-                "REFACT_DAEMON_WORKER_CMD",
-                std::env::var("REFACT_DAEMON_WORKER_CMD").ok(),
-            )],
-        };
-        std::env::remove_var("REFACT_DAEMON_WORKER_CMD");
+    async fn worker_command_rejects_pre_https_selection_before_spawn() {
+        use std::os::unix::fs::PermissionsExt;
+        let _worker_command = EnvGuard::bundled_worker();
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let installed = root.join("installed-engine");
+        std::fs::create_dir(&installed).unwrap();
+        std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let hash = "a".repeat(64);
+        std::fs::write(installed.join(format!("engine-{hash}")), b"old").unwrap();
+        std::fs::write(
+            installed.join("selected.json"),
+            serde_json::json!({"version":"8.8.0","sha256":hash,"direct":true}).to_string(),
+        )
+        .unwrap();
+        let supervisor = Supervisor::new(
+            EventBus::new(dir.path().join("events.jsonl")),
+            root.clone(),
+            8488,
+        );
+        let _callback = enable_https(&supervisor, dir.path()).await;
+        let (_, legacy) = super::super::engine_update::selected(&root)
+            .unwrap()
+            .unwrap();
+        assert!(!legacy.worker_https);
+        let error = supervisor.worker_command_base().unwrap_err();
+        assert!(error.contains("refact update engine"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(daemon)]
+    async fn worker_command_uses_supplied_executable_after_atomic_replacement() {
+        let _worker_command = EnvGuard::bundled_worker();
         let dir = tempfile::tempdir().unwrap();
         let executable = dir.path().join("refact-agent");
         let replacement = dir.path().join("refact-agent.new");
@@ -3072,6 +3321,7 @@ mod tests {
             Ok(stable_path.clone()),
         );
 
+        let _listener = enable_https(&supervisor, dir.path()).await;
         std::fs::rename(&replacement, &executable).unwrap();
         let command = supervisor.worker_command_base().unwrap();
 

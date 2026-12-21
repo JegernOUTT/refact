@@ -141,7 +141,7 @@ pub(super) async fn authorize(
     let account = matches!(identity.caller, Caller::Account(_));
     let owner = identity.caller == Caller::Owner;
     identity.disable_allowed =
-        state.listener_ip.is_loopback() || auth::daemon_lan_auth_ok(&state.config);
+        state.public_ip().is_loopback() || auth::daemon_lan_auth_ok(&state.config);
     if project.is_none() {
         identity.setup_allowed = false;
         identity.resume_allowed = false;

@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pair this device · Refact</title>
+  <style nonce="__NONCE__">
+    :root { color-scheme: light dark; font: 100%/1.5 system-ui, sans-serif }
+    body { display: grid; margin: 0; padding: 1rem; min-height: 92svh; place-items: center }
+    main { max-width: 28rem; min-width: 0; overflow-wrap: anywhere }
+    h1 { margin: .4rem 0; line-height: 1.2 }
+    details { margin-block: 1.25rem; font-size: .95rem }
+    summary { cursor: pointer; font-weight: 600 }
+    input, button, a { box-sizing: border-box; width: 100%; margin-block: .35rem;
+      border-radius: .5rem; border: 1px solid; padding: .7rem; font: inherit }
+    button, a { display: block; background: #3458cc; color: white; font-weight: 600;
+      border: 0; text-align: center; cursor: pointer; text-decoration: none }
+    code { display: block; font-size: 2.2rem; letter-spacing: .16em; text-align: center }
+    [hidden] { display: none }
+  </style>
+</head>
+<body>
+  <main>
+    <strong>Refact</strong>
+    <h1>Pair this device</h1>
+    <p>Pairing grants <strong>full owner access</strong>, including files, tools and commands.
+      Use only a private browser on a device you trust.</p>
+    <details>
+      <summary>Before pairing: verify the host</summary>
+      <ol>
+        <li>On the host, open Network Access. Transfer only the public CA certificate
+          to this device over a trusted channel. Never transfer a private key.</li>
+        <li>Compare the certificate’s SHA-256 fingerprint with the one on the host.
+          If they match, install and trust the certificate on this device.</li>
+        <li>Open the invitation in this browser. Never bypass a certificate warning.</li>
+      </ol>
+    </details>
+    <form hidden autocomplete="off">
+      <label for="device">Device name</label>
+      <input id="device" required maxlength="64" placeholder="My phone" autocomplete="off">
+      <button>Request pairing</button>
+    </form>
+    <div role="status" aria-live="polite">
+      <code></code>
+      <p id="status">Open a fresh invitation from Network Access on the host. JavaScript is required.</p>
+    </div>
+    <a href="/" hidden>Open Refact</a>
+  </main>
+  <script nonce="__NONCE__">
+    (() => {
+      let token = location.hash.slice(1);
+      history.replaceState(null, '', location.pathname);
+      if (!window.isSecureContext || !/^[0-9a-f]{32}$/.test(token)) return;
+      const form = document.querySelector('form');
+      const device = document.querySelector('#device');
+      const message = document.querySelector('#status');
+      const code = document.querySelector('code');
+      form.hidden = false;
+      message.textContent = '';
+      async function post(action, body) {
+        const response = await fetch('/_refact/pair/' + action, {
+          method: 'POST', mode: 'same-origin', credentials: 'same-origin',
+          redirect: 'error', cache: 'no-store', referrerPolicy: 'same-origin',
+          headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)
+        });
+        if (!response.ok) throw new Error();
+        return response.json();
+      }
+      form.addEventListener('submit', async event => {
+        event.preventDefault();
+        const name = device.value.trim();
+        if (!/^[\p{L}\p{N} ._'()-]+$/u.test(name)) {
+          message.textContent = 'Use letters, numbers, spaces or simple punctuation in the name.';
+          return;
+        }
+        form.hidden = true;
+        message.textContent = 'Requesting pairing…';
+        try {
+          const claim = await post('claim', {token, name});
+          token = '';
+          code.textContent = claim.code;
+          message.textContent = 'Compare all six digits with Network Access on the host. '
+            + 'Approve there only if they match. Keep this page open while you wait.';
+          for (let i = 0; i < 150; i++) {
+            await new Promise(resolve => setTimeout(resolve, 2000));
+            const result = await post('exchange', {id: claim.id, secret: claim.secret});
+            if (result.paired) {
+              code.textContent = '';
+              message.textContent = 'Paired. You can revoke this device on the host at any time.';
+              document.querySelector('a').hidden = false;
+              return;
+            }
+          }
+        } catch {
+          token = '';
+        }
+        code.textContent = '';
+        message.textContent = 'Pairing did not complete. Check Network Access on the host '
+          + 'and ask for a fresh invitation.';
+      });
+    })();
+  </script>
+</body>
+</html>

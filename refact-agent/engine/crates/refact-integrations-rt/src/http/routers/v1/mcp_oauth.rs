@@ -1,10 +1,13 @@
 use std::collections::HashMap;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, Response, StatusCode};
+use axum::{Extension, Router};
 use hyper::Body;
+use refact_providers::litellm::MCP_OAUTH_CALLBACK_PATH;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
@@ -17,6 +20,9 @@ use crate::integrations::mcp::mcp_auth::{
     ensure_oauth2_pkce_auth_type, load_private_tokens, save_private_tokens, clear_private_tokens,
     validate_native_config,
 };
+
+#[derive(Clone, Default)]
+pub struct WorkerCallbacks(Arc<parking_lot::Mutex<tokio::task::JoinSet<()>>>);
 
 fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -186,8 +192,108 @@ struct McpOAuthStartResponse {
     authorize_url: String,
 }
 
+struct LoopbackCallback {
+    owner: WorkerCallbacks,
+    server: hyper::server::Builder<hyper::server::conn::AddrIncoming>,
+}
+
+fn callback_target(
+    configured: Option<String>,
+    worker: Option<Extension<WorkerCallbacks>>,
+    http_port: u16,
+) -> Result<(String, Option<LoopbackCallback>), ScratchError> {
+    if let Some(url) = configured {
+        return Ok((url, None));
+    }
+    let Some(Extension(owner)) = worker else {
+        return Ok((native_callback_url(None, http_port)?, None));
+    };
+    let server =
+        hyper::Server::try_bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).map_err(|e| {
+            ScratchError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("Bind MCP OAuth loopback callback: {e}"),
+            )
+        })?;
+    let url = native_callback_url(None, server.local_addr().port())?;
+    Ok((
+        url,
+        Some(LoopbackCallback {
+            owner,
+            server,
+        }),
+    ))
+}
+
+fn register_flow(app: &AppState, id: &str, path: &str, callback: Option<LoopbackCallback>) -> bool {
+    let Some(LoopbackCallback {
+        owner,
+        server,
+    }) = callback
+    else {
+        return event_state::remember_oauth_flow(&app.gcx, id, path, None);
+    };
+    let stop = app.gcx.shutdown.child_token();
+    if !event_state::remember_oauth_flow(&app.gcx, id, path, Some(stop.clone().drop_guard())) {
+        return false;
+    }
+    let host = server.local_addr().to_string();
+    let router = Router::new()
+        .route(
+            MCP_OAUTH_CALLBACK_PATH,
+            axum::routing::get(loopback_callback).head(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+        )
+        .with_state((app.clone(), id.to_string(), host));
+    let mut tasks = owner.0.lock();
+    while let Some(result) = tasks.try_join_next() {
+        if let Err(error) = result {
+            warn!("MCP OAuth callback task: {error}");
+        }
+    }
+    tasks.spawn(async move {
+        let server = server
+            .http1_only(true)
+            .http1_keepalive(false)
+            .http1_header_read_timeout(Duration::from_secs(10))
+            .serve(router.into_make_service())
+            .with_graceful_shutdown(async move {
+                tokio::select! {
+                    _ = stop.cancelled() => (),
+                    _ = tokio::time::sleep(event_state::OAUTH_FLOW_TTL) => (),
+                }
+            });
+        if let Err(error) = server.await {
+            warn!("MCP OAuth callback server: {error}");
+        }
+    });
+    true
+}
+
+async fn loopback_callback(
+    State((app, id, host)): State<(AppState, String, String)>,
+    headers: HeaderMap,
+    Query(query): Query<McpOAuthCallbackQuery>,
+) -> Result<Response<Body>, ScratchError> {
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let refused = || ScratchError::new(StatusCode::BAD_REQUEST, "Invalid OAuth callback".into());
+    if hosts.next().and_then(|v| v.to_str().ok()) != Some(host.as_str()) || hosts.next().is_some() {
+        return Err(refused());
+    }
+    let state = query.state.as_deref().ok_or_else(refused)?;
+    if gateway_oauth::find_session_by_state(state).await.as_deref() != Some(&id)
+        && MCPOAuthSessionManager::find_session_id_by_state(state)
+            .await
+            .as_deref()
+            != Some(&id)
+    {
+        return Err(refused());
+    }
+    handle_v1_mcp_oauth_callback(State(app), Query(query)).await
+}
+
 pub async fn handle_v1_mcp_oauth_start(
     State(app): State<AppState>,
+    worker: Option<Extension<WorkerCallbacks>>,
     headers: HeaderMap,
     body_bytes: hyper::body::Bytes,
 ) -> Result<Response<Body>, ScratchError> {
@@ -206,18 +312,18 @@ pub async fn handle_v1_mcp_oauth_start(
         .map_err(|e| ScratchError::new(StatusCode::CONFLICT, e))?;
 
     let http_port = gcx.cmdline.http_port;
-    let redirect_uri = match managed_identity {
-        Some(_) => crate::providers::litellm_mcp::gateway_callback_url(&req.config_path, http_port)
+    let configured = match managed_identity {
+        Some(_) => crate::providers::litellm_mcp::gateway_callback_override(&req.config_path)
             .await
-            .map_err(|e| ScratchError::new(StatusCode::CONFLICT, e))?
-            .ok_or_else(|| {
-                ScratchError::new(
-                    StatusCode::CONFLICT,
-                    "Managed LiteLLM connection is no longer active".to_string(),
-                )
-            })?,
-        None => native_callback_url(gcx.cmdline.mcp_oauth_callback_url.as_deref(), http_port)?,
+            .map_err(|e| ScratchError::new(StatusCode::CONFLICT, e))?,
+        None => gcx
+            .cmdline
+            .mcp_oauth_callback_url
+            .as_deref()
+            .map(|url| native_callback_url(Some(url), http_port))
+            .transpose()?,
     };
+    let (redirect_uri, callback) = callback_target(configured, worker, http_port)?;
 
     let config_content = tokio::fs::read_to_string(&req.config_path)
         .await
@@ -299,7 +405,7 @@ pub async fn handle_v1_mcp_oauth_start(
         )
         .await
         .map_err(|e| ScratchError::new(StatusCode::BAD_GATEWAY, e))?;
-        if !event_state::remember_oauth_flow(&gcx, &session_id, &req.config_path) {
+        if !register_flow(&app, &session_id, &req.config_path, callback) {
             gateway_oauth::cancel(&session_id).await;
             return Err(ScratchError::new(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -349,7 +455,7 @@ pub async fn handle_v1_mcp_oauth_start(
     .await
     .map_err(|e| ScratchError::new(StatusCode::BAD_GATEWAY, e))?;
 
-    if !event_state::remember_oauth_flow(&gcx, &session_id, &req.config_path) {
+    if !register_flow(&app, &session_id, &req.config_path, callback) {
         MCPOAuthSessionManager::cancel_oauth_flow(&session_id).await;
         return Err(ScratchError::new(
             StatusCode::TOO_MANY_REQUESTS,
@@ -371,7 +477,7 @@ fn native_callback_url(
 ) -> Result<String, ScratchError> {
     let Some(value) = value else {
         return Ok(format!(
-            "http://127.0.0.1:{http_port}/v1/mcp/oauth/callback"
+            "http://127.0.0.1:{http_port}{MCP_OAUTH_CALLBACK_PATH}"
         ));
     };
     let invalid = || {
@@ -884,7 +990,10 @@ mod tests {
         .unwrap()
     }
 
-    async fn fake_gateway() -> String {
+    async fn fake_gateway() -> (
+        String,
+        tokio_util::task::AbortOnDropHandle<Result<(), hyper::Error>>,
+    ) {
         use axum::http::Uri;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -909,17 +1018,127 @@ mod tests {
                     .unwrap()
             }
         });
-        tokio::spawn(
+        let task = tokio::spawn(
             axum::Server::from_tcp(listener)
                 .unwrap()
                 .serve(app.into_make_service()),
         );
-        base
+        (base, tokio_util::task::AbortOnDropHandle::new(task))
+    }
+
+    #[test]
+    fn configured_and_standalone_redirects_do_not_open_worker_callbacks() {
+        let hosted = "https://refact.example.com/project/v1/mcp/oauth/callback";
+        let worker = Some(Extension(WorkerCallbacks::default()));
+        let (url, callback) = callback_target(Some(hosted.into()), worker, 1197).unwrap();
+        assert_eq!(url, hosted);
+        assert!(callback.is_none());
+        let (url, callback) = callback_target(None, None, 1197).unwrap();
+        assert_eq!(url, "http://127.0.0.1:1197/v1/mcp/oauth/callback");
+        assert!(callback.is_none());
+    }
+
+    #[tokio::test]
+    async fn worker_redirect_only_accepts_its_own_get_callback_and_closes_with_the_flow() {
+        let (base, _gateway) = fake_gateway().await;
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let file = gcx.config_dir.join("mcp_http_test.yaml");
+        let path = file.to_str().unwrap();
+        std::fs::write(
+            path,
+            format!("url: {base}/srv/mcp\nauth_type: oauth2_pkce\n"),
+        )
+        .unwrap();
+        let session: Box<dyn crate::integrations::sessions::IntegrationSession> = Box::new(
+            crate::integrations::mcp::session_mcp::SessionMCP::detached(path),
+        );
+        gcx.integration_sessions
+            .lock()
+            .await
+            .insert(path.into(), Arc::new(tokio::sync::Mutex::new(session)));
+        event_state::admit_test_mcp_paths(&gcx, &[path]);
+        let worker = WorkerCallbacks::default();
+        let start = || async {
+            let body = serde_json::json!({"config_path": path});
+            let response = handle_v1_mcp_oauth_start(
+                State(app.clone()),
+                Some(Extension(worker.clone())),
+                HeaderMap::new(),
+                serde_json::to_vec(&body).unwrap().into(),
+            )
+            .await
+            .unwrap();
+            let credentials: serde_json::Value =
+                serde_json::from_str(&body_text(response).await).unwrap();
+            let auth = url::Url::parse(credentials["authorize_url"].as_str().unwrap()).unwrap();
+            let params: HashMap<_, _> = auth.query_pairs().into_owned().collect();
+            let redirect = url::Url::parse(&params["redirect_uri"]).unwrap();
+            assert_eq!(redirect.scheme(), "http");
+            assert_eq!(redirect.host_str(), Some("127.0.0.1"));
+            assert_eq!(redirect.path(), "/v1/mcp/oauth/callback");
+            assert_ne!(redirect.port().unwrap(), gcx.cmdline.http_port);
+            (
+                redirect,
+                params["state"].clone(),
+                credentials["session_id"].as_str().unwrap().to_string(),
+            )
+        };
+        let (redirect, state, id) = start().await;
+        let (other, other_state, other_id) = start().await;
+        assert_ne!(redirect.port(), other.port());
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let url = format!("{redirect}?state={state}&error=access_denied");
+        for (request, expected) in [
+            (client.get(redirect.join("/v1/ping").unwrap()), 404),
+            (client.head(&url), 405),
+            (client.post(&url), 405),
+            (client.get(&url).header("host", "example.test"), 400),
+            (
+                client.get(format!(
+                    "{redirect}?state={other_state}&error=access_denied"
+                )),
+                400,
+            ),
+        ] {
+            assert_eq!(request.send().await.unwrap().status().as_u16(), expected);
+        }
+        assert_eq!(
+            MCPOAuthSessionManager::find_session_id_by_state(&other_state).await,
+            Some(other_id.clone())
+        );
+        let response = client.get(&url).send().await.unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        assert!(response.text().await.unwrap().contains("(access_denied)"));
+        assert!(event_state::oauth_flow_path(&gcx, &id).is_none());
+        let cancel = serde_json::json!({"session_id": other_id});
+        handle_v1_mcp_oauth_cancel(
+            State(app.clone()),
+            HeaderMap::new(),
+            serde_json::to_vec(&cancel).unwrap().into(),
+        )
+        .await
+        .unwrap();
+        let mut tasks = std::mem::take(&mut *worker.0.lock());
+        assert_eq!(tasks.len(), 2);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(result) = tasks.join_next().await {
+                result.unwrap();
+            }
+        })
+        .await
+        .expect("completed and cancelled callback sockets must both close");
+        assert!(client.get(redirect).send().await.unwrap_err().is_connect());
+        assert!(client.get(other).send().await.unwrap_err().is_connect());
     }
 
     #[tokio::test]
     async fn test_managed_callback_error_cancels_flow_without_reflection() {
-        let base = fake_gateway().await;
+        let (base, _gateway) = fake_gateway().await;
         let resolver: gateway_oauth::HeaderResolver =
             Arc::new(|_url: String| Box::pin(async { Ok(Some(std::collections::HashMap::new())) }));
         let (session_id, auth_url) = gateway_oauth::start_flow_with(
@@ -946,7 +1165,8 @@ mod tests {
         assert!(event_state::remember_oauth_flow(
             &gcx,
             &session_id,
-            "/tmp/managed-callback-error.yaml"
+            "/tmp/managed-callback-error.yaml",
+            None,
         ));
         let response = callback_provider_error(&gcx, Some(&state), "<script>evil-code</script>")
             .await
@@ -960,7 +1180,7 @@ mod tests {
 
     #[tokio::test]
     async fn managed_callback_and_operator_exchange_reject_wrong_issuer_without_reflection() {
-        let base = fake_gateway().await;
+        let (base, _gateway) = fake_gateway().await;
         let mut gcx = crate::global_context::tests::make_test_gcx().await;
         Arc::get_mut(&mut gcx).unwrap().cmdline.daemon_auth_token = Some("operator".into());
         let app = AppState::from_gcx(gcx.clone()).await;
@@ -995,7 +1215,7 @@ mod tests {
                 .unwrap()
                 .1
                 .into_owned();
-            assert!(event_state::remember_oauth_flow(&gcx, &id, path));
+            assert!(event_state::remember_oauth_flow(&gcx, &id, path, None));
 
             let response = if browser_callback {
                 let query = McpOAuthCallbackQuery {
