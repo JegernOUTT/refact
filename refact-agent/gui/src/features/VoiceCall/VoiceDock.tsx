@@ -32,8 +32,8 @@ import { VoiceContext } from "./voiceContext";
 import {
   VoiceSession,
   canStart,
+  invokesCommand,
   ordinaryChat,
-  reviewedReply,
 } from "./voiceSession";
 import { microphoneBusy, watchMicrophone } from "./microphone";
 import styles from "./VoiceDock.module.css";
@@ -178,121 +178,82 @@ function LiveDock({ session, chatId }: Controls) {
   // disconnected call that keeps its chat hands the controls back to it.
   const owns = useVoiceOwnsAutomation(chatId);
   const { task } = session.snapshot();
-  const answer = useAppSelector((state) =>
-    task?.sent
-      ? reviewedReply(selectRuntimeById(state, chatId), task)
-      : undefined,
-  );
   const ready = useAppSelector((state) => canStart(state, chatId));
   const model = useAppSelector(
     (state) => selectRuntimeById(state, chatId)?.thread.model,
   );
   const summary = automation.active ? automationSummary(automation) : undefined;
+  const target = model ? model : "this chat";
+  const held = task !== undefined && !task.sent && invokesCommand(task.text);
+  const status = task?.accepted
+    ? `Sent to ${target}. The reply will be read aloud if it can be shared.`
+    : task?.sent
+      ? `Sending to ${target}…`
+      : held
+        ? "Requests with / or @ commands need your confirmation."
+        : `Waiting to send to ${target}…`;
   return (
     <div className={styles.dock} data-composer-no-expand="true">
       <VoiceBar view={view} />
       {owns && (automation.active || automation.error !== undefined) && (
         <AutomationStrip automation={automation} />
       )}
-      {task && !view.paused && (
+      {task && (
         <div
           className={styles.review}
           role="group"
           aria-label="Voice request"
           data-testid="voice-request"
         >
-          {task.sent ? (
-            answer ? (
-              <>
-                <strong>Share this text with OpenAI for a spoken reply?</strong>
-                <div className={styles.preview} dir="auto">
-                  {answer}
-                </div>
-                <div className={styles.actions}>
-                  <KitButton onClick={() => task.resolve("private")}>
-                    Keep private
-                  </KitButton>
-                  <KitButton
-                    variant="primary"
-                    onClick={() => session.speak(task, answer)}
-                  >
-                    Speak reply
-                  </KitButton>
-                </div>
-              </>
-            ) : (
-              <div className={styles.actions}>
-                <span role="status">
-                  Waiting for a confirmed reply in chat…
-                </span>
+          <div className={styles.preview} dir="auto">
+            {task.text}
+          </div>
+          {summary && (
+            <div className={styles.context} data-testid="voice-request-context">
+              <span>Active now: {summary}.</span>
+            </div>
+          )}
+          <div className={styles.actions}>
+            <span role="status">{status}</span>
+            {automation.active && (
+              <KitTooltip
+                label="Speak status"
+                hint="Codex Voice hears only counts from this chat: workflow done of total, running and paused watches, computer use on or off."
+              >
+                <KitButton
+                  disabled={view.paused}
+                  onClick={() => task.resolve(AUTOMATION_STATUS)}
+                  data-testid="voice-request-status"
+                >
+                  Speak status
+                </KitButton>
+              </KitTooltip>
+            )}
+            {task.sent ? (
+              <KitTooltip
+                label="Keep private"
+                hint="The reply stays in chat and is not sent to OpenAI to be read aloud."
+              >
                 <KitButton onClick={() => task.resolve("private")}>
                   Keep private
                 </KitButton>
-              </div>
-            )
-          ) : (
-            <>
-              <strong>
-                Send this voice request to {model ? model : "this chat"}?
-              </strong>
-              <div className={styles.preview} dir="auto">
-                {task.text}
-              </div>
-              {(summary !== undefined || automation.running) && (
-                <div
-                  className={styles.context}
-                  data-testid="voice-request-context"
-                >
-                  {summary && <span>Active now: {summary}.</span>}
-                  {automation.running && (
-                    <span>
-                      A queued request runs after the current response and
-                      tools.
-                    </span>
-                  )}
-                </div>
-              )}
-              <div className={styles.actions}>
-                <KitButton onClick={() => task.resolve("declined")}>
-                  Decline
-                </KitButton>
-                {automation.active && (
-                  <KitTooltip
-                    label="Handled in Refact"
-                    hint="Tell voice you dealt with it here. Nothing is sent to chat."
-                  >
-                    <KitButton
-                      onClick={() => task.resolve("private")}
-                      data-testid="voice-request-handled"
-                    >
-                      Handled in Refact
-                    </KitButton>
-                  </KitTooltip>
-                )}
-                {automation.available && (
-                  <KitTooltip
-                    label="Speak status"
-                    hint="Codex Voice hears only counts from this chat: workflow done of total, running and paused watches, computer use on or off."
-                  >
-                    <KitButton
-                      onClick={() => task.resolve(AUTOMATION_STATUS)}
-                      data-testid="voice-request-status"
-                    >
-                      Speak status
-                    </KitButton>
-                  </KitTooltip>
-                )}
-                <KitButton
-                  variant="primary"
-                  disabled={!ready}
-                  onClick={() => session.confirm(task)}
-                  data-testid="voice-request-send"
-                >
-                  {automation.running ? "Queue in chat" : "Send to chat"}
-                </KitButton>
-              </div>
-            </>
-          )}
+              </KitTooltip>
+            ) : (
+              <KitButton onClick={() => task.resolve("declined")}>
+                Cancel
+              </KitButton>
+            )}
+            {held && (
+              <KitButton
+                variant="primary"
+                disabled={!ready || view.paused}
+                onClick={() => session.confirm(task)}
+                data-testid="voice-request-send"
+              >
+                Send to chat
+              </KitButton>
+            )}
+          </div>
         </div>
       )}
     </div>

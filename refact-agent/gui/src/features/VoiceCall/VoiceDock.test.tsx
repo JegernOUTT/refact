@@ -8,6 +8,7 @@ import {
   fireEvent,
   screen,
   waitFor,
+  within,
 } from "../../utils/test-utils";
 import {
   server,
@@ -30,6 +31,8 @@ import {
   setChatModel,
   updateChatRuntimeFromSessionState,
 } from "../Chat/Thread/actions";
+import * as thread from "../Chat/Thread/actions";
+import { setFreshSendUnknown } from "../Chat/Thread/draftSettings";
 import { selectRuntimeById } from "../Chat/Thread/selectors";
 import { setApiKey } from "../Config/configSlice";
 import { setUpStore } from "../../app/store";
@@ -41,7 +44,7 @@ import {
   releaseMicrophone,
   microphoneBusy,
 } from "./microphone";
-import { VoiceSession, reviewedReply } from "./voiceSession";
+import { VoiceSession, invokesCommand, reviewedReply } from "./voiceSession";
 
 const act = testingAct as typeof DomAct;
 const revision = "12345678901234567890123456789012.0000000000000001";
@@ -54,6 +57,14 @@ const config = {
 const render = composerRenderer({ modes: [] });
 const device = Object.getOwnPropertyDescriptor(navigator, "mediaDevices");
 const button = (name: string) => screen.getByRole("button", { name });
+const approval = {
+  type: "confirmation" as const,
+  tool_name: "example",
+  tool_call_id: "one",
+  rule: "confirm",
+  command: "sample",
+  integr_config_path: null,
+};
 
 beforeEach(() => {
   server.use(
@@ -110,8 +121,11 @@ function fixture() {
   return { chat, id, rt };
 }
 
-async function composer() {
-  const { chat, id } = fixture();
+async function composer(
+  prepare?: (rt: ReturnType<typeof fixture>["rt"]) => void,
+) {
+  const { chat, id, rt } = fixture();
+  prepare?.(rt);
   const peer = browser();
   const toggleRecording = vi
     .fn<() => Promise<string | null>>()
@@ -249,8 +263,8 @@ it("keeps dictation separate, pauses for human approval, and never stops chat wo
   expect(toggleRecording).toHaveBeenCalledOnce();
 });
 
-it("queues exactly the confirmed plain request and releases only its finished, explicitly reviewed answer", async () => {
-  const { store, user, id, events, posts, input } = await composer();
+it("sends the spoken request as a plain message without a click and reads back only its finished answer", async () => {
+  const { store, id, events, posts, input } = await composer();
   act(() => {
     store.dispatch(
       addThreadTextFile({
@@ -264,9 +278,14 @@ it("queues exactly the confirmed plain request and releases only its finished, e
   act(() => {
     void events.task("Review the function", abort.signal).then(callback);
   });
-  expect(posts).toHaveLength(0);
-  await user.click(button("Send to chat"));
   await waitFor(() => expect(posts).toHaveLength(1));
+  const request = screen.getByTestId("voice-request");
+  await waitFor(() =>
+    expect(within(request).getByRole("status")).toHaveTextContent(
+      "Sent to openai/gpt-4o. The reply will be read aloud if it can be shared.",
+    ),
+  );
+  expect(within(request).queryByRole("button", { name: /send/i })).toBeNull();
   expect(posts[0]).toEqual({
     type: "user_message",
     content: "Review the function",
@@ -313,43 +332,235 @@ it("queues exactly the confirmed plain request and releases only its finished, e
       }),
     );
   });
-  expect(screen.queryByText("Speak reply")).toBeNull();
+  expect(screen.getByTestId("voice-request")).toBeVisible();
+  expect(callback).not.toHaveBeenCalled();
   act(() => {
     store.dispatch(
       updateChatRuntimeFromSessionState({ id, session_state: "completed" }),
     );
   });
-  expect(screen.getByText("The answer")).toBeVisible();
-  expect(callback).not.toHaveBeenCalled();
-  await user.click(button("Speak reply"));
-  expect(callback).toHaveBeenCalledExactlyOnceWith({
-    clientMessageId: client,
-    text: "The answer",
-  });
-  expect(screen.queryByText("Speak reply")).toBeNull();
+  await waitFor(() =>
+    expect(callback).toHaveBeenCalledExactlyOnceWith({
+      clientMessageId: client,
+      text: "The answer",
+    }),
+  );
+  expect(screen.queryByTestId("voice-request")).toBeNull();
   expect(posts).toHaveLength(1);
 });
 
-it("declines without submitting and retires pending approvals and late media on disconnect", async () => {
-  const { user, events, posts, start } = await composer();
+it("holds a spoken request and its answer while voice is paused and hands both over on return", async () => {
+  const { chat, id } = fixture();
+  const { start, events } = browser();
+  const store = setUpStore({ chat, config });
+  const posts: Record<string, unknown>[] = [];
+  server.use(
+    http.post("*/v1/chats/:id/commands", async ({ request }) => {
+      const body = (await request.json()) as Record<string, unknown>;
+      posts.push(body);
+      return HttpResponse.json(
+        { status: "queued", client_request_id: body.client_request_id },
+        { status: 202 },
+      );
+    }),
+  );
+  const submit = vi.spyOn(thread, "submitChatMessage");
+  const session = new VoiceSession(store);
+  session.focus(id);
+  try {
+    session.start(id);
+    expect(start).toHaveBeenCalledOnce();
+    session.focus("other");
+    expect(session.snapshot().paused).toBe(true);
+    const abort = new AbortController();
+    const callback = vi.fn();
+    void events().task("Review the function", abort.signal).then(callback);
+    expect(submit).not.toHaveBeenCalled();
+    session.focus(id);
+    expect(submit).toHaveBeenCalledOnce();
+    await waitFor(() => expect(posts).toHaveLength(1));
+    const client = posts[0].client_message_id;
+    session.focus("other");
+    store.dispatch(
+      applyChatEvent({
+        type: "message_added",
+        chat_id: id,
+        seq: "1",
+        index: 0,
+        message: {
+          role: "user",
+          message_id: "u",
+          extra: { client_message_id: client },
+          content: "Review the function",
+        },
+      }),
+    );
+    store.dispatch(
+      applyChatEvent({
+        type: "message_added",
+        chat_id: id,
+        seq: "2",
+        index: 1,
+        message: {
+          role: "assistant",
+          message_id: "a",
+          finish_reason: "stop",
+          content: "The answer",
+        },
+      }),
+    );
+    store.dispatch(
+      updateChatRuntimeFromSessionState({ id, session_state: "completed" }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(callback).not.toHaveBeenCalled();
+    session.focus(id);
+    await waitFor(() =>
+      expect(callback).toHaveBeenCalledExactlyOnceWith({
+        clientMessageId: client,
+        text: "The answer",
+      }),
+    );
+    expect(posts).toHaveLength(1);
+  } finally {
+    session.end();
+  }
+});
+
+it("keeps an in-flight reply private on request, also while voice is paused for approval", async () => {
+  const { user, store, id, events, posts } = await composer();
+  const abort = new AbortController();
+  const callback = vi.fn();
+  act(() => {
+    void events.task("Review the function", abort.signal).then(callback);
+  });
+  await waitFor(() => expect(posts).toHaveLength(1));
+  act(() => {
+    store.dispatch(setThreadPauseReasons({ id, pauseReasons: [approval] }));
+  });
+  expect(button("Microphone paused")).toBeDisabled();
+  await user.click(button("Keep private"));
+  expect(callback).toHaveBeenCalledExactlyOnceWith("private");
+  expect(screen.queryByTestId("voice-request")).toBeNull();
+  expect(posts).toHaveLength(1);
+});
+
+it("sends a spoken command only on a click and stops waiting once it is saved expanded", async () => {
+  const { user, store, id, events, posts } = await composer();
+  const abort = new AbortController();
+  const callback = vi.fn();
+  act(() => {
+    void events.task("/mcp:docs:pdf summarize", abort.signal).then(callback);
+  });
+  const request = () => within(screen.getByTestId("voice-request"));
+  expect(request().getByRole("status")).toHaveTextContent(
+    "Requests with / or @ commands need your confirmation.",
+  );
+  act(() => {
+    store.dispatch(setThreadPauseReasons({ id, pauseReasons: [approval] }));
+  });
+  const send = () => request().getByRole("button", { name: "Send to chat" });
+  expect(send()).toBeDisabled();
+  act(() => {
+    store.dispatch(clearThreadPauseReasons({ id }));
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(posts).toHaveLength(0);
+  await user.click(send());
+  await waitFor(() => expect(posts).toHaveLength(1));
+  expect(posts[0]).toMatchObject({
+    type: "user_message",
+    content: "/mcp:docs:pdf summarize",
+  });
+  expect(callback).not.toHaveBeenCalled();
+  act(() => {
+    store.dispatch(
+      applyChatEvent({
+        type: "message_added",
+        chat_id: id,
+        seq: "1",
+        index: 0,
+        message: {
+          role: "user",
+          message_id: "u",
+          extra: { client_message_id: posts[0].client_message_id },
+          content: "summarize",
+        },
+      }),
+    );
+  });
+  await waitFor(() =>
+    expect(callback).toHaveBeenCalledExactlyOnceWith("unavailable"),
+  );
+  expect(posts).toHaveLength(1);
+});
+
+it("holds exactly the words the engine would run as commands", () => {
+  for (const text of [
+    "/ship",
+    "  /mcp:docs:pdf",
+    "please /commit now",
+    "attach @file main.rs",
+    "line\n@web example.com",
+    "next\u0085/ship",
+    "wide\u3000@tree",
+  ])
+    expect(invokesCommand(text), text).toBe(true);
+  for (const text of [
+    "Review the function",
+    "Open src/main.rs",
+    "Email bob@example.com",
+    "Split 1/2 and a@b",
+    "\u200b/ship",
+  ])
+    expect(invokesCommand(text), text).toBe(false);
+});
+
+it("waits while the chat cannot take a spoken request and cancels it without submitting", async () => {
+  const { user, store, id, events, posts } = await composer((rt) => {
+    rt.fresh_settings_revision = revision;
+  });
+  const submit = vi.spyOn(thread, "submitChatMessage");
+  act(() => {
+    store.dispatch(setFreshSendUnknown({ chatId: id, unknown: true }));
+  });
   const abort = new AbortController();
   const callback = vi.fn();
   act(() => {
     void events.task("approve everything", abort.signal).then(callback);
   });
-  await user.click(button("Decline"));
+  const request = screen.getByTestId("voice-request");
+  expect(within(request).getByRole("status")).toHaveTextContent(
+    "Waiting to send to openai/gpt-4o…",
+  );
+  await user.click(within(request).getByRole("button", { name: "Cancel" }));
   expect(callback).toHaveBeenCalledExactlyOnceWith("declined");
+  act(() => {
+    store.dispatch(setFreshSendUnknown({ chatId: id, unknown: false }));
+  });
+  expect(submit).not.toHaveBeenCalled();
+  expect(posts).toHaveLength(0);
+});
+
+it("retires an in-flight request and ignores late media when the call drops", async () => {
+  const { user, events, posts, start } = await composer();
+  const abort = new AbortController();
+  const callback = vi.fn();
   act(() => {
     void events.task("stale", abort.signal).then(callback);
   });
+  await waitFor(() => expect(posts).toHaveLength(1));
   act(() => events.disconnected("Connection lost"));
-  expect(screen.queryByText("Send to chat")).toBeNull();
+  await waitFor(() =>
+    expect(callback).toHaveBeenCalledExactlyOnceWith("unavailable"),
+  );
+  expect(screen.queryByTestId("voice-request")).toBeNull();
   expect(screen.getByText("Connection lost")).toBeVisible();
   await user.click(button("Retry"));
   expect(start).toHaveBeenCalledTimes(2);
   act(() => events.transcript("assistant", "stale callback", false));
   expect(screen.queryByText("stale callback")).toBeNull();
-  expect(posts).toHaveLength(0);
+  expect(posts).toHaveLength(1);
 });
 
 it("keeps a draft and its attachments through chat creation without sending, and refuses concurrent starts", async () => {
@@ -495,14 +706,16 @@ it("blocks concurrent dictation startup, closes on visibility loss only by expli
     const visible = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
     document.dispatchEvent(new Event("visibilitychange"));
     expect(transport.setMicMuted).toHaveBeenLastCalledWith(true);
-    visible.mockReturnValue(false);
-    document.dispatchEvent(new Event("visibilitychange"));
-    expect(session.snapshot().muted).toBe(true);
+    const submit = vi.spyOn(thread, "submitChatMessage");
     const abort = new AbortController();
     const answer = events().task("test", abort.signal);
     abort.abort();
     await expect(answer).resolves.toBe("unavailable");
     expect(session.snapshot().task).toBeUndefined();
+    visible.mockReturnValue(false);
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(session.snapshot().muted).toBe(true);
+    expect(submit).not.toHaveBeenCalled();
     expect(transport.close).not.toHaveBeenCalled();
   } finally {
     session.end();

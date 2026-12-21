@@ -53,6 +53,7 @@ const callEvent = z.discriminatedUnion("type", [
 // Only our own messages and the engine's curated error events may reach the UI.
 // Fetch, SDP and parsing exceptions can contain credentials or private content.
 class CallError extends Error {}
+class Refused extends CallError {}
 
 async function readEvents(
   body: ReadableStream<Uint8Array>,
@@ -203,9 +204,9 @@ export function startVoiceTransport(
       },
     );
     if (response.status === 403)
-      throw new CallError("Voice calls are only available to the host.");
+      throw new Refused("Voice calls are only available to the host.");
     if (response.status === 409)
-      throw new CallError("The chat changed or a voice call is already open.");
+      throw new Refused("The chat changed or a voice call is already open.");
     if (!response.ok)
       throw new CallError("The engine could not process the voice call.");
     return response;
@@ -216,14 +217,23 @@ export function startVoiceTransport(
     if (signal.aborted) return;
     const message = typeof result === "string" ? result : result.text;
     const text = Array.from(message).slice(0, MAX_REPLY_CHARS).join("");
-    await post("reply", {
-      session,
-      id,
-      text,
-      ...(typeof result === "string"
-        ? {}
-        : { client_message_id: result.clientMessageId }),
-    });
+    if (typeof result === "string") {
+      await post("reply", { session, id, text });
+      return;
+    }
+    try {
+      await post("reply", {
+        session,
+        id,
+        text,
+        client_message_id: result.clientMessageId,
+      });
+    } catch (error) {
+      // The engine refuses an answer the chat has moved past or may not share.
+      // Only a refused fallback means the call itself is gone.
+      if (!(error instanceof Refused)) throw error;
+      await post("reply", { session, id, text: "unavailable" });
+    }
   }
 
   async function subscribe(pc: RTCPeerConnection, sdp: string) {

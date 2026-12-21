@@ -335,9 +335,12 @@ it("pauses, resumes, retargets and stops watches and ends computer use only thro
   expect(
     within(request).getByTestId("voice-request-context"),
   ).toHaveTextContent("Active now: 2 watches (1 paused) · computer use on.");
-  expect(
-    within(request).getByRole("button", { name: "Send to chat" }),
-  ).toBeEnabled();
+  await waitFor(() => expect(commands).toHaveLength(1));
+  expect(commands[0]).toMatchObject({
+    type: "user_message",
+    content: "Stop the checkout watch",
+    priority: false,
+  });
   expect(posts).toEqual([]);
 
   await user.click(screen.getByTestId("voice-automation-feeds"));
@@ -396,15 +399,15 @@ it("pauses, resumes, retargets and stops watches and ends computer use only thro
   ]);
 
   await user.click(
-    within(request).getByRole("button", { name: "Handled in Refact" }),
+    within(request).getByRole("button", { name: "Keep private" }),
   );
   expect(answer).toHaveBeenCalledExactlyOnceWith("private");
-  expect(commands).toEqual([]);
+  expect(commands).toHaveLength(1);
   expect(posts).toHaveLength(5);
   expect(transport.close).not.toHaveBeenCalled();
 });
 
-it("keeps plain requests plain until automation appears and labels requests queued behind running work", async () => {
+it("sends a plain request as is and offers its status only once automation appears", async () => {
   const { user, store, id, set, gets, commands, events } = await call(idle());
   const abort = new AbortController();
   act(() => {
@@ -414,14 +417,16 @@ it("keeps plain requests plain until automation appears and labels requests queu
   expect(screen.queryByTestId("voice-automation")).toBeNull();
   expect(within(request).queryByTestId("voice-request-context")).toBeNull();
   expect(
-    within(request).queryByRole("button", { name: "Handled in Refact" }),
+    within(request).queryByRole("button", { name: "Speak status" }),
   ).toBeNull();
-  expect(
-    within(request).getByRole("button", { name: "Send to chat" }),
-  ).toBeEnabled();
-  expect(
-    within(request).getByRole("button", { name: "Speak status" }),
-  ).toBeEnabled();
+  await waitFor(() => expect(commands).toHaveLength(1));
+  expect(commands[0]).toEqual({
+    type: "user_message",
+    content: "Retry the failed builds",
+    priority: false,
+    client_request_id: expect.any(String) as unknown,
+    client_message_id: expect.any(String) as unknown,
+  });
 
   set({ ...idle(), progress: progress({}) });
   act(() => {
@@ -448,31 +453,22 @@ it("keeps plain requests plain until automation appears and labels requests queu
   });
   expect(await screen.findByTestId("voice-automation")).toBeVisible();
   expect(gets).toHaveLength(2);
-  const context = within(request).getByTestId("voice-request-context");
-  expect(context).toHaveTextContent("Active now: Review builds 7/42.");
-  expect(context).toHaveTextContent(
-    "A queued request runs after the current response and tools.",
-  );
+  expect(
+    within(request).getByTestId("voice-request-context"),
+  ).toHaveTextContent("Active now: Review builds 7/42.");
+  expect(
+    within(request).getByRole("button", { name: "Speak status" }),
+  ).toBeEnabled();
   await user.click(screen.getByTestId("voice-automation-progress"));
   expect(
     await screen.findByText("This task has no options to change."),
   ).toBeVisible();
   await user.keyboard("{Escape}");
-  await user.click(
-    within(request).getByRole("button", { name: "Queue in chat" }),
-  );
-  await waitFor(() => expect(commands).toHaveLength(1));
-  expect(commands[0]).toEqual({
-    type: "user_message",
-    content: "Retry the failed builds",
-    priority: false,
-    client_request_id: expect.any(String) as unknown,
-    client_message_id: expect.any(String) as unknown,
-  });
+  expect(commands).toHaveLength(1);
 });
 
 it("hides automation and status the engine refuses without an error or touching the call", async () => {
-  const { transport, events } = await call(idle(), true, 404);
+  const { transport, events, commands } = await call(idle(), true, 404);
   expect(screen.queryByTestId("voice-automation")).toBeNull();
   expect(screen.queryByRole("alert")).toBeNull();
   const abort = new AbortController();
@@ -483,9 +479,7 @@ it("hides automation and status the engine refuses without an error or touching 
   expect(
     within(request).queryByRole("button", { name: "Speak status" }),
   ).toBeNull();
-  expect(
-    within(request).getByRole("button", { name: "Queue in chat" }),
-  ).toBeEnabled();
+  await waitFor(() => expect(commands).toHaveLength(1));
   expect(button("End voice")).toBeEnabled();
   expect(transport.close).not.toHaveBeenCalled();
 });
@@ -509,6 +503,7 @@ it("answers a status request only with the engine-computed status code", async (
     void events.task("How far along is it?", abort.signal).then(answer);
   });
   const request = screen.getByTestId("voice-request");
+  await waitFor(() => expect(commands).toHaveLength(1));
   await user.click(
     within(request).getByRole("button", { name: "Speak status" }),
   );
@@ -516,7 +511,7 @@ it("answers a status request only with the engine-computed status code", async (
   expect(screen.queryByTestId("voice-request")).toBeNull();
   expect(screen.getByTestId("voice-automation")).toBeVisible();
   expect(posts).toEqual([]);
-  expect(commands).toEqual([]);
+  expect(commands).toHaveLength(1);
   expect(transport.close).not.toHaveBeenCalled();
 });
 
@@ -631,7 +626,7 @@ it("hands automation controls back to the dock when voice disconnects", async ()
 });
 
 it("counts every watch row it lists while Active now keeps to the spoken ones, and never offers Wake without chat", async () => {
-  const { user, events } = await call({
+  const { user, events, commands } = await call({
     ...idle(),
     feeds: [
       feed("shown", "running", { name: "Shown watch" }),
@@ -663,6 +658,7 @@ it("counts every watch row it lists while Active now keeps to the spoken ones, a
   expect(
     within(request).getByTestId("voice-request-context"),
   ).toHaveTextContent("Active now: 1 watch.");
+  await waitFor(() => expect(commands).toHaveLength(1));
 
   await user.click(chip);
   const list = await screen.findByTestId("voice-automation-feed-list");

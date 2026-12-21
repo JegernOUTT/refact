@@ -375,6 +375,44 @@ describe("voice transport", () => {
     expect(b.events.disconnected).toHaveBeenCalledOnce();
   });
 
+  it("tells voice the result is unavailable when the engine refuses an answer, and ends the call only if that is refused too", async () => {
+    const b = browser();
+    b.events.task.mockResolvedValue({
+      text: "Superseded answer",
+      clientMessageId: "client-1",
+    });
+    b.start();
+    await b.connect();
+    b.request.mockResolvedValueOnce(new Response(null, { status: 409 }));
+    b.send(task);
+    await flush();
+    expect(
+      b.request.mock.calls.slice(1).map(([, options]) => options.body),
+    ).toEqual([
+      JSON.stringify({
+        session: answer.session,
+        id: task.id,
+        text: "Superseded answer",
+        client_message_id: "client-1",
+      }),
+      JSON.stringify({
+        session: answer.session,
+        id: task.id,
+        text: "unavailable",
+      }),
+    ]);
+    expect(b.events.disconnected).not.toHaveBeenCalled();
+    b.request
+      .mockResolvedValueOnce(new Response(null, { status: 403 }))
+      .mockResolvedValueOnce(new Response(null, { status: 409 }));
+    b.send({ ...task, id: "request-2" });
+    await flush();
+    expect(b.request).toHaveBeenCalledTimes(5);
+    expect(b.events.disconnected).toHaveBeenCalledExactlyOnceWith(
+      "The chat changed or a voice call is already open.",
+    );
+  });
+
   it("does not retry a failed reply or disclose the failure payload", async () => {
     const b = browser();
     b.start();

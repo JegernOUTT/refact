@@ -31,6 +31,8 @@ const MAX_REPLY: usize = 4000;
 const MAX_CALLS: usize = 4;
 /// A reply code: the engine speaks this chat's automation counts, nothing else.
 const AUTOMATION_STATUS: &str = "automation_status";
+/// Longest wait for an answered turn to end before its spoken reply is refused.
+const TURN_END: Duration = Duration::from_secs(30);
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
@@ -286,6 +288,35 @@ fn automation_status(progress: Option<Value>, feeds: &Value, desktop: bool) -> S
     )
 }
 
+/// The GUI sees an answer as soon as its stream ends, but the engine releases the turn only
+/// after its tool and goal bookkeeping. Wait for that release, never for new work.
+async fn turn_end(app: &AppState, chat: &AsyncMutex<ChatSession>) {
+    let changed = chat.lock().await.state_changed.clone();
+    let settle = async {
+        loop {
+            let notified = changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let chat = chat.lock().await;
+                if chat.turn_finished()
+                    || !matches!(
+                        chat.runtime.state,
+                        SessionState::Idle | SessionState::Completed
+                    )
+                {
+                    return;
+                }
+            }
+            tokio::select! {
+                _ = app.gcx.shutdown.cancelled() => return,
+                _ = notified => {}
+            }
+        }
+    };
+    let _ = tokio::time::timeout(TURN_END, settle).await;
+}
+
 async fn reply(
     State(app): State<AppState>,
     Extension(identity): Extension<RequestIdentity>,
@@ -304,8 +335,19 @@ async fn reply(
         .ok_or(StatusCode::CONFLICT)?;
     if identity.mode != call.identity.mode
         || identity.account().map(|a| a.id()) != call.identity.account().map(|a| a.id())
-        || !call.current(&app).await
     {
+        return Err(StatusCode::CONFLICT);
+    }
+    let answer = body.client_message_id.is_some()
+        && call
+            .pending
+            .lock()
+            .as_ref()
+            .is_some_and(|p| p.id == body.id);
+    if answer {
+        turn_end(&app, &call.chat).await;
+    }
+    if !call.current(&app).await {
         return Err(StatusCode::CONFLICT);
     }
     let chat = call.chat.lock().await;
@@ -722,6 +764,66 @@ mod tests {
         assert_eq!(share().await, Ok(StatusCode::NO_CONTENT));
         assert_eq!(rx.try_recv().unwrap().text, "Test answer");
         assert_eq!(share().await, Err(StatusCode::CONFLICT));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn voice_reply_waits_for_its_answered_turn_to_end_but_never_for_new_work() {
+        let (app, call, mut rx) = fixture().await;
+        let calls = Calls::default();
+        let id = Uuid::new_v4();
+        calls.lock().insert(id, call.clone());
+        let share = |task: &str| {
+            reply(
+                State(app.clone()),
+                Extension(call.identity.clone()),
+                Extension(calls.clone()),
+                HeaderMap::new(),
+                Json(ResponseBody {
+                    session: id,
+                    id: task.to_owned(),
+                    text: "Test answer".to_owned(),
+                    client_message_id: Some("client".to_owned()),
+                }),
+            )
+        };
+        let task = |id: &str| Event::Task {
+            id: id.into(),
+            text: "Test request".into(),
+        };
+        call.publish(&app, &task("one")).await.unwrap();
+        {
+            let mut chat = call.chat.lock().await;
+            chat.messages.extend(turn());
+            chat.turn_depth = 1;
+        }
+        let settling = tokio::spawn(share("one"));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!settling.is_finished());
+        assert!(rx.try_recv().is_err());
+        {
+            let mut chat = call.chat.lock().await;
+            chat.turn_depth = 0;
+            chat.state_changed.notify_waiters();
+        }
+        let shared = tokio::time::timeout(Duration::from_secs(5), settling)
+            .await
+            .expect("the reply wakes as soon as its turn ends")
+            .unwrap();
+        assert_eq!(shared, Ok(StatusCode::NO_CONTENT));
+        assert_eq!(rx.try_recv().unwrap().text, "Test answer");
+
+        call.publish(&app, &task("two")).await.unwrap();
+        {
+            let mut chat = call.chat.lock().await;
+            chat.messages.extend(turn());
+            chat.turn_depth = 1;
+            chat.runtime.state = SessionState::Generating;
+        }
+        let refused = tokio::time::timeout(Duration::from_secs(5), share("two"))
+            .await
+            .expect("a reply never waits for new work");
+        assert_eq!(refused, Err(StatusCode::CONFLICT));
         assert!(rx.try_recv().is_err());
     }
 

@@ -31,6 +31,7 @@ type Task = {
   text: string;
   resolve: (result: Result) => void;
   sent?: boolean;
+  accepted?: boolean;
   submission?: { request: string; client: string };
 };
 
@@ -57,6 +58,12 @@ const idle: Snapshot = {
   level: 0,
   paused: false,
 };
+
+// The engine runs "/" and "@" words as commands with the user's authority, so
+// voice sends them only on a click. Unlike \s, Rust whitespace includes U+0085.
+export function invokesCommand(text: string) {
+  return /(^|[\s\u0085])[/@]/.test(text);
+}
 
 export function ordinaryChat(runtime: ChatThreadRuntime | null) {
   const thread = runtime?.thread;
@@ -103,6 +110,26 @@ export function canStart(state: RootState, chatId: string) {
   );
 }
 
+type Message = ChatThreadRuntime["thread"]["messages"][number];
+
+function clientId(message: Message) {
+  return (
+    message.extra?.client_message_id ??
+    ("client_message_id" in message ? message.client_message_id : undefined)
+  );
+}
+
+// A confirmed command is saved expanded, not as the spoken text, so no answer
+// can be matched to the request.
+function rewritten(rt: ChatThreadRuntime, client: string, text: string) {
+  return rt.thread.messages.some(
+    (message) =>
+      message.role === "user" &&
+      clientId(message) === client &&
+      message.content !== text,
+  );
+}
+
 export function reviewedReply(rt: ChatThreadRuntime | null, task: Task) {
   if (
     !rt ||
@@ -119,12 +146,8 @@ export function reviewedReply(rt: ChatThreadRuntime | null, task: Task) {
     const message = messages[i];
     if (message.role === "error") return;
     if (message.role === "user") {
-      const client =
-        message.extra?.client_message_id ??
-        ("client_message_id" in message
-          ? message.client_message_id
-          : undefined);
-      return client === task.submission.client && message.content === task.text
+      return clientId(message) === task.submission.client &&
+        message.content === task.text
         ? text
         : undefined;
     }
@@ -217,6 +240,7 @@ export class VoiceSession {
     } else {
       this.transport?.setSpeakerMuted(this.state.speakerMuted);
       this.patch({ paused });
+      this.advance();
     }
   };
 
@@ -282,10 +306,12 @@ export class VoiceSession {
           receipt?.state === "rejected" ||
           receipt?.state === "cancelled" ||
           runtime.command_acks?.[request]?.accepted === false ||
+          rewritten(runtime, task.submission.client, task.text) ||
           runtime.cancelled_command_ids?.includes(request)
         )
           task.resolve("unavailable");
       }
+      this.advance();
     };
     const unwatch = watchEventBusAccount(inspect);
     const unsubscribe = this.store.subscribe(inspect);
@@ -357,6 +383,7 @@ export class VoiceSession {
           signal.addEventListener("abort", cancel);
           abort.addEventListener("abort", cancel);
           this.patch({ task });
+          this.advance();
         }),
     };
     this.patch({ ...idle, chatId, phase: "connecting", error: undefined });
@@ -394,16 +421,33 @@ export class VoiceSession {
     }
   };
 
+  // Hands-free: send the spoken request once the chat accepts it, then hand its
+  // finished answer back to voice. Both wait while voice is paused; pausing
+  // after the handoff only mutes playback, the text is already on its way.
+  private advance() {
+    const { task, chatId, paused } = this.state;
+    if (!task || !chatId || paused) return;
+    if (!task.sent) {
+      if (!invokesCommand(task.text)) this.send(task, chatId);
+      return;
+    }
+    if (!task.submission) return;
+    const text = reviewedReply(
+      selectRuntimeById(this.store.getState(), chatId),
+      task,
+    );
+    if (text !== undefined)
+      task.resolve({ text, clientMessageId: task.submission.client });
+  }
+
   confirm(task: Task) {
     const { chatId, paused } = this.state;
-    if (
-      !chatId ||
-      this.state.task !== task ||
-      task.sent === true ||
-      paused ||
-      !canStart(this.store.getState(), chatId)
-    )
-      return;
+    if (!chatId || paused || this.state.task !== task || task.sent) return;
+    this.send(task, chatId);
+  }
+
+  private send(task: Task, chatId: string) {
+    if (!canStart(this.store.getState(), chatId)) return;
     const sent: Task = { ...task, sent: true };
     this.patch({ task: sent });
     void submitChatMessage(this.store, {
@@ -415,24 +459,15 @@ export class VoiceSession {
       },
     }).then(
       (accepted) => {
-        if (!accepted) sent.resolve("unavailable");
-        else if (this.state.task === sent) this.patch({ task: sent });
+        if (!accepted) {
+          sent.resolve("unavailable");
+          return;
+        }
+        sent.accepted = true;
+        if (this.state.task === sent) this.patch({ task: sent });
       },
       () => sent.resolve("unavailable"),
     );
-  }
-
-  speak(task: Task, text: string) {
-    if (
-      this.state.task !== task ||
-      this.state.paused ||
-      !task.submission ||
-      !this.state.chatId
-    )
-      return;
-    const rt = selectRuntimeById(this.store.getState(), this.state.chatId);
-    if (text === reviewedReply(rt, task))
-      task.resolve({ text, clientMessageId: task.submission.client });
   }
 
   mute = () => {

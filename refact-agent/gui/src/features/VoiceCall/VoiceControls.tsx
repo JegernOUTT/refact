@@ -88,8 +88,9 @@ function VoiceOptions({ view }: { view: VoiceView }) {
             approval.
           </span>
         )}
-        Final transcripts are saved in this chat. Spoken coding requests need
-        on-screen confirmation before they’re sent here.
+        Final transcripts are saved in this chat. Spoken requests are sent here
+        automatically, and finished replies go to OpenAI to be read aloud.
+        Requests with / or @ commands wait for your confirmation.
       </Description>
       <KitDivider />
       <KitToggleRow

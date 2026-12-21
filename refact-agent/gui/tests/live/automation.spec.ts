@@ -1039,6 +1039,31 @@ function syntheticMedia() {
   });
 }
 
+live.describe("Voice with a synthetic peer", () => {
+  live.use({ syntheticVoice: true });
+  live(
+    "voice sends a spoken request to chat on its own and reads back the finished answer",
+    async ({ page, harness }) => {
+      await page.addInitScript(syntheticMedia);
+      await openChat(page, harness.origin);
+      await page.getByRole("button", { name: "Voice", exact: true }).click();
+      await page
+        .getByRole("button", { name: "Start voice", exact: true })
+        .click();
+      const call = page.getByRole("group", { name: "Voice call" });
+      await expect(call).toHaveAttribute("data-status", "Listening");
+      const answer = "Automation fixture idle.";
+      await expect(
+        page.locator("[data-assistant-prose]").getByText(answer),
+      ).toBeVisible({ timeout: TURN_MS });
+      await expect(call.getByText(answer, { exact: true })).toBeVisible();
+      await expect(page.getByTestId("voice-request")).toHaveCount(0);
+      await call.getByRole("button", { name: "End voice" }).click();
+      await expect(call).toHaveCount(0);
+    },
+  );
+});
+
 live.describe("Computer Use on a private display", () => {
   live.skip(
     !isolatedDesktop,
@@ -1075,6 +1100,16 @@ live.describe("Computer Use on a private display", () => {
           name,
           (f) => f.state === "running",
         );
+        const job = newNonce();
+        expect(await send(page, `AUTOMATION workflow ${job}`)).toBe(chat);
+        await expect
+          .poll(
+            async () =>
+              (await automation(page, harness.origin, chat)).progress?.done ??
+              null,
+            { timeout: TURN_MS },
+          )
+          .toBe(1);
         await page.getByRole("button", { name: "Voice", exact: true }).click();
         await page
           .getByRole("button", { name: "Start voice", exact: true })
@@ -1082,8 +1117,14 @@ live.describe("Computer Use on a private display", () => {
         const call = page.getByRole("group", { name: "Voice call" });
         await expect(call).toHaveAttribute("data-status", "Listening");
         await expect(page.getByTestId("automation-dock")).toHaveCount(0);
-        await expect(page.getByTestId("voice-request")).toContainText(
-          "Report automation status",
+        const voiceRequest = page.getByTestId("voice-request");
+        await expect(voiceRequest).toContainText("Report automation status");
+        await expect(voiceRequest.getByRole("status")).toContainText(
+          "The reply will be read aloud if it can be shared.",
+        );
+        const progress = page.getByTestId("voice-automation-progress");
+        await expect(progress).toHaveAccessibleName(
+          `Triage ${job}, 1 of 3, task options`,
         );
         const watches = page.getByTestId("voice-automation-feeds");
         await expect(watches).toHaveAccessibleName("1 watch, watch options");
@@ -1105,16 +1146,6 @@ live.describe("Computer Use on a private display", () => {
         await page.getByRole("button", { name: "Close watches" }).click();
         await expect(page.getByTestId("voice-request-context")).toContainText(
           "1 watch (1 paused) · computer use on",
-        );
-        const job = newNonce();
-        expect(await send(page, `AUTOMATION workflow ${job}`)).toBe(chat);
-        const progress = page.getByTestId("voice-automation-progress");
-        await expect(progress).toHaveAccessibleName(
-          `Triage ${job}, 1 of 3, task options`,
-          { timeout: TURN_MS },
-        );
-        await expect(page.getByTestId("voice-request-send")).toHaveText(
-          "Queue in chat",
         );
         await page.getByTestId("voice-request-status").click();
         const spoken =

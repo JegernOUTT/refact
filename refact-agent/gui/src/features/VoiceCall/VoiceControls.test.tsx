@@ -26,7 +26,7 @@ const button = (name: string) => screen.getByRole("button", { name });
 const captions = () => screen.getByRole("switch", { name: "Live captions" });
 
 describe("VoiceStart", () => {
-  it("discloses sharing and confirmation before explicit start, without submitting the composer", async () => {
+  it("discloses sharing and automatic handoff before explicit start, without submitting the composer", async () => {
     const view = voice({ phase: "idle" });
     const submit = vi.fn();
     const onOpenChange = vi.fn();
@@ -45,7 +45,9 @@ describe("VoiceStart", () => {
     ).toHaveTextContent(/speech goes to OpenAI.*ChatGPT plan limits/);
     expect(
       screen.getByText(/Final transcripts are saved in this chat/),
-    ).toHaveTextContent(/coding requests need on-screen confirmation/);
+    ).toHaveTextContent(
+      /requests are sent here automatically.*replies go to OpenAI to be read aloud.*\/ or @ commands wait for your confirmation/,
+    );
     expect(onOpenChange).toHaveBeenCalledWith(true);
     expect(captions()).not.toBeChecked();
     await user.click(captions());
