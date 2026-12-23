@@ -38,6 +38,7 @@ const PINNED_RECENT_ROWS = 32;
 const COMPACT_PREFETCH_PAGES = 8;
 const COMPACT_PAGE_DELAY_MS = 200;
 const MAX_RESTORE_PAGES = 8;
+const MAX_RETURN_PAGES = 64;
 const SAVED_WINDOWS = 8;
 const SAVED_ROWS = 8192;
 
@@ -58,6 +59,7 @@ type Page = {
   rows: PageRow[];
   traceRows: PageRow[];
   bytes: number;
+  held?: ReadonlySet<string>;
   status: "loaded" | "evicted" | "stale";
 };
 
@@ -74,6 +76,13 @@ type HistoryWindow = {
 };
 
 const layouts = new WeakMap<AppStore, Map<string, Page[]>>();
+
+function measuredRows(rows: PageRow[], heights: ReadonlyMap<string, number>) {
+  return rows.map((row) => ({
+    ...row,
+    height: heights.get(row.key) ?? row.height,
+  }));
+}
 
 function releasePage(
   page: Page,
@@ -97,6 +106,21 @@ function releasePage(
     traceRows: release(page.traceRows),
     status,
   };
+}
+
+/** The layout this chat was last left with, up to `before`. */
+function earlierLayout(
+  store: AppStore,
+  sessionKey: string | undefined,
+  before: number,
+) {
+  const saved = layouts.get(store) ?? new Map<string, Page[]>();
+  for (const [key, pages] of Array.from(saved).reverse()) {
+    const [session] = JSON.parse(key) as [string];
+    const older = pages.filter((page) => page.before <= before);
+    if (session === sessionKey && older.length > 0) return older;
+  }
+  return undefined;
 }
 
 // The server can cut a new revision's page at a different message. Replace
@@ -133,14 +157,24 @@ function installPage(
   return [...older, page, ...pages.slice(last + 1)];
 }
 
-function isPage(
-  value: unknown,
-): value is { start: number; revision: string; messages: ChatMessages } {
+type Transport = { start: number; revision: string; messages: ChatMessages };
+
+function isPage(value: unknown): value is Transport {
   return (
     isChatHistoryCursor(value) &&
     "messages" in value &&
     Array.isArray(value.messages)
   );
+}
+
+/** Drops the rows before `floor`, unless that parts a tool call from its result. */
+function trimPage(page: Transport, floor: number): Transport {
+  const extra = floor - page.start;
+  if (extra <= 0) return page;
+  const first = page.messages[extra];
+  return "tool_call_id" in first && first.tool_call_id
+    ? page
+    : { ...page, start: floor, messages: page.messages.slice(extra) };
 }
 
 function intersects(page: ListRange, range: ListRange, padding: number) {
@@ -220,6 +254,9 @@ export function useChatHistoryWindow(
   firstRun?: DisplayItemToolRun,
   restoreIndex?: number,
   sessionKey?: string,
+  held?: ReadonlySet<string>,
+  returning = false,
+  leaving = false,
 ) {
   const store = useAppStore();
   const cursor = useAppSelector((state) =>
@@ -290,7 +327,11 @@ export function useChatHistoryWindow(
         count += page.traceRows.length + page.rows.length;
         if (count > SAVED_ROWS) break;
         if (page.status === "loaded" && page.bytes <= remaining) {
-          snapshot.push(page);
+          snapshot.push({
+            ...page,
+            rows: measuredRows(page.rows, heights),
+            traceRows: measuredRows(page.traceRows, heights),
+          });
           remaining -= page.bytes;
         } else
           snapshot.push(
@@ -444,6 +485,24 @@ export function useChatHistoryWindow(
   const restorePage = restoring
     ? pages.find((p) => p.start <= restoreIndex && restoreIndex < p.before)
     : undefined;
+  // The window has moved on since the reader was here. Load what it left
+  // behind, then put the old layout back in front: however far up they were,
+  // only the page being read is needed.
+  const earlier =
+    restoring && !restorePage
+      ? earlierLayout(store, sessionKey, before)
+      : undefined;
+  const joint = earlier?.[earlier.length - 1].before;
+  if (earlier && joint === before)
+    setWindow({
+      ...window,
+      pages: [
+        ...earlier.map((page) =>
+          releasePage(page, measuredHeights.current, "stale"),
+        ),
+        ...pages,
+      ],
+    });
   const restoreBounds = restorePage && projection.projected.get(restorePage);
   const restoreOwner =
     restoreBounds && !trace && restorePage.rows.at(-1)?.work
@@ -457,7 +516,9 @@ export function useChatHistoryWindow(
   const restoreBefore =
     restoring && restorePage?.status !== "loaded"
       ? restorePage?.before ??
-        (pages.length < MAX_RESTORE_PAGES ? before : undefined)
+        (pages.length < (returning ? MAX_RETURN_PAGES : MAX_RESTORE_PAGES)
+          ? before
+          : undefined)
       : restoreOwner?.before;
   const loadingRestore =
     restoreBefore !== undefined &&
@@ -489,7 +550,9 @@ export function useChatHistoryWindow(
     (!large ||
       before > pinnedFrom ||
       (nearStart && (!compact || window.atStart === true)));
-  const target = window.conflict
+  // Where to return to is known a commit after the window has moved.
+  const waiting = window.conflict || leaving;
+  const target = waiting
     ? undefined
     : loadingRestore
       ? restoreBefore
@@ -499,6 +562,8 @@ export function useChatHistoryWindow(
           ? before
           : undefined);
   const replacement = pages.find((page) => page.before === target);
+  const floor =
+    replacement?.status === "evicted" ? replacement.start : joint ?? 0;
   const pace = compact && target === before && !loadingRestore;
 
   useEffect(() => {
@@ -610,24 +675,27 @@ export function useChatHistoryWindow(
         );
         if (!current()) return;
         retryable = response.status === 429 || response.status >= 500;
-        if (response.status === 409) {
+        // 409: the chat moved to another revision; 404: its session was closed.
+        if (response.status === 409 || response.status === 404) {
           fail(true);
           store.dispatch(requestSseRefresh({ chatId }));
           return;
         }
         if (!response.ok)
           throw new Error(`History request failed (${response.status})`);
-        const page: unknown = await response.json();
+        const body: unknown = await response.json();
         if (!current()) return;
         if (
-          !isPage(page) ||
-          page.revision !== revision ||
-          page.start >= target ||
-          page.start + page.messages.length !== target
+          !isPage(body) ||
+          body.revision !== revision ||
+          body.start >= target ||
+          body.start + body.messages.length !== target
         ) {
           throw new Error("Invalid history page");
         }
+        const page = trimPage(body, floor);
         const messages = page.messages.map(normalizeMessage);
+        const unfolded = replacement?.held ?? held;
         const items = groupToolRuns(
           buildDisplayItems(messages, false).map((item) =>
             messages[item.messageIndex]?.message_id
@@ -639,7 +707,7 @@ export function useChatHistoryWindow(
           ),
           [],
           start,
-          { archived: true },
+          { archived: true, held: unfolded },
         );
         const results = indexResults(messages);
         const project = (
@@ -699,6 +767,7 @@ export function useChatHistoryWindow(
                 rows,
                 traceRows,
                 bytes,
+                held: unfolded,
                 status: "loaded",
               },
               measuredHeights.current,
@@ -723,6 +792,8 @@ export function useChatHistoryWindow(
   }, [
     chatId,
     estimateHeight,
+    floor,
+    held,
     loadingRestore,
     pace,
     replacement,

@@ -49,6 +49,13 @@ import { extractLinkFromPuzzle } from "../../utils/extractLinkFromPuzzle";
 import { useInternalLinkHandler } from "../../contexts/internalLinkUtils";
 
 const InsideLink = createContext(false);
+// Read by code blocks, so a reply that stops streaming keeps its rendered nodes.
+const StreamingMarkdown = createContext(false);
+
+function StreamingCodeBlock(props: ShikiCodeBlockProps) {
+  const isStreaming = useContext(StreamingMarkdown);
+  return <ShikiCodeBlock isStreaming={isStreaming} {...props} />;
+}
 const HTTP_LINK = /^https?:\/\//i;
 const MAIL_LINK = /^mailto:/i;
 
@@ -302,12 +309,11 @@ export const MarkdownRenderer: React.FC<
       table: MarkdownTable,
       code({ style: _style, color: _color, ...props }) {
         return (
-          <ShikiCodeBlock
+          <StreamingCodeBlock
             color={color}
             showLineNumbers={showLineNumbers}
             wrap={wrap}
             onCopyClick={onCopyClick}
-            isStreaming={isStreaming}
             {...props}
             inert={inert}
           />
@@ -387,7 +393,6 @@ export const MarkdownRenderer: React.FC<
     showLineNumbers,
     wrap,
     onCopyClick,
-    isStreaming,
     inert,
     linkPolicy,
   ]);
@@ -411,7 +416,7 @@ export const MarkdownRenderer: React.FC<
 
   if (allowedElements) {
     return (
-      <>
+      <StreamingMarkdown.Provider value={!!isStreaming}>
         {linkError && <span role="alert">{linkError}</span>}
         <ReactMarkdown
           className={className}
@@ -424,12 +429,12 @@ export const MarkdownRenderer: React.FC<
         >
           {source}
         </ReactMarkdown>
-      </>
+      </StreamingMarkdown.Provider>
     );
   }
 
   return (
-    <>
+    <StreamingMarkdown.Provider value={!!isStreaming}>
       {linkError && <span role="alert">{linkError}</span>}
       <div className={className}>
         {[...completed, source.slice(offset)].map((chunk, index) => (
@@ -446,7 +451,7 @@ export const MarkdownRenderer: React.FC<
           </React.Fragment>
         ))}
       </div>
-    </>
+    </StreamingMarkdown.Provider>
   );
 };
 

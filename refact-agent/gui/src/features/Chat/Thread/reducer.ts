@@ -873,6 +873,7 @@ function applyRestoredThread(
     goal: valueOrExisting(payload.goal, existing.goal),
   };
   rt.streaming = false;
+  rt.reply_cut_off = undefined;
   rt.waiting_for_response = false;
   rt.prevent_send = false;
   rt.error = null;
@@ -1807,6 +1808,8 @@ export const chatReducer = createReducer(initialState, (builder) => {
   builder.addCase(markThreadSseError, (state, action) => {
     const rt = getRuntime(state, action.payload.id);
     if (!rt) return;
+    const { recoverable = false } = action.payload;
+    rt.reply_cut_off = recoverable && (rt.streaming || rt.reply_cut_off);
     clearApprovalAuthority(rt);
     clearCompressionState(rt);
     const wasBusy =
@@ -1817,6 +1820,9 @@ export const chatReducer = createReducer(initialState, (builder) => {
       rt.session_state === "waiting_ide";
     if (action.payload.final) {
       rt.subscription_failure = action.payload.error;
+      // Once the chat itself is lost, only a snapshot brings it back.
+      rt.subscription_recoverable =
+        recoverable && rt.subscription_recoverable !== false;
     }
     if (!wasBusy) return;
 
@@ -1981,6 +1987,7 @@ export const chatReducer = createReducer(initialState, (builder) => {
   builder.addCase(removeSseConnection, (state, action) => {
     const rt = getRuntime(state, action.payload.chatId);
     if (rt) {
+      if (rt.streaming) rt.reply_cut_off = true;
       clearApprovalAuthority(rt);
       rt.sse_status_authoritative = false;
       rt.settings_baseline = undefined;

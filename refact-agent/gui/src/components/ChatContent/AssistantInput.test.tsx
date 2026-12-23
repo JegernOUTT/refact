@@ -39,6 +39,8 @@ import {
 import * as collaborationModule from "../../features/Collaboration/Collaboration";
 import type { MessageCollaboration } from "../../features/Collaboration/Collaboration";
 import { AssistantInput } from "./AssistantInput";
+import { clearBlockSizes } from "../Markdown/blockSizes";
+import { clearMermaidRenders } from "../Markdown/mermaidRender";
 import type {
   DiffChunk,
   ThinkingBlock,
@@ -95,6 +97,8 @@ type MermaidInitializeConfig = {
 
 describe("AssistantInput", () => {
   beforeEach(() => {
+    clearMermaidRenders();
+    clearBlockSizes();
     mermaidMock.render.mockClear();
     mermaidMock.initialize.mockClear();
     mermaidMock.registerLayoutLoaders.mockClear();
@@ -214,13 +218,34 @@ describe("AssistantInput", () => {
       );
       const footer = screen.getByTestId("message-footer");
       expect(footer).toHaveAttribute("data-overlay", "true");
-      expect(footer.parentElement?.firstElementChild).toHaveAttribute(
+      const wrapper = footer.parentElement;
+      expect(wrapper).toHaveAttribute("data-overlaid");
+      expect(wrapper?.firstElementChild).toHaveAttribute(
         "data-transcript-item",
         "true",
       );
       expect(
         screen.queryByRole("button", { name: "Copy message" }),
       ).not.toBeInTheDocument();
+
+      view.rerender(
+        <AssistantInput
+          message={message}
+          messageId="m1"
+          onBranch={vi.fn()}
+          view={{
+            reasoning: false,
+            prose: false,
+            sources: false,
+            footer: false,
+            serverTools: false,
+            toolCalls: [toolCall],
+            activeTools: false,
+          }}
+        />,
+      );
+      expect(screen.queryByTestId("message-footer")).not.toBeInTheDocument();
+      expect(wrapper).not.toHaveAttribute("data-overlaid");
 
       view.rerender(
         <AssistantInput
@@ -233,6 +258,7 @@ describe("AssistantInput", () => {
         "data-overlay",
         "false",
       );
+      expect(wrapper).not.toHaveAttribute("data-overlaid");
       fireEvent.click(screen.getByRole("button", { name: "Message actions" }));
       expect(
         screen.getByRole("button", { name: "Copy message" }),

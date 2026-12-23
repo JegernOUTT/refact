@@ -5,6 +5,7 @@ import { render } from "../../utils/test-utils";
 import { Markdown } from "./Markdown";
 import { ArtifactBlock } from "./ArtifactBlock";
 import { ArtifactPolicyProvider } from "./ArtifactPolicyContext";
+import { clearBlockSizes } from "./blockSizes";
 import { runInNewContext } from "node:vm";
 import {
   REVIEW_PAGE_MAX_HEIGHT,
@@ -407,5 +408,70 @@ describe("Review artifact policy", () => {
     expect(
       container.querySelector("iframe")?.getAttribute("srcdoc"),
     ).not.toContain("connect-src 'none'");
+  });
+});
+
+describe("HTML preview sizing", () => {
+  beforeEach(() => clearBlockSizes());
+
+  it("shimmers until the preview loads, then mounts again at its measured height", async () => {
+    const code = "<p>measured preview</p>";
+    const first = render(<ArtifactBlock code={code} />);
+    const frame = screen.getByTitle<HTMLIFrameElement>("HTML Preview");
+    const shimmer = () =>
+      frame.parentElement?.querySelector('[aria-hidden="true"]') ?? null;
+    expect(shimmer()).not.toBeNull();
+    fireEvent.load(frame);
+    expect(shimmer()).toBeNull();
+
+    vi.useFakeTimers();
+    try {
+      fireEvent(
+        window,
+        new MessageEvent("message", {
+          source: frame.contentWindow,
+          data: { type: "refact-artifact-resize", height: 432 },
+        }),
+      );
+      await act(() => vi.advanceTimersByTime(50));
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(frame.style.height).toBe("432px");
+    first.unmount();
+
+    render(<ArtifactBlock code={code} />);
+    expect(
+      screen.getByTitle<HTMLIFrameElement>("HTML Preview").style.height,
+    ).toBe("432px");
+  });
+
+  it("ignores a height the preview measured before it had its width", async () => {
+    render(<ArtifactBlock code="<p>narrow first</p>" />);
+    const frame = screen.getByTitle<HTMLIFrameElement>("HTML Preview");
+    Object.defineProperty(frame, "clientWidth", {
+      configurable: true,
+      value: 600,
+    });
+    const report = async (height: number, width: number) => {
+      fireEvent(
+        window,
+        new MessageEvent("message", {
+          source: frame.contentWindow,
+          data: { type: "refact-artifact-resize", height, width },
+        }),
+      );
+      await act(() => vi.advanceTimersByTime(50));
+    };
+
+    vi.useFakeTimers();
+    try {
+      await report(784, 150);
+      expect(frame.style.height).toBe("200px");
+      await report(212, 601);
+      expect(frame.style.height).toBe("212px");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

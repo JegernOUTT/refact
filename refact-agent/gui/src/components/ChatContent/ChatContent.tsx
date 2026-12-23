@@ -4,10 +4,12 @@ import React, {
   useCallback,
   useMemo,
   useEffect,
+  useLayoutEffect,
   useState,
   useRef,
 } from "react";
 import { useStore } from "react-redux";
+import type { ListRange } from "react-virtuoso";
 import type { AppStore } from "../../app/store";
 import { getEventBusAccount } from "../../services/refact/eventBus/account";
 import { setError } from "../../features/Errors/errorsSlice";
@@ -34,12 +36,13 @@ import { useDiffFileReload } from "../../hooks/useDiffFileReload";
 import { useSkillsStatus } from "../../hooks/useSkillsStatus";
 import {
   selectIntegrationById,
-  selectIsStreamingById,
+  selectIsReplyPartialById,
   selectChatActivityById,
   selectPythonApprovals,
   selectMessagesById,
   selectChatHistoryById,
   selectSnapshotReceivedById,
+  selectKeepsTranscriptById,
   selectSubscriptionFailureById,
   selectThreadModeById,
   selectThreadById,
@@ -107,16 +110,18 @@ import { members, messageTime } from "./trajectoryIndex";
 import { capture, useTrajectoryNavigation } from "./useTrajectoryNavigation";
 import { useChatReadingPosition } from "./useChatReadingPosition";
 import { VirtualizedChatList } from "./VirtualizedChatList";
+import { usePrerenderDiagrams } from "./usePrerenderDiagrams";
 import { RecoveryCard } from "./RecoveryCard";
 import {
   collectErrorTexts,
   recoveryRecordFromError,
   recoveryStatusHosts,
 } from "../../services/refact/recoveryPresentation";
-import type {
-  ChatMessage,
-  ErrorMessage,
-  UserMessage,
+import {
+  isAssistantMessage,
+  type ChatMessage,
+  type ErrorMessage,
+  type UserMessage,
 } from "../../services/refact/types";
 import {
   selectRuntimeById,
@@ -176,6 +181,7 @@ function estimateChatListRowHeight(
 }
 
 const COMPRESSION_MIN_VISIBLE_MS = 500;
+const RETURN_WAIT_MS = 3000;
 const ESTIMATED_LINE_HEIGHT_PX = 22;
 const ESTIMATED_CHARS_PER_LINE = 90;
 const ESTIMATED_TEXT_CHROME_PX = 40;
@@ -295,10 +301,31 @@ export const ChatContent: React.FC<ChatContentProps> = ({
     selectQueuedItemsById(s, renderChatId),
   );
   const isStreaming = useAppSelector((s) =>
-    selectIsStreamingById(s, renderChatId),
+    selectIsReplyPartialById(s, renderChatId),
   );
+  // The reply being written. A chat already streams before its next reply is
+  // there, and the last one is finished then: drawn as partial, it would lose
+  // its diagrams for a moment.
+  const draftIndex = useMemo(() => {
+    if (!isStreaming) return -1;
+    const index = messages.map(({ role }) => role).lastIndexOf("assistant");
+    const reply = messages.at(index);
+    return reply && isAssistantMessage(reply) && reply.finish_reason
+      ? -1
+      : index;
+  }, [messages, isStreaming]);
   const [following, setFollowing] = useState(true);
-  const reading = useChatReadingPosition(renderChatId, historyStart);
+  // A message can be rendered before the scroll that came ahead of it.
+  const detached = useRef(false);
+  const onFollowingChange = useCallback((value: boolean) => {
+    detached.current = !value;
+    setFollowing(value);
+  }, []);
+  const reading = useChatReadingPosition(
+    renderChatId,
+    historyStart,
+    !following,
+  );
   const { trace, setTrace, sessionKey } = reading;
   const [presentationMode, setPresentationMode] =
     useTranscriptPresentationPreference();
@@ -319,13 +346,30 @@ export const ChatContent: React.FC<ChatContentProps> = ({
     }),
     [presentationMode, setPresentationMode],
   );
-  const project = useMemo(
-    () => createTranscriptProjection(trace, historyStart),
-    [trace, historyStart],
-  );
+  const shown = useRef<{
+    sessionKey: string;
+    project: ReturnType<typeof createTranscriptProjection>;
+  }>();
+  const project = useMemo(() => {
+    // Renumbering the window must not fold what the reader sees unfolded.
+    const last =
+      shown.current?.sessionKey === sessionKey
+        ? shown.current.project.boundaries()
+        : [];
+    return createTranscriptProjection(
+      trace,
+      historyStart,
+      new Set([...last, ...(reading.held ?? [])]),
+    );
+  }, [trace, historyStart, reading.held, sessionKey]);
+  useLayoutEffect(() => {
+    shown.current = { sessionKey, project };
+  }, [sessionKey, project]);
+  // The list reports that it follows until it has reached the saved place.
+  const atLiveEnd = following && !detached.current && !reading.position;
   const { rows: transcriptItems, structure } = useMemo(
-    () => project(sessionKey, messages, isStreaming, following, recovery),
-    [project, sessionKey, messages, isStreaming, following, recovery],
+    () => project(sessionKey, messages, draftIndex >= 0, atLiveEnd, recovery),
+    [project, sessionKey, messages, draftIndex, atLiveEnd, recovery],
   );
   const {
     messages: structuralMessages,
@@ -382,6 +426,9 @@ export const ChatContent: React.FC<ChatContentProps> = ({
   );
   const subscriptionFailure = useAppSelector((s) =>
     selectSubscriptionFailureById(s, renderChatId),
+  );
+  const keepsTranscript = useAppSelector((s) =>
+    selectKeepsTranscriptById(s, renderChatId),
   );
   const threadMode = useAppSelector((s) =>
     selectThreadModeById(s, renderChatId),
@@ -574,31 +621,22 @@ export const ChatContent: React.FC<ChatContentProps> = ({
     [renderChatId, config, apiKey, dispatch],
   );
 
-  // Collaboration: publish committed rows (never the streaming turn) and
+  // Collaboration: publish committed rows (never the message being written) and
   // refuse rewrites that would change or erase a discussion anchor.
   const collaboration = useCollaborationContext();
   const lockedAnchors = collaboration?.locked;
-  const committedIds = useMemo(() => {
-    let end = messages.length;
-    if (isStreaming) {
-      end = 0;
-      for (let i = messages.length - 1; i >= 0; i--) {
-        if (messages[i].role === "user") {
-          end = i + 1;
-          break;
-        }
-      }
-    }
-    return messages
-      .slice(0, end)
-      .flatMap((message) =>
+  const committedIds = useMemo(
+    () =>
+      messages.flatMap((message, index) =>
+        index !== draftIndex &&
         (message.role === "user" || message.role === "assistant") &&
         message.extra?._ui_only !== true &&
         message.message_id
           ? [message.message_id]
           : [],
-      );
-  }, [messages, isStreaming]);
+      ),
+    [messages, draftIndex],
+  );
   useRegisterBranch(handleBranch);
   // Keyed by ids, not content, so streaming deltas keep rows memoized.
   let lastUserIndex = -1;
@@ -665,8 +703,11 @@ export const ChatContent: React.FC<ChatContentProps> = ({
     transcriptItems[0]?.type === "tool_run" ? transcriptItems[0] : undefined,
     reading.restoreIndex,
     sessionKey,
+    reading.held,
+    reading.returning,
+    reading.leaving,
   );
-  const { archivedRows, joined } = historyWindow;
+  const { archivedRows, joined, onRangeChanged } = historyWindow;
   const archivedMessages = useMemo(() => {
     const loaded = new Map<string, ChatMessage>();
     for (const row of archivedRows) {
@@ -689,6 +730,19 @@ export const ChatContent: React.FC<ChatContentProps> = ({
           : transcriptItems,
     [archivedRows, joined, transcriptItems],
   );
+  const liveStart = historyWindow.firstItemIndex + archivedRows.length;
+  const trackRange = useCallback(
+    (range: ListRange) => {
+      project.reach(range.endIndex - liveStart);
+      onRangeChanged(range);
+    },
+    [project, liveStart, onRangeChanged],
+  );
+  const handleRangeChanged = usePrerenderDiagrams(
+    chatListItems,
+    historyWindow.firstItemIndex,
+    trackRange,
+  );
   const feedPlacement = useChatFeedPlacement(renderChatId, chatListItems);
   const navigation = useTrajectoryNavigation(
     sessionKey,
@@ -700,6 +754,27 @@ export const ChatContent: React.FC<ChatContentProps> = ({
     showLoading || historyWindow.loadingRestore,
   );
   const reveal = navigation.destination;
+  const windowHead = messages.at(0);
+  const shownHead = useRef(windowHead);
+  useLayoutEffect(() => {
+    shownHead.current = windowHead;
+  }, [windowHead]);
+  // Removing an older message moves the window, which still begins with the
+  // same row. The list holds a reader of these rows in place itself.
+  const place =
+    reading.leaving && windowHead === shownHead.current
+      ? navigation.current()
+      : undefined;
+  const leaving = reading.leaving && !place?.location && !place?.latest;
+  const returnStarted = useRef(0);
+  useLayoutEffect(() => {
+    if (reading.returning) returnStarted.current = performance.now();
+  }, [reading.returning]);
+  const cancelRestore = () => {
+    // A scroll already under way when the window moved must not lose the place.
+    const waited = performance.now() - returnStarted.current;
+    if (!reading.returning || waited > RETURN_WAIT_MS) reading.finish();
+  };
   const agentName = useMemo(() => {
     for (const item of displayItems) {
       const dialog =
@@ -1276,7 +1351,7 @@ export const ChatContent: React.FC<ChatContentProps> = ({
     [renderChatId, renderDisplayItem, reveal, fold, feedPlacement.byRow],
   );
 
-  if (subscriptionFailure) {
+  if (subscriptionFailure && !keepsTranscript) {
     return (
       <Flex
         direction="column"
@@ -1305,7 +1380,8 @@ export const ChatContent: React.FC<ChatContentProps> = ({
     );
   }
 
-  if (showLoading || historyWindow.loadingRestore) {
+  if (showLoading || leaving || historyWindow.loadingRestore) {
+    const onScroll = historyWindow.loadingRestore ? cancelRestore : undefined;
     return (
       <Flex
         direction="column"
@@ -1315,10 +1391,8 @@ export const ChatContent: React.FC<ChatContentProps> = ({
         gap="1"
       >
         <div
-          onWheel={historyWindow.loadingRestore ? reading.finish : undefined}
-          onTouchMove={
-            historyWindow.loadingRestore ? reading.finish : undefined
-          }
+          onWheel={onScroll}
+          onTouchMove={onScroll}
           className={styles.chatColumn}
         >
           <ChatLoading />
@@ -1384,29 +1458,6 @@ export const ChatContent: React.FC<ChatContentProps> = ({
               {preload}
             </Box>
           )}
-          {historyWindow.retryHistory && (
-            <Flex
-              role="alert"
-              align="center"
-              justify="center"
-              gap="2"
-              px="2"
-              py="1"
-              flexShrink="0"
-            >
-              <Text size="2" className="rf-min-w-0 rf-wrap-anywhere">
-                Could not load earlier messages.
-              </Text>
-              <Button
-                size="sm"
-                variant="soft"
-                aria-label="Retry loading history"
-                onClick={historyWindow.retryHistory}
-              >
-                Retry
-              </Button>
-            </Flex>
-          )}
           <Box className={styles.transcriptScrollRegion}>
             <ShowInTraceContext.Provider
               value={trace ? null : navigation.showInTrace}
@@ -1424,24 +1475,26 @@ export const ChatContent: React.FC<ChatContentProps> = ({
                         reading.save(
                           capture(wrapper, chatListItems, trace),
                           disclosures.values,
+                          project.boundaries(),
                         )
                       }
                       onUserInput={
                         reading.position ? reading.finish : undefined
                       }
                       jump={reveal?.jump}
+                      keepRestore={reading.returning}
                       items={chatListItems}
                       hasOlderHistory={hasOlderHistory}
                       alignToBottom={historyWindow.hasUnloadedOlder}
                       firstItemIndex={historyWindow.firstItemIndex}
-                      onRangeChanged={historyWindow.onRangeChanged}
+                      onRangeChanged={handleRangeChanged}
                       onStartReached={historyWindow.onStartReached}
                       onHistoryEdge={historyWindow.onHistoryEdge}
                       onItemMeasured={historyWindow.onItemMeasured}
                       renderItem={renderTranscriptItem}
                       estimateItemHeight={estimateChatListRowHeight}
                       initialScrollIndex={initialScrollIndex}
-                      onFollowingChange={setFollowing}
+                      onFollowingChange={onFollowingChange}
                       renderFollow={trace ? undefined : renderFollow}
                       footer={trace ? undefined : virtuosoFooter}
                       header={trace ? undefined : virtuosoHeader}
@@ -1480,6 +1533,54 @@ export const ChatContent: React.FC<ChatContentProps> = ({
               </ScrollArea>
             </Box>
           </Box>
+          {/* Below the transcript, so the text being read does not move. */}
+          {historyWindow.retryHistory && (
+            <Flex
+              role="alert"
+              align="center"
+              justify="center"
+              gap="2"
+              px="2"
+              py="1"
+              flexShrink="0"
+            >
+              <Text size="2" className="rf-min-w-0 rf-wrap-anywhere">
+                Could not load earlier messages.
+              </Text>
+              <Button
+                size="sm"
+                variant="soft"
+                aria-label="Retry loading history"
+                onClick={historyWindow.retryHistory}
+              >
+                Retry
+              </Button>
+            </Flex>
+          )}
+          {subscriptionFailure && (
+            <Flex
+              role="alert"
+              align="center"
+              justify="center"
+              gap="2"
+              px="2"
+              py="1"
+              flexShrink="0"
+            >
+              <Text size="2" className="rf-min-w-0 rf-wrap-anywhere">
+                Live updates stopped. {subscriptionFailure}
+              </Text>
+              <Button
+                size="sm"
+                variant="soft"
+                onClick={() =>
+                  dispatch(requestSseRefresh({ chatId: renderChatId }))
+                }
+              >
+                Retry
+              </Button>
+            </Flex>
+          )}
         </Flex>
       </CollapsibleStoreProvider>
     </ChatThreadProvider>

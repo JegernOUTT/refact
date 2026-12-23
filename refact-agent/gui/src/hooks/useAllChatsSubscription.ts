@@ -27,6 +27,7 @@ import {
   getEngineEndpointIdentity,
   hasUsableEngineEndpoint,
 } from "../services/refact/apiUrl";
+import { ChatCommandHttpError } from "../services/refact/chatCommands";
 import {
   decodeChatThreadEvent,
   type ChatEventEnvelope,
@@ -514,6 +515,7 @@ export function useAllChatsSubscription() {
       const settingsState = store.getState();
       let active = true;
       let notFound = false;
+      let unloaded = false;
       let openFailed = false;
       let attemptedOpen = false;
       let opening = false;
@@ -525,7 +527,7 @@ export function useAllChatsSubscription() {
         discardPending(chatId);
         dispatch(setSseStatus({ chatId, status: "connecting" }));
       };
-      const unavailable = (code: string, detail?: string) => {
+      const unavailable = (code: string, detail?: string, status = 0) => {
         awaitingReset = false;
         loseAuthority();
         if (
@@ -533,7 +535,11 @@ export function useAllChatsSubscription() {
           selectRuntimeById(store.getState(), chatId)?.locally_created
         )
           return;
-        const error = detail ?? `Chat stream unavailable (${code}).`;
+        const error =
+          detail ??
+          (code === "unavailable"
+            ? "Chat stream unavailable."
+            : `Chat stream unavailable (${code}).`);
         const final = [
           "unauthorized",
           "revoked",
@@ -543,7 +549,12 @@ export function useAllChatsSubscription() {
           "open_failed",
           "unavailable",
         ].includes(code);
-        dispatch(markThreadSseError({ id: chatId, error, final }));
+        // The engine unloads idle chats, and a reopen can fail for a while.
+        // Neither says that the reader lost the chat.
+        const recoverable =
+          code === "unavailable" ||
+          (code === "open_failed" && ![401, 403, 404, 410].includes(status));
+        dispatch(markThreadSseError({ id: chatId, error, final, recoverable }));
         dispatch(setSseStatus({ chatId, status: "disconnected", error }));
       };
       const open = () => {
@@ -570,6 +581,9 @@ export function useAllChatsSubscription() {
               unavailable(
                 "open_failed",
                 error instanceof Error ? error.message : "Could not open chat.",
+                error instanceof ChatCommandHttpError
+                  ? error.status
+                  : undefined,
               );
             }
           })
@@ -589,7 +603,9 @@ export function useAllChatsSubscription() {
       };
       const reset = (retry = false) => {
         if (denied) return;
-        if (retry && (notFound || openFailed)) {
+        const resuming = () =>
+          dispatch(captureChatOpenReset(chatId))?.resuming === true;
+        if (retry && (notFound || openFailed || (unloaded && !resuming()))) {
           open();
           return;
         }
@@ -630,6 +646,7 @@ export function useAllChatsSubscription() {
               }
               if (denied) return;
               notFound = code === "not_found";
+              unloaded = code === "unavailable";
               const current = selectRuntimeById(store.getState(), chatId);
               if (
                 notFound &&
@@ -663,6 +680,7 @@ export function useAllChatsSubscription() {
               denied = false;
               awaitingReset = false;
               notFound = false;
+              unloaded = false;
               attemptedOpen = false;
               openFailed = false;
               openCurrent = undefined;
@@ -762,13 +780,19 @@ export function useAllChatsSubscription() {
           (error) => {
             awaitingReset = false;
             notFound = false;
+            unloaded = false;
             openFailed = false;
             retryCurrent = undefined;
             if (error?.status === 403) {
               denied = true;
               revokePendingSubmissionAuthority(store, chatId);
             }
-            if (error) unavailable(error.code ?? "open_failed", error.message);
+            if (error)
+              unavailable(
+                error.code ?? "open_failed",
+                error.message,
+                error.status,
+              );
             else loseAuthority();
           },
         ),

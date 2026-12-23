@@ -19,18 +19,27 @@
   inset-inline-end: 0;
 }
 
-.messageWrapper:has(> .footerLaneOverlay)
-  > :first-child:not(.footerLaneOverlay) {
-  margin-inline-end: var(--rf-trajectory-action, var(--rf-control-h-sm));
+/* A nested wrapper that is the first child reads the outer value. */
+.messageWrapper[data-overlaid] {
+  --footer-lane: 0;
+}
+
+.messageWrapper:has(> .footerLaneOverlay) {
+  --footer-lane: var(--rf-trajectory-action, var(--rf-control-h-sm));
 }
 
 /* Direct Reply and React precede the menu: reserve all three targets. */
-.messageWrapper:has(> .footerLaneOverlay[data-collab-direct])
-  > :first-child:not(.footerLaneOverlay) {
-  margin-inline-end: calc(
+.messageWrapper:has(> .footerLaneOverlay[data-collab-direct]) {
+  --footer-lane: calc(
     3 * var(--rf-trajectory-action, var(--rf-control-h-sm)) + 2 *
       var(--rf-space-2xs)
   );
+}
+
+/* Behind :has(), a selector as wide as this one restyles the transcript for
+   every element that is added to it. */
+.messageWrapper[data-overlaid] > :first-child:not(.footerLaneOverlay) {
+  margin-inline-end: var(--footer-lane);
 }
 
 [data-element="ChatContent"]

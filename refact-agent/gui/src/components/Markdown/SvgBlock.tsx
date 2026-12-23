@@ -1,10 +1,11 @@
 import React, { useMemo, useState } from "react";
+import classNames from "classnames";
 import { Code, Copy, Eye } from "lucide-react";
 import { BlockAction, MarkdownBlock } from "./MarkdownBlock";
 import { SourceCode } from "./Pre";
 import diagramStyles from "./DiagramBlock.module.css";
 import DOMPurify from "dompurify";
-import { stripExternalRefs } from "./renderUtils";
+import { scalesToFit, stripExternalRefs } from "./renderUtils";
 
 export type SvgBlockProps = {
   code: string;
@@ -130,6 +131,10 @@ const _SvgBlock: React.FC<SvgBlockProps> = ({ code, onCopyClick }) => {
     if (!sanitized.includes("<svg")) return null;
     return stripExternalRefs(sanitized);
   }, [code]);
+  const fits = useMemo(
+    () => !!sanitizedSvg && scalesToFit(sanitizedSvg),
+    [sanitizedSvg],
+  );
 
   return (
     <MarkdownBlock
@@ -157,7 +162,11 @@ const _SvgBlock: React.FC<SvgBlockProps> = ({ code, onCopyClick }) => {
         <SourceCode code={code} />
       ) : (
         <div
-          className={diagramStyles.svg_render}
+          data-testid="svg-render"
+          className={classNames(
+            diagramStyles.svg_render,
+            fits && diagramStyles.diagram_fit,
+          )}
           dangerouslySetInnerHTML={{ __html: sanitizedSvg }}
         />
       )}

@@ -185,7 +185,7 @@ const _AssistantInput: React.FC<ChatInputProps> = ({
   );
 
   return (
-    <MessageWrapper>
+    <MessageWrapper overlaid={parts.footer && !showProse}>
       {showReasoning && combinedReasoning && (
         <Box mb={!showProse ? "3" : undefined} data-assistant-lead="">
           <ReasoningContent

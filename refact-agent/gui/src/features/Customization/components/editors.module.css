@@ -174,35 +174,6 @@
   overflow: hidden;
 }
 
-.expandingField {
-  display: flex;
-  width: 100%;
-  max-width: 100%;
-  min-width: 0;
-  min-height: calc(var(--rf-control-h-lg) * 3);
-  flex: 1;
-  flex-direction: column;
-  overflow: hidden;
-}
-
-.expandingField > * {
-  max-width: 100%;
-  min-width: 0;
-}
-
-.expandingField > :last-child {
-  display: flex;
-  width: 100%;
-  flex: 1;
-  min-height: 0;
-}
-
-.expandingField > :last-child > * {
-  width: 100%;
-  min-width: 0;
-  flex: 1;
-}
-
 .switchGrid,
 .fieldGrid {
   display: grid;

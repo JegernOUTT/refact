@@ -41,6 +41,19 @@ vi.mock("./Buddy/Companion/BuddyRailButton", () => ({
   BuddyRailButton: () => null,
 }));
 
+const sync = vi.hoisted(() => ({ issue: undefined as "load" | undefined }));
+vi.mock("./Workspace/useSharedWorkspaces", async () => {
+  const actual = await vi.importActual<
+    typeof import("./Workspace/useSharedWorkspaces")
+  >("./Workspace/useSharedWorkspaces");
+  return {
+    useSharedWorkspaces: (ready: boolean) => ({
+      ...actual.useSharedWorkspaces(ready),
+      issue: sync.issue,
+    }),
+  };
+});
+
 vi.mock("./Workspace/WorkspaceView", async () => {
   const React = await vi.importActual<typeof import("react")>("react");
   return {
@@ -188,6 +201,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  sync.issue = undefined;
   for (const store of openStores.splice(0)) store.dispatch(stopEventBus());
   vi.useRealTimers();
 });
@@ -306,6 +320,17 @@ describe("App-level caps/providers error surface", () => {
       );
     },
   );
+
+  it("reports a failed workspace sync below the page, which stays in place", async () => {
+    mockCaps();
+    sync.issue = "load";
+    const store = createAppStore();
+    renderApp(store);
+    const notice = await screen.findByText(/Changes aren’t syncing/);
+    expect(
+      screen.getByTestId("dashboard").compareDocumentPosition(notice),
+    ).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+  });
 
   it("keeps the current page and shows the banner when caps fails after bootstrap", async () => {
     const feed = mockCaps();

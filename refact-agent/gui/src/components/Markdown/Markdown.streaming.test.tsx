@@ -70,6 +70,59 @@ describe("streaming assistant Markdown", () => {
     expectSameMarkup(view.container, full.container);
   });
 
+  it("keeps every rendered node when a reply stops streaming or arrives finished", () => {
+    const text =
+      richPrefix +
+      "```ts\nconst late = 1;\n```\n\nA closing paragraph.\n\nTail.";
+    // The finished reply can lose the blank lines it streamed at the end.
+    const view = render(<Markdown isStreaming>{text + "\n\n"}</Markdown>);
+    const [link] = view.getAllByRole("link", { name: "a link" });
+    const late = view.getByRole("heading", { name: /^Finding 21$/ });
+    const code = view.container.querySelector("code");
+    const prose = view.getByText("A closing paragraph.");
+    expect(code?.textContent).toContain("const late = 1;");
+
+    view.rerender(<Markdown>{text}</Markdown>);
+    expect(view.getAllByRole("link", { name: "a link" })[0]).toBe(link);
+    expect(view.getByRole("heading", { name: /^Finding 21$/ })).toBe(late);
+    expect(view.container.querySelector("code")).toBe(code);
+    expect(view.getByText("A closing paragraph.")).toBe(prose);
+
+    const finished = text + " Finished after a pause.\n\nOne more line.";
+    view.rerender(<Markdown>{finished}</Markdown>);
+    expect(view.getByRole("heading", { name: /^Finding 21$/ })).toBe(late);
+    expect(view.container.querySelector("code")).toBe(code);
+    expect(view.getByText("One more line.")).toBeInTheDocument();
+  });
+
+  it("renders a finished reply like the whole document after it streamed", () => {
+    const text = richPrefix + "A closing paragraph.\n\nTail.";
+    const view = render(<Markdown isStreaming>{text}</Markdown>);
+    const finished = text + " Done.\n\n- one\n- two";
+    view.rerender(<Markdown>{finished}</Markdown>);
+    expectSameMarkup(
+      view.container,
+      render(<Markdown>{finished}</Markdown>).container,
+    );
+  });
+
+  it.each([
+    { change: "replaced", from: "One.\n\nTwo.", to: "- A second item" },
+    { change: "cut short", from: "-draft\n\nTail.", to: "-" },
+  ])(
+    "reparses the whole reply when the text after a finished block is $change",
+    ({ from, to }) => {
+      const item = "- " + "A long first item. ".repeat(60).trim() + "\n\n";
+      const view = render(<Markdown isStreaming>{item + from}</Markdown>);
+      const revised = item + to;
+      view.rerender(<Markdown isStreaming>{revised}</Markdown>);
+      expectSameMarkup(
+        view.container,
+        render(<Markdown>{revised}</Markdown>).container,
+      );
+    },
+  );
+
   it("reparses document-wide definitions, including ones added after the prefix", () => {
     const initial = "A [forward link][later].\n\n" + richPrefix + "End.";
     const view = render(<Markdown isStreaming>{initial}</Markdown>);

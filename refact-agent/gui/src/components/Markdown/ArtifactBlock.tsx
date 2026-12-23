@@ -30,6 +30,7 @@ import {
   MIN_HEIGHT_DELTA,
   wrapArtifactHtml,
 } from "./renderUtils";
+import { blockSize, rememberBlockSize } from "./blockSizes";
 import styles from "./ArtifactBlock.module.css";
 import { QuestionArtifactContext } from "./questionArtifactContext";
 import { ArtifactPolicyContext } from "./ArtifactPolicyContext";
@@ -56,20 +57,21 @@ export interface ArtifactBlockProps {
 
 const MAX_ERROR_MESSAGE_LENGTH = 500;
 const MAX_ERROR_REPORTS_PER_MOUNT = 3;
-const HEIGHT_CACHE_LIMIT = 50;
+// Rounding of fractional layout widths between the frame and its document.
+const MAX_WIDTH_SKEW = 2;
 const BLOB_URL_REVOKE_DELAY_MS = 60_000;
 
-// Measured iframe heights survive virtualization unmounts so scrolled-back
-// previews reappear at their real height instead of jumping from the default.
-const iframeHeightCache = new Map<string, number>();
+// Measured iframe heights survive virtualization unmounts and reloads, so a
+// preview scrolled back into view reappears at its real height instead of
+// jumping from the default.
+const heightKey = (codeKey: string) => `artifact:${codeKey}`;
 
-function rememberHeight(key: string, value: number) {
-  if (iframeHeightCache.has(key)) iframeHeightCache.delete(key);
-  iframeHeightCache.set(key, value);
-  if (iframeHeightCache.size > HEIGHT_CACHE_LIMIT) {
-    const oldest = iframeHeightCache.keys().next().value;
-    if (oldest !== undefined) iframeHeightCache.delete(oldest);
-  }
+function cachedHeight(codeKey: string): number {
+  return blockSize(heightKey(codeKey))?.height ?? DEFAULT_IFRAME_HEIGHT;
+}
+
+function rememberHeight(codeKey: string, height: number) {
+  rememberBlockSize(heightKey(codeKey), { width: 0, height });
 }
 
 function hashArtifactCode(code: string): string {
@@ -137,9 +139,8 @@ const _ArtifactBlock: React.FC<ArtifactBlockProps> = ({
 
   const [showSource, setShowSource] = useState(false);
   const [isOpen, setIsOpen] = useState(true);
-  const [height, setHeight] = useState(
-    () => iframeHeightCache.get(codeKey) ?? DEFAULT_IFRAME_HEIGHT,
-  );
+  const [height, setHeight] = useState(() => cachedHeight(codeKey));
+  const [loadedFrame, setLoadedFrame] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
 
@@ -227,6 +228,14 @@ const _ArtifactBlock: React.FC<ArtifactBlockProps> = ({
         if (isReview && typeof data.height !== "number") return;
         const h = Number(data.height);
         if (!Number.isFinite(h) || !(h > 0)) return;
+        // A preview measured before the frame got its width reports a height
+        // for another layout; the frame reports again at its real width.
+        if (
+          !isReview &&
+          typeof data.width === "number" &&
+          Math.abs(data.width - iframeRef.current.clientWidth) > MAX_WIDTH_SKEW
+        )
+          return;
         // Coalesce resize bursts to one application per frame, always keeping
         // the latest value. Growth always applies so the frame never scrolls
         // itself; small shrinks of the *clamped* height are ignored.
@@ -295,7 +304,7 @@ const _ArtifactBlock: React.FC<ArtifactBlockProps> = ({
       rafRef.current = null;
     }
     pendingHeightRef.current = null;
-    const next = iframeHeightCache.get(codeKey) ?? DEFAULT_IFRAME_HEIGHT;
+    const next = cachedHeight(codeKey);
     lastAppliedHeightRef.current = next;
     setHeight(next);
   }, [codeKey]);
@@ -405,6 +414,7 @@ const _ArtifactBlock: React.FC<ArtifactBlockProps> = ({
 
   const effectiveShowSource = isStreaming || showSource;
   const showIframe = !isReview && !isStreaming && !showSource;
+  const frameKey = `${codeKey}_${reloadNonce}`;
 
   if (isReview) {
     return (
@@ -539,20 +549,29 @@ const _ArtifactBlock: React.FC<ArtifactBlockProps> = ({
         <>
           {effectiveShowSource && <SourceCode code={code} />}
           {showIframe && (
-            <iframe
-              key={`${codeKey}_${reloadNonce}`}
-              ref={iframeRef}
-              className={styles.iframe}
-              srcDoc={wrappedHtml}
-              sandbox="allow-scripts"
-              referrerPolicy="no-referrer"
-              title="HTML Preview"
-              style={{ height: `${height}px` }}
-              onLoad={() => {
-                postThemeToIframe();
-                postQuestionState();
-              }}
-            />
+            <div className={styles.frame}>
+              <iframe
+                key={frameKey}
+                ref={iframeRef}
+                className={styles.iframe}
+                srcDoc={wrappedHtml}
+                sandbox="allow-scripts"
+                referrerPolicy="no-referrer"
+                title="HTML Preview"
+                style={{ height: `${height}px` }}
+                onLoad={() => {
+                  setLoadedFrame(frameKey);
+                  postThemeToIframe();
+                  postQuestionState();
+                }}
+              />
+              {loadedFrame !== frameKey && (
+                <div
+                  aria-hidden="true"
+                  className={`rf-shimmer ${styles.frame_loading}`}
+                />
+              )}
+            </div>
           )}
         </>
       )}

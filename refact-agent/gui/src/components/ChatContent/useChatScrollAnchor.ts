@@ -44,7 +44,16 @@ export interface ScrollAnchorSnapshot {
   fallback?: { key: string; topOffset: number } | null;
   nested?: { identity: string; topOffset: number };
   prose?: string;
+  slot?: {
+    parent: HTMLElement;
+    index: number;
+    row?: number;
+    bottom: number;
+    redrawn?: boolean;
+  };
 }
+
+export type ScrollAnchorTarget = { element: HTMLElement; topOffset: number };
 
 const ANCHOR_SELECTOR = "[data-chat-scroll-anchor-item='true']";
 const BOTTOM_TOLERANCE_PX = 24;
@@ -88,6 +97,95 @@ function nestedIdentity(element: HTMLElement) {
 
 const PROSE_BLOCKS =
   "[data-assistant-prose] > div, [data-user-message-text] > div";
+const PROSE_BLOCK =
+  "[data-assistant-prose] > div > *, [data-user-message-text] > div > *";
+
+function tableRows(block: Element) {
+  return Array.from(block.children)
+    .find((child) => child.tagName === "TABLE")
+    ?.querySelectorAll("tr");
+}
+
+function atHeight(elements: ArrayLike<Element>, y: number): Element {
+  let low = 0;
+  let high = elements.length - 1;
+  while (low < high) {
+    const index = (low + high) >>> 1;
+    if (elements[index].getBoundingClientRect().bottom < y) low = index + 1;
+    else high = index;
+  }
+  return elements[low];
+}
+
+const STEADY_BLOCK = "p,ul,ol,blockquote,h1,h2,h3,h4,h5,h6";
+
+// Fenced source is redrawn as a diagram of another height when the reply
+// finishes. Hold the nearest text on screen instead of such a block.
+function steadyBlock(block: Element, view: DOMRect, middle: number) {
+  if (block.matches(STEADY_BLOCK)) return block;
+  let nearest = block;
+  let best = Infinity;
+  for (const side of [
+    "previousElementSibling",
+    "nextElementSibling",
+  ] as const) {
+    for (let next = block[side]; next; next = next[side]) {
+      const { top, bottom } = next.getBoundingClientRect();
+      if (bottom <= view.top || top >= view.bottom) break;
+      if (!next.matches(STEADY_BLOCK)) continue;
+      const distance = Math.max(top - middle, middle - bottom);
+      if (distance < best) {
+        nearest = next;
+        best = distance;
+      }
+      break;
+    }
+  }
+  return nearest;
+}
+
+// Where a Markdown block, or a row of its table, sits in the reply: React can
+// replace the element itself when the reply finishes.
+function proseSlot(
+  element: HTMLElement,
+  bottom: number,
+): ScrollAnchorSnapshot["slot"] {
+  const block = element.matches("tr")
+    ? element.closest<HTMLElement>(PROSE_BLOCK)
+    : element;
+  const parent = block?.parentElement;
+  if (!block || !parent?.matches(PROSE_BLOCKS)) return;
+  const index = Array.from(parent.children).indexOf(block);
+  if (block === element) return { parent, index, bottom };
+  const row = Array.from(tableRows(block) ?? []).findIndex(
+    (candidate) => candidate === element,
+  );
+  return row < 0 ? undefined : { parent, index, row, bottom };
+}
+
+function elementInSlot({
+  parent,
+  index,
+  row,
+}: NonNullable<ReturnType<typeof proseSlot>>) {
+  const block = parent.children.item(index);
+  return row === undefined || !block
+    ? block
+    : tableRows(block)?.item(row) ?? null;
+}
+
+// The drawing can end screens above a reader who was deep inside its source.
+// Keep it under the middle of the view, where the source was.
+function heldOffset(
+  scroller: HTMLElement,
+  { topOffset, slot }: ScrollAnchorSnapshot,
+  block: HTMLElement,
+) {
+  const middle = scroller.clientHeight / 2;
+  return slot?.redrawn && slot.bottom > middle
+    ? Math.max(topOffset, middle - block.getBoundingClientRect().height)
+    : topOffset;
+}
 
 function blockText(element: Element) {
   if (!element.matches("p,li,h1,h2,h3,h4,h5,h6,blockquote")) return;
@@ -118,6 +216,7 @@ export function captureTriggerAnchor(
     prose: trigger.parentElement?.matches(PROSE_BLOCKS)
       ? blockText(trigger)
       : undefined,
+    slot: proseSlot(trigger, rect.bottom - scrollerRect.top),
     nested: nested
       ? {
           identity: nestedIdentity(nested),
@@ -195,16 +294,14 @@ export function captureScrollAnchor(
     // the row itself. Locate a visible Markdown block without walking every
     // paragraph of a long answer on each scroll event.
     const blocks = bestAnchor.element.querySelector(PROSE_BLOCKS)?.children;
-    if (blocks && blocks.length > 1) {
-      let low = 0;
-      let high = blocks.length - 1;
-      while (low < high) {
-        const index = (low + high) >>> 1;
-        if (blocks[index].getBoundingClientRect().bottom < middle)
-          low = index + 1;
-        else high = index;
-      }
-      const block = blocks[low];
+    if (blocks?.length) {
+      let block = atHeight(blocks, middle);
+      // Rows above can rewrap when a finished table gains its controls.
+      const rows = tableRows(block);
+      if (rows?.length) block = atHeight(rows, middle);
+      else if (blocks.length > 1)
+        block = steadyBlock(block, scrollerRect, middle);
+      else return bestAnchor;
       const rect = block.getBoundingClientRect();
       if (
         block instanceof HTMLElement &&
@@ -226,6 +323,53 @@ export function findItemByKey(
     if (element.dataset.chatScrollAnchorKey === key) return element;
   }
   return null;
+}
+
+// The same anchor, that many pixels lower on the screen.
+export function moveScrollAnchor(
+  snapshot: ScrollAnchorSnapshot,
+  target: ScrollAnchorTarget,
+  pixels: number,
+): ScrollAnchorSnapshot {
+  const { topOffset, fallback, nested, slot } = snapshot;
+  return {
+    ...snapshot,
+    topOffset: (slot?.redrawn ? target.topOffset : topOffset) + pixels,
+    fallback: fallback && {
+      ...fallback,
+      topOffset: fallback.topOffset + pixels,
+    },
+    nested: nested && { ...nested, topOffset: nested.topOffset + pixels },
+    slot: slot && { ...slot, bottom: slot.bottom + pixels, redrawn: false },
+  };
+}
+
+// How far other contents of its row have moved the anchor within that row.
+export function movedWithinRow(
+  { fallback }: ScrollAnchorSnapshot,
+  { element, topOffset }: ScrollAnchorTarget,
+) {
+  const row = element.closest(ANCHOR_SELECTOR);
+  if (!fallback || !row) return 0;
+  const inside =
+    element.getBoundingClientRect().top - row.getBoundingClientRect().top;
+  const moved = inside - (topOffset - fallback.topOffset);
+  return Math.abs(moved) > 0.5 ? moved : 0;
+}
+
+// Takes the row and the step around the anchor from where they are now, for
+// when the anchor itself is gone.
+export function rebaseScrollAnchor(
+  { fallback, nested }: ScrollAnchorSnapshot,
+  { element, topOffset }: ScrollAnchorTarget,
+) {
+  const { top } = element.getBoundingClientRect();
+  const row = element.closest(ANCHOR_SELECTOR);
+  const member = element.closest<HTMLElement>(NESTED_SELECTOR);
+  if (fallback && row)
+    fallback.topOffset = topOffset + row.getBoundingClientRect().top - top;
+  if (nested && member && nestedIdentity(member) === nested.identity)
+    nested.topOffset = topOffset + member.getBoundingClientRect().top - top;
 }
 
 // React can reuse a paragraph node for a different line after a rewrite. Only
@@ -265,12 +409,12 @@ export function reconcileProseAnchor(
   return true;
 }
 
-function findAnchorTarget(
+export function findAnchorTarget(
   scroller: HTMLElement,
   snapshot: ScrollAnchorSnapshot,
-): { element: HTMLElement; topOffset: number } | null {
+): ScrollAnchorTarget | null {
   const key = snapshot.key ?? snapshot.fallback?.key;
-  const { element, nested } = snapshot;
+  const { element, nested, slot } = snapshot;
   const owner = element.closest<HTMLElement>(ANCHOR_SELECTOR);
   const member = nested ? element.closest<HTMLElement>(NESTED_SELECTOR) : null;
   const retained =
@@ -280,7 +424,24 @@ function findAnchorTarget(
     retained &&
     (!nested || (member && nestedIdentity(member) === nested.identity))
   ) {
-    return { element, topOffset: snapshot.topOffset };
+    return { element, topOffset: heldOffset(scroller, snapshot, element) };
+  }
+  // A finished reply can redraw a block in place, e.g. a fence as a diagram.
+  const redrawn = !retained && slot ? elementInSlot(slot) : null;
+  if (
+    slot &&
+    redrawn instanceof HTMLElement &&
+    scroller.contains(redrawn) &&
+    (!key ||
+      redrawn.closest<HTMLElement>(ANCHOR_SELECTOR)?.dataset
+        .chatScrollAnchorKey === key)
+  ) {
+    snapshot.element = redrawn;
+    slot.redrawn = true;
+    return {
+      element: redrawn,
+      topOffset: heldOffset(scroller, snapshot, redrawn),
+    };
   }
   if (key) {
     const row = findItemByKey(scroller, key);
@@ -300,22 +461,30 @@ function findAnchorTarget(
   return null;
 }
 
+// Whether the page is long enough to have the anchor in its place.
 export function restoreScrollAnchor(
   scroller: HTMLElement,
   snapshot: ScrollAnchorSnapshot,
   userScroll = 0,
+  tolerance = 0.5,
 ): boolean {
   const target = findAnchorTarget(scroller, snapshot);
   if (!target) return false;
 
-  const scrollerRect = scroller.getBoundingClientRect();
-  const rect = target.element.getBoundingClientRect();
-  const delta = rect.top - scrollerRect.top - target.topOffset + userScroll;
-
-  if (Math.abs(delta) < 0.5) return true;
-
-  scroller.scrollTop += delta;
-  return true;
+  const from = scroller.scrollTop;
+  let top =
+    from +
+    target.element.getBoundingClientRect().top -
+    scroller.getBoundingClientRect().top -
+    target.topOffset;
+  // On a page too short for that place, the reader scrolled from its end.
+  if (userScroll) {
+    const end = scroller.scrollHeight - scroller.clientHeight;
+    top = Math.min(Math.max(top, 0), end) + userScroll;
+  }
+  if (Math.abs(top - from) < tolerance) return true;
+  scroller.scrollTop = top;
+  return Math.abs(scroller.scrollTop - top) < 1;
 }
 
 export interface ScheduleScrollAnchorOptions {

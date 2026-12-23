@@ -1062,6 +1062,12 @@ export function selectIsStreaming(state: RootState) {
 export const selectIsStreamingById = (state: RootState, chatId: string) =>
   state.chat.threads[chatId]?.streaming ?? false;
 
+// For drawing the transcript: a reply cut off by a hidden tab is still partial,
+// whatever the sidebar has since reported about its chat.
+export const selectIsReplyPartialById = (state: RootState, chatId: string) =>
+  selectIsStreamingById(state, chatId) ||
+  (state.chat.threads[chatId]?.reply_cut_off ?? false);
+
 export function selectIsCompressingById(state: RootState, id: string): boolean {
   return state.chat.threads[id]?.is_compressing ?? false;
 }
@@ -1096,6 +1102,19 @@ export const selectSubscriptionFailureById = (
   state: RootState,
   chatId: string,
 ): string | null => state.chat.threads[chatId]?.subscription_failure ?? null;
+
+/** Whether a failed subscription leaves the loaded transcript on screen. */
+export const selectKeepsTranscriptById = (
+  state: RootState,
+  chatId: string,
+): boolean => {
+  const runtime = state.chat.threads[chatId];
+  return (
+    runtime?.subscription_recoverable === true &&
+    runtime.snapshot_received &&
+    runtime.thread.messages.length > 0
+  );
+};
 
 export const selectPreventSend = (state: RootState) =>
   selectPreventSendById(state, state.chat.current_thread_id);

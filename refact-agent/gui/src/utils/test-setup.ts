@@ -33,8 +33,14 @@ vi.mock("react-virtuoso", async () => {
     Virtuoso: ReactModule.forwardRef<HTMLDivElement, VirtuosoMockProps>(
       (
         { data, itemContent, components, itemsRendered, context, ...props },
-        _ref,
+        ref,
       ) => {
+        ReactModule.useImperativeHandle(
+          ref,
+          () =>
+            (globalThis as Record<string, unknown>)
+              .__VIRTUOSO_HANDLE__ as HTMLDivElement,
+        );
         ReactModule.useEffect(() => {
           if (!itemsRendered || !data || data.length === 0) return;
           if ((globalThis as Record<string, unknown>).__VIRTUOSO_DEFER_PAINT__)

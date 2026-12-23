@@ -104,11 +104,13 @@ function patchReply(
 export function createTranscriptProjection(
   trace: boolean,
   historyStart: number,
+  kept?: ReadonlySet<string>,
 ) {
   let owner: string | undefined;
   let previous: Projection | undefined;
   let held: Set<string> | undefined;
-  return (
+  let reached = -1;
+  const project = (
     chatId: string,
     messages: ChatMessages,
     streaming: boolean,
@@ -119,10 +121,14 @@ export function createTranscriptProjection(
       owner = chatId;
       previous = undefined;
       held = undefined;
+      reached = -1;
     }
-    const release = following && !!held;
-    if (following) held = undefined;
-    else if (!trace && previous && !held) {
+    const release = following && !!(held ?? kept);
+    if (following) {
+      held = undefined;
+      kept = undefined;
+      reached = -1;
+    } else if (!trace && previous && !held) {
       // Keep existing reading boundaries; a new final reply can otherwise
       // swallow the previous one into a collapsed group under the reader.
       held = readingBoundaryKeys(previous.rows);
@@ -139,6 +145,10 @@ export function createTranscriptProjection(
         return next;
       }
     }
+    // A later row is held once the reader gets to it. Farther down, a long
+    // unattended run still folds.
+    if (held && previous)
+      readingBoundaryKeys(previous.rows.slice(0, reached + 1), held);
     const display =
       (!trace && previous
         ? tryIncrementalDisplayItemsUpdate(
@@ -157,11 +167,27 @@ export function createTranscriptProjection(
     const rows = trace
       ? display
       : groupToolRuns(display, previous?.rows, historyStart + display.length, {
-          held,
+          held: held ?? kept,
           actionIndex:
             structure.liveHost?.messageIndex ?? structure.retryErrorIndex,
         });
     previous = { messages, display, rows, structure };
     return previous;
   };
+  return Object.assign(project, {
+    reach: (row: number) => {
+      reached = Math.max(reached, row);
+    },
+    // What a reader who leaves now should find unfolded when they return.
+    boundaries: () => {
+      const keys = new Set(kept);
+      held?.forEach((key) => keys.add(key));
+      if (previous && !trace)
+        readingBoundaryKeys(
+          held ? previous.rows.slice(0, reached + 1) : previous.rows,
+          keys,
+        );
+      return keys;
+    },
+  });
 }

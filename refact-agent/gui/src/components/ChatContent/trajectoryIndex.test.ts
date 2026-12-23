@@ -13,6 +13,7 @@ import {
   trajectoryIndex,
   destinations,
   locate,
+  locateUpTo,
   formatIteration,
   iterationBounds,
 } from "./trajectoryIndex";
@@ -207,6 +208,13 @@ describe("trajectory destinations", () => {
     expect(
       locate(project([first, second]).trace, hit.location),
     ).toBeUndefined();
+  });
+  it("goes on from the last loaded message before one that is gone", () => {
+    const { rows } = project([first, ...script]);
+    // Message 2 is a tool result, which has no row of its own.
+    expect(locateUpTo(rows, 2)).toEqual({ index: 1, key: "script" });
+    // Nothing that old is loaded.
+    expect(locateUpTo(rows.slice(1), 0)).toBeUndefined();
   });
   it("keeps live confirmations searchable without duplicating nested approvals", () => {
     const messages: ChatMessages = [

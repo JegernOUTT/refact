@@ -240,11 +240,19 @@ export function createWorkspaceSync(
     keep: ReadonlySet<string>,
     previous = confirmed,
     withdrawn?: readonly (SharedWorkspace | null)[],
+    live = false,
   ) {
     applying = true;
     try {
       const before = getState();
-      const received = receiveCatalog(before, records, keep, root, previous);
+      const received = receiveCatalog(
+        before,
+        records,
+        keep,
+        root,
+        previous,
+        live,
+      );
       if (started && getEventBusAccount()?.role === "user") {
         const closed = before.workspaceSync.closedResource;
         const saved = confirmed.get(DEFAULT_WORKSPACE_ID);
@@ -366,6 +374,7 @@ export function createWorkspaceSync(
       keep,
       previous,
       withdrawn ? [withdrawn] : undefined,
+      !first,
     );
     status();
     if (!cache.imported || cache.localDefault !== unavailable) {

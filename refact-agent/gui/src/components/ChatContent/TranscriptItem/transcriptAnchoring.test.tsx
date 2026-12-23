@@ -7,6 +7,9 @@ import {
   RESTORE_FRAME_COUNT,
   RESTORE_MAX_MS,
   captureScrollAnchor,
+  findAnchorTarget,
+  moveScrollAnchor,
+  restoreScrollAnchor,
   scheduleScrollAnchorRestore,
 } from "../useChatScrollAnchor";
 
@@ -70,6 +73,148 @@ describe("transcript anchoring", () => {
     expect(snapshot?.topOffset).toBe(240);
     expect(snapshot?.fallback).toEqual({ key: "k", topOffset: 200 });
   });
+
+  describe("with a fenced block in the middle of the screen", () => {
+    const reply = (intro: DOMRect, code: DOMRect, outro: DOMRect) => {
+      const scroller = makeScroller(500);
+      const row = document.createElement("div");
+      row.dataset.chatScrollAnchorItem = "true";
+      row.dataset.chatScrollAnchorKey = "reply";
+      const prose = document.createElement("div");
+      prose.dataset.assistantProse = "";
+      const markdown = document.createElement("div");
+      const blocks = [
+        { tag: "p", box: intro },
+        { tag: "div", box: code },
+        { tag: "p", box: outro },
+      ].map(({ tag, box }) => {
+        const block = markdown.appendChild(document.createElement(tag));
+        block.textContent = `${tag} at ${box.top}`;
+        block.getBoundingClientRect = () => box;
+        return block;
+      });
+      prose.append(markdown);
+      row.append(prose);
+      scroller.append(row);
+      row.getBoundingClientRect = () => rect(-400, 1200);
+      const snapshot = captureScrollAnchor(scroller, undefined, true);
+      if (!snapshot) throw new Error("Missing anchor");
+      return { scroller, blocks, snapshot };
+    };
+
+    test("holds the nearest text on screen, which cannot be redrawn", () => {
+      const below = reply(rect(10, 40), rect(60, 140), rect(210, 40));
+      expect(below.snapshot.element).toBe(below.blocks[2]);
+      const above = reply(rect(40, 40), rect(100, 170), rect(280, 40));
+      expect(above.snapshot.element).toBe(above.blocks[0]);
+    });
+
+    test("follows the block through a redraw when no text is on screen", () => {
+      const { scroller, blocks, snapshot } = reply(
+        rect(-80, 40),
+        rect(100, 400),
+        rect(520, 40),
+      );
+      expect(snapshot.element).toBe(blocks[1]);
+
+      // The finished reply draws the fenced block as a diagram, 60px lower.
+      const diagram = document.createElement("div");
+      diagram.getBoundingClientRect = () => rect(160, 500);
+      blocks[1].replaceWith(diagram);
+      expect(restoreScrollAnchor(scroller, snapshot)).toBe(true);
+      expect(scroller.scrollTop).toBe(560);
+      expect(snapshot.element).toBe(diagram);
+    });
+
+    test("keeps a drawing on screen when it is much shorter than its source", () => {
+      const { scroller, blocks, snapshot } = reply(
+        rect(-160, 40),
+        rect(-100, 1000),
+        rect(920, 40),
+      );
+      const diagram = document.createElement("div");
+      let height = 120;
+      diagram.getBoundingClientRect = () =>
+        rect(400 - scroller.scrollTop, height);
+      blocks[1].replaceWith(diagram);
+      expect(restoreScrollAnchor(scroller, snapshot)).toBe(true);
+      expect(diagram.getBoundingClientRect().bottom).toBe(150);
+
+      // Its placeholder and its final size can differ.
+      height = 60;
+      restoreScrollAnchor(scroller, snapshot);
+      expect(diagram.getBoundingClientRect().bottom).toBe(150);
+      height = 1000;
+      restoreScrollAnchor(scroller, snapshot);
+      expect(diagram.getBoundingClientRect().top).toBe(-100);
+    });
+
+    test("leaves a drawing where the reader has scrolled it since", () => {
+      const { scroller, blocks, snapshot } = reply(
+        rect(-160, 40),
+        rect(-100, 1000),
+        rect(920, 40),
+      );
+      const diagram = document.createElement("div");
+      diagram.getBoundingClientRect = () => rect(400 - scroller.scrollTop, 120);
+      blocks[1].replaceWith(diagram);
+      const target = findAnchorTarget(scroller, snapshot);
+      if (!target) throw new Error("Missing drawing");
+      expect(target.topOffset).toBe(30);
+      const moved = moveScrollAnchor(snapshot, target, -80);
+      expect(findAnchorTarget(scroller, moved)?.topOffset).toBe(-50);
+    });
+  });
+
+  test.each([
+    { reply: "a table after an intro", intro: true },
+    { reply: "nothing but a table", intro: false },
+  ])(
+    "holds the row being read when a reply with $reply is redrawn",
+    (reply) => {
+      const table = (heights: number[]) => {
+        const region = document.createElement("div");
+        const element = region.appendChild(document.createElement("table"));
+        const body = element.appendChild(document.createElement("tbody"));
+        let top = 60;
+        region.getBoundingClientRect = () => rect(60, 240);
+        const rows = heights.map((height) => {
+          const row = body.appendChild(document.createElement("tr"));
+          const at = top;
+          row.getBoundingClientRect = () => rect(at, height);
+          top += height;
+          return row;
+        });
+        return { region, rows };
+      };
+      const scroller = makeScroller(500);
+      const row = document.createElement("div");
+      row.dataset.chatScrollAnchorItem = "true";
+      row.dataset.chatScrollAnchorKey = "reply";
+      const prose = row.appendChild(document.createElement("div"));
+      prose.dataset.assistantProse = "";
+      const markdown = prose.appendChild(document.createElement("div"));
+      if (reply.intro) {
+        const intro = markdown.appendChild(document.createElement("p"));
+        intro.getBoundingClientRect = () => rect(20, 40);
+      }
+      const plain = table([80, 80, 80]);
+      markdown.append(plain.region);
+      scroller.append(row);
+      row.getBoundingClientRect = () => rect(-400, 1200);
+
+      const snapshot = captureScrollAnchor(scroller, undefined, true);
+      if (!snapshot) throw new Error("Missing anchor");
+      expect(snapshot.element).toBe(plain.rows[1]);
+
+      // A committed table reserves room for its controls, so a row above wraps.
+      const committed = table([100, 80, 80]);
+      plain.region.replaceWith(committed.region);
+      expect(restoreScrollAnchor(scroller, snapshot)).toBe(true);
+      expect(scroller.scrollTop).toBe(520);
+      expect(snapshot.element).toBe(committed.rows[1]);
+    },
+  );
 
   test("restores until transitionend after the frame window", () => {
     vi.useFakeTimers({ toFake: ["requestAnimationFrame", "setTimeout"] });

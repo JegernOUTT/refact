@@ -33,7 +33,17 @@ export function advanceMarkdownBlocks(
   // Definitions (including GFM footnotes) can change earlier blocks. A false
   // positive here only disables the optimization, e.g. for a code sample.
   if (source.includes("]:")) return { ...EMPTY, source };
-  if (!source.startsWith(previous.source)) previous = EMPTY;
+  // Text that only grew, or lost blank space at its end, keeps its blocks.
+  // After any other change it could continue the last of them, e.g. a list.
+  if (
+    !source.startsWith(previous.source) &&
+    !(
+      source.length >= previous.offset &&
+      previous.source.startsWith(source) &&
+      !previous.source.slice(source.length).trim()
+    )
+  )
+    previous = EMPTY;
   const state = { ...previous, source };
   const tail = source.slice(state.offset);
   if (
@@ -66,9 +76,13 @@ export function advanceMarkdownBlocks(
 
 export function useStreamingMarkdownBlocks(source: string, streaming: boolean) {
   const committed = useRef(EMPTY);
+  // A reply that streamed keeps its blocks when it ends, so nothing remounts
+  // under a reader; one that arrived finished renders as one document.
   const blocks = useMemo(
     () =>
-      streaming ? advanceMarkdownBlocks(source, committed.current) : EMPTY,
+      streaming || committed.current.offset > 0
+        ? advanceMarkdownBlocks(source, committed.current)
+        : EMPTY,
     [source, streaming],
   );
   // Aborted React renders must not advance the cache used by later renders.

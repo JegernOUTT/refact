@@ -676,14 +676,6 @@ const WorkspaceApp: React.FC<AppProps> = ({ style }: AppProps) => {
         />
       ) : (
         <>
-          {shared.issue && (
-            <WorkspaceSyncNotice
-              issue={shared.issue}
-              recover={shared.recover}
-              saveCopy={shared.canSaveCopy ? shared.saveCopy : undefined}
-              volatile={shared.volatile}
-            />
-          )}
           <MaybeWorkspaceShell
             enabled={showWorkspaceShell}
             toolbar={
@@ -746,6 +738,15 @@ const WorkspaceApp: React.FC<AppProps> = ({ style }: AppProps) => {
               {!pageHidden && <WorkspacePage page={renderedPage} />}
             </PageWrapper>
           </MaybeWorkspaceShell>
+          {/* Below the workspace, so the text being read does not move. */}
+          {shared.issue && (
+            <WorkspaceSyncNotice
+              issue={shared.issue}
+              recover={shared.recover}
+              saveCopy={shared.canSaveCopy ? shared.saveCopy : undefined}
+              volatile={shared.volatile}
+            />
+          )}
           {renderedPage.name !== "login page" && (
             <CapsProvidersErrorBanner
               capsError={providerBootstrap.capsQuery.error}

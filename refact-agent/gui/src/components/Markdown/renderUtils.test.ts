@@ -6,10 +6,22 @@ import {
   maskIncompleteSpecialCodeFences,
   normalizeLatexDelimiters,
   parseSvgMeta,
+  scalesToFit,
   stripExternalRefs,
   withoutLinks,
   wrapArtifactHtml,
 } from "./renderUtils";
+
+describe("scalesToFit", () => {
+  test("accepts only a root drawing with a usable viewBox", () => {
+    expect(scalesToFit('<svg viewBox="0 0 200 1600"></svg>')).toBe(true);
+    expect(scalesToFit('<svg viewBox="0,0,20,10" width="2"></svg>')).toBe(true);
+    expect(scalesToFit('<svg width="200" height="1600"></svg>')).toBe(false);
+    expect(scalesToFit('<svg viewBox="0 0 0 10"></svg>')).toBe(false);
+    expect(scalesToFit('<svg viewBox="0 0 x 10"></svg>')).toBe(false);
+    expect(scalesToFit("<p>not a drawing</p>")).toBe(false);
+  });
+});
 
 describe("withoutLinks", () => {
   test("unwraps every link and drops every href, keeping the drawing", () => {
@@ -241,7 +253,7 @@ describe("stripExternalRefs", () => {
 });
 
 describe("artifact resize reporting", () => {
-  function startResizeReporter() {
+  function startResizeReporter(initialWidth = 600) {
     const out = wrapArtifactHtml("<p>x</p>");
     const script = Array.from(
       out.matchAll(/<script data-refact-artifact>([\s\S]*?)<\/script>/g),
@@ -250,12 +262,17 @@ describe("artifact resize reporting", () => {
     if (!script) throw new Error("resize script missing");
     const size = { content: 400, horizontalBar: 0 };
     const posted: number[] = [];
+    const widths: number[] = [];
     const observers: (() => void)[] = [];
     const listeners = new Map<string, () => void>();
     const fakeWindow = {
+      innerWidth: initialWidth,
       innerHeight: 300,
       parent: {
-        postMessage: (data: { height: number }) => posted.push(data.height),
+        postMessage: (data: { height: number; width: number }) => {
+          posted.push(data.height);
+          widths.push(data.width);
+        },
       },
       addEventListener: (type: string, listener: () => void) =>
         listeners.set(type, listener),
@@ -300,14 +317,33 @@ describe("artifact resize reporting", () => {
       size.horizontalBar = horizontalBar;
       observers.forEach((callback) => callback());
     };
-    const resizeFrame = (height: number, content: number) => {
+    const resizeFrame = (height: number, content: number, width?: number) => {
       fakeWindow.innerHeight = height;
+      if (width !== undefined) fakeWindow.innerWidth = width;
       size.content = content;
       listeners.get("resize")?.();
       observers.forEach((callback) => callback());
     };
-    return { posted, relayout, resizeFrame };
+    const load = () => listeners.get("load")?.();
+    return { posted, widths, relayout, resizeFrame, load };
   }
+
+  test("waits for the host to size the frame before reporting", () => {
+    const { posted, widths, resizeFrame, load } = startResizeReporter(0);
+    load();
+    expect(posted).toEqual([]);
+    resizeFrame(200, 194, 1038);
+    expect(posted).toEqual([194]);
+    expect(widths).toEqual([1038]);
+  });
+
+  test("reports again at a new width even when the height barely moves", () => {
+    const { posted, widths, resizeFrame } = startResizeReporter(300);
+    expect(posted).toEqual([400]);
+    resizeFrame(300, 398, 1038);
+    expect(posted).toEqual([400, 398]);
+    expect(widths).toEqual([300, 1038]);
+  });
 
   test("reports every growth so the frame never scrolls itself", () => {
     const { posted, relayout } = startResizeReporter();

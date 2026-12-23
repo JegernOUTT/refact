@@ -1176,6 +1176,8 @@ export const markThreadSseError = createAction<{
   id: string;
   error: string;
   final?: boolean;
+  /** Only the live stream is lost; the chat itself can still come back. */
+  recoverable?: boolean;
 }>("chatThread/markSseError");
 
 export const clearThreadSubscriptionFailure = createAction<{ id: string }>(

@@ -6,6 +6,7 @@ import {
 import { projectWorkspaceLayout } from "../../utils/chatUiPersistence";
 import {
   collectTabIds,
+  findLeaf,
   findLeafByTab,
   type PaneNode,
 } from "../ChatPanes/panesTree";
@@ -128,6 +129,55 @@ function chatIds(entries: NamedWorkspace[]) {
   return result;
 }
 
+type Group = SharedLayout["groups"][string];
+
+function visibleTabs(group: Group): string[] {
+  const visit = (node: PaneNode): string[] => {
+    if (node.kind === "split") return node.children.flatMap(visit);
+    return node.activeTabId ? [node.activeTabId] : [];
+  };
+  return group ? visit(group.root) : [];
+}
+
+// A peer's update brings its arrangement, but each open browser tab keeps
+// showing what it showed while that is still in the layout: what had focus,
+// then the panes beside it, then those of its background tabs.
+function keepSelection(remote: SharedLayout, local: SharedLayout) {
+  const active = local.activeTabId ?? "";
+  const group = local.groups[active];
+  const focused =
+    group && findLeaf(group.root, group.focusedLeafId)?.activeTabId;
+  const onScreen = group
+    ? [...(focused ? [focused] : []), ...visibleTabs(group)]
+    : [active];
+  const shown = [
+    ...onScreen,
+    ...Object.values(local.groups).flatMap(visibleTabs),
+  ];
+  const tabOf = (surface: string) =>
+    Object.entries(remote.groups).find(
+      ([, group]) => group && findLeafByTab(group.root, surface),
+    )?.[0] ?? remote.tabs.find((key) => key === surface);
+  const kept = onScreen.find(tabOf) ?? active;
+  const show = (node: PaneNode): PaneNode =>
+    node.kind === "split"
+      ? { ...node, children: node.children.map(show) }
+      : {
+          ...node,
+          activeTabId:
+            shown.find((tab) => node.tabIds.includes(tab)) ?? node.activeTabId,
+        };
+  const groups: SharedLayout["groups"] = {};
+  for (const [key, group] of Object.entries(remote.groups))
+    if (group)
+      groups[key] = {
+        root: show(group.root),
+        focusedLeafId:
+          findLeafByTab(group.root, kept)?.id ?? group.focusedLeafId,
+      };
+  return { ...remote, activeTabId: tabOf(kept) ?? remote.activeTabId, groups };
+}
+
 function withLocalTabs(
   remote: SharedLayout,
   projectRoot: string,
@@ -183,13 +233,19 @@ export function receiveCatalog(
   keepLocal: ReadonlySet<string>,
   projectRoot: string,
   previousCatalog: ReadonlyMap<string, SavedWorkspace>,
+  live = false,
 ) {
   const local = selectNamedWorkspaces(state);
+  const active = selectActiveWorkspaceId(state);
   const byId = new Map(local.map((entry) => [entry.id, entry]));
   const next: NamedWorkspace[] = records.flatMap((record) => {
-    const { id, name, layout } = record;
+    const { id, name } = record;
     const old = byId.get(id);
     if (keepLocal.has(id)) return old ? [old] : [];
+    const layout =
+      live && old && id === active
+        ? keepSelection(record.layout, old.layout)
+        : record.layout;
     const same =
       old &&
       JSON.stringify(portableWorkspace(old, projectRoot, layout).layout) ===
@@ -234,7 +290,6 @@ export function receiveCatalog(
         activeTabId: base.layout.activeTabId ?? rescued[0],
       },
     };
-  const active = selectActiveWorkspaceId(state);
   const previous = state.workspace.catalog?.previousId;
   const workspace = activateWorkspace(
     next,

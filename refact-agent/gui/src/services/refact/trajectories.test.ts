@@ -1,5 +1,6 @@
 import { describe, expect, test } from "vitest";
 import {
+  chatActivityIdentity,
   chatThreadToTrajectoryData,
   trajectoryDataToChatThread,
   type TrajectoryData,
@@ -44,4 +45,20 @@ describe("trajectory reasoning override", () => {
       ).toThrow(/boost_reasoning/);
     },
   );
+});
+
+test("another API key or port is another connection, a theme is not, and the key stays out of the identity", () => {
+  const identity = (config: {
+    apiKey?: string | null;
+    appearance?: string;
+    lspPort?: number;
+  }) =>
+    chatActivityIdentity({ config: { host: "web", lspPort: 8001, ...config } });
+  const first = identity({ apiKey: "first-key" });
+  const second = identity({ apiKey: "second-key" });
+  expect(second).not.toBe(first);
+  expect(identity({ apiKey: null })).not.toBe(first);
+  expect(identity({ apiKey: "first-key", lspPort: 8002 })).not.toBe(first);
+  expect(identity({ apiKey: "first-key", appearance: "light" })).toBe(first);
+  expect(first + second).not.toContain("-key");
 });

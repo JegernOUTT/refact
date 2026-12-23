@@ -71,6 +71,23 @@ export function parseSvgMeta(svgStr: string): SvgMeta | null {
   return { viewBox, width: w, height: h };
 }
 
+// Only a drawing with a viewBox can shrink into its box; one without it would be
+// cropped, so it keeps scrolling instead.
+export function scalesToFit(svgStr: string): boolean {
+  // Its own height limits would override ours, and so would a second drawing.
+  const svg = new DOMParser()
+    .parseFromString(svgStr, "text/html")
+    .querySelector<SVGSVGElement>("body > svg:only-child");
+  if (!svg || svg.style.minHeight || svg.style.maxHeight) return false;
+  const box = (svg.getAttribute("viewBox") ?? "")
+    .trim()
+    .split(/[\s,]+/)
+    .map(Number);
+  return (
+    box.length === 4 && box.every(Number.isFinite) && box[2] > 0 && box[3] > 0
+  );
+}
+
 // Unwraps every link and drops every href, so a drawing from untrusted text cannot
 // navigate. Parsed as HTML like Mermaid's own serialisation; DOMParser runs nothing.
 export function withoutLinks(svgStr: string): string {
@@ -252,6 +269,7 @@ html[data-refact-theme="light"]:not([data-artifact-styled]) { color-scheme: ligh
   const resizeScript = `<script data-refact-artifact>
 (function() {
   var lastH = 0;
+  var lastW = 0;
   var lastViewport = 0;
   var timer = null;
   function measure() {
@@ -262,11 +280,16 @@ html[data-refact-theme="light"]:not([data-artifact-styled]) { color-scheme: ligh
     return content + Math.max(0, window.innerHeight - root.clientHeight);
   }
   function sendHeight() {
+    // A sandboxed frame can load before the host sizes its viewport. The
+    // width lets the host drop heights measured at any other width.
+    var w = window.innerWidth;
+    if (!w) return;
     var h = measure();
-    if (h > lastH || lastH - h > ${MIN_HEIGHT_DELTA}) {
+    if (w !== lastW || h > lastH || lastH - h > ${MIN_HEIGHT_DELTA}) {
+      lastW = w;
       lastH = h;
       lastViewport = window.innerHeight;
-      window.parent.postMessage({ type: 'refact-artifact-resize', height: h }, '*');
+      window.parent.postMessage({ type: 'refact-artifact-resize', height: h, width: w }, '*');
     }
   }
   var coupled = 0;

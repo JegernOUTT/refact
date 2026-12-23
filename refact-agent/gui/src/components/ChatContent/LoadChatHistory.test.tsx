@@ -4,6 +4,7 @@ import { act as testingAct, renderHook } from "@testing-library/react";
 import type { act as domAct } from "react-dom/test-utils";
 import { Provider } from "react-redux";
 import type { PropsWithChildren } from "react";
+import { chatSnapshot } from "../../__tests__/chatBusFixture";
 import { setUpStore } from "../../app/store";
 import { applyChatEvent } from "../../features/Chat/Thread/actions";
 import { selectMessagesById } from "../../features/Chat/Thread/selectors";
@@ -36,6 +37,8 @@ function setup(
   recentCount = 1,
   firstRun?: DisplayItemToolRun,
   restoreIndex?: number,
+  held?: ReadonlySet<string>,
+  sessionKey?: string,
 ) {
   const chat = createDefaultChatState();
   const chatId = chat.current_thread_id;
@@ -51,12 +54,18 @@ function setup(
   const wrapper = ({ children }: PropsWithChildren) => (
     <Provider store={store}>{children}</Provider>
   );
+  type Props = {
+    trace: boolean;
+    held?: ReadonlySet<string>;
+    restore?: number;
+    returning?: boolean;
+  };
   return {
     chatId,
     store,
     recent,
     ...renderHook(
-      ({ trace }) =>
+      ({ trace, held, restore = restoreIndex, returning }: Props) =>
         useChatHistoryWindow(
           chatId,
           recent,
@@ -64,10 +73,13 @@ function setup(
           trace,
           false,
           firstRun,
-          restoreIndex,
+          restore,
+          sessionKey,
+          held,
+          returning,
         ),
       {
-        initialProps: { trace: false },
+        initialProps: { trace: false, held } as Props,
         wrapper,
       },
     ),
@@ -87,6 +99,57 @@ function changeRevision(store: ReturnType<typeof setUpStore>, chatId: string) {
       }),
     );
   });
+}
+
+function moveWindow(
+  store: ReturnType<typeof setUpStore>,
+  chatId: string,
+  start: number,
+) {
+  act(() => {
+    store.dispatch(
+      applyChatEvent({
+        ...chatSnapshot(chatId, "9"),
+        messages: [message("recent")],
+        history: { start, revision: "moved" },
+      }),
+    );
+  });
+}
+
+// Serves message N as `mN`, in pages of `size`.
+function servePages(
+  size: number,
+  at: (index: number) => ChatMessages[number] = (index) => message(`m${index}`),
+) {
+  const requests: number[] = [];
+  server.use(
+    http.get("*/v1/chats/:chatId/history", ({ request }) => {
+      const query = new URL(request.url).searchParams;
+      const before = Number(query.get("before"));
+      const start = before - size;
+      requests.push(before);
+      return HttpResponse.json({
+        start,
+        revision: query.get("revision"),
+        messages: Array.from({ length: size }, (_, i) => at(start + i)),
+      });
+    }),
+  );
+  return requests;
+}
+
+async function loadPages(
+  result: { current: ReturnType<typeof useChatHistoryWindow> },
+  size: number,
+  pages: number,
+) {
+  for (let page = 1; page <= pages; page++) {
+    act(() => result.current.onStartReached());
+    await waitFor(() =>
+      expect(result.current.archivedRows).toHaveLength(page * size),
+    );
+  }
 }
 
 describe("automatic chat history pagination", () => {
@@ -763,6 +826,41 @@ describe("automatic chat history pagination", () => {
     expect(requests.slice(3)).toEqual(["fresh:99940", "fresh:99880"]);
   });
 
+  it("leaves the rows of a returning reader unfolded, also when their page reloads", async () => {
+    server.use(
+      http.get("*/v1/chats/:chatId/history", ({ request }) => {
+        const query = new URL(request.url).searchParams;
+        return HttpResponse.json({
+          start: Number(query.get("before")) - 4,
+          revision: query.get("revision"),
+          messages: ["a", "b", "c", "d"].map((id) => ({
+            role: "assistant",
+            message_id: id,
+            content: `Step ${id}`,
+            tool_calls: [
+              { id, index: 0, function: { name: "cat", arguments: "{}" } },
+            ],
+          })),
+        });
+      }),
+    );
+    const { result, rerender, store, chatId } = setup(
+      300,
+      32,
+      undefined,
+      297,
+      new Set(["b"]),
+    );
+    const keys = () => result.current.archivedRows.map((row) => row.item?.key);
+    const unfolded = ["run:a", "b", "run:c"];
+    await waitFor(() => expect(keys()).toEqual(unfolded));
+
+    rerender({ trace: false, held: new Set() });
+    changeRevision(store, chatId);
+    expect(keys()).toEqual([undefined, undefined, undefined]);
+    await waitFor(() => expect(keys()).toEqual(unfolded));
+  });
+
   it("repairs shorter and overlapping revision pages without gaps or duplicate messages", async () => {
     const requests: number[] = [];
     server.use(
@@ -910,30 +1008,151 @@ describe("automatic chat history pagination", () => {
     ).toBe(true);
   });
 
-  it("does not endlessly retry a conflicting revision or install an invalid page", async () => {
-    let requests = 0;
-    server.use(
-      http.get("*/v1/chats/:chatId/history", () => {
-        requests++;
-        return new HttpResponse(null, { status: 409 });
-      }),
+  it("takes a reader far up a moved window back to their page alone", async () => {
+    const requests = servePages(20);
+    const { result, rerender, store, chatId } = setup(
+      300,
+      32,
+      undefined,
+      undefined,
+      undefined,
+      "session",
     );
-    const { result, store, chatId } = setup(300, 32);
-    act(() => result.current.onStartReached());
-    await waitFor(() => expect(requests).toBe(1));
-    await waitFor(() =>
-      expect(store.getState().chat.sse_refresh_requested).toBe(chatId),
-    );
-    const first = result.current.firstItemIndex;
-    act(() =>
-      result.current.onRangeChanged({
-        startIndex: first + 3,
-        endIndex: first + 4,
-      }),
-    );
-    act(() => result.current.onStartReached());
-    expect(requests).toBe(1);
-    expect(result.current.retryHistory).toBeUndefined();
+    await loadPages(result, 20, 10);
+    const place = result.current.archivedRows[5];
+    act(() => result.current.onItemMeasured(place.key, 143));
+    requests.length = 0;
+
+    moveWindow(store, chatId, 333);
     expect(result.current.archivedRows).toEqual([]);
+    rerender({ trace: false, restore: 105 });
+    expect(result.current.loadingRestore).toBe(true);
+    await waitFor(() => expect(result.current.loadingRestore).toBe(false));
+
+    // What the window left behind, then the page being read.
+    expect(requests).toEqual([333, 313, 120]);
+    const rows = result.current.archivedRows;
+    expect(rows).toHaveLength(233);
+    expect(rows[5]).toMatchObject({
+      key: place.key,
+      height: 143,
+      item: { key: "m105" },
+    });
+    expect(rows.slice(20, 200).every((row) => !row.item && !row.results)).toBe(
+      true,
+    );
+    expect(rows.slice(200).map((row) => row.item?.key)).toEqual(
+      Array.from({ length: 33 }, (_, i) => `m${300 + i}`),
+    );
   });
+
+  it.each<ChatMessages[number]>([
+    { role: "tool", tool_call_id: "call", content: "result" },
+    { role: "diff", tool_call_id: "call", content: [] },
+  ])(
+    "does not part a tool call from its $role where the old window began",
+    async (answer) => {
+      servePages(20);
+      const { result, rerender, store, chatId } = setup(
+        300,
+        32,
+        undefined,
+        undefined,
+        undefined,
+        "session",
+      );
+      await loadPages(result, 20, 2);
+      // An earlier message is gone, so the numbers have shifted.
+      const requests = servePages(20, (index) =>
+        index === 300 ? answer : message(`m${index}`),
+      );
+      moveWindow(store, chatId, 313);
+      rerender({ trace: false, restore: 285 });
+      await waitFor(() => expect(result.current.loadingRestore).toBe(false));
+      expect(requests).toEqual([313, 293]);
+      expect(result.current.archivedRows.every((row) => row.item)).toBe(true);
+    },
+  );
+
+  it.each([
+    [true, 12],
+    [false, 8],
+  ])(
+    "walks back to a row the window left behind (in place: %s)",
+    async (returning, pages) => {
+      const requests = servePages(10);
+      const { result, rerender, store, chatId } = setup(300, 32);
+      moveWindow(store, chatId, 420);
+      rerender({ trace: false, restore: 305, returning });
+      await waitFor(() => expect(result.current.loadingRestore).toBe(false));
+      expect(requests).toHaveLength(pages);
+      const keys = result.current.archivedRows.map((row) => row.item?.key);
+      expect(keys.includes("m305")).toBe(returning);
+    },
+  );
+
+  it("reloads a page that was cut where the old window began", async () => {
+    const requests = servePages(600);
+    const { result, rerender, store, chatId } = setup(
+      6000,
+      32,
+      undefined,
+      undefined,
+      undefined,
+      "session",
+    );
+    await loadPages(result, 600, 4);
+    requests.length = 0;
+    moveWindow(store, chatId, 6100);
+    rerender({ trace: false, restore: 3700 });
+    await waitFor(() => expect(result.current.loadingRestore).toBe(false));
+    expect(requests).toEqual([6100, 4200]);
+    const first = result.current.firstItemIndex;
+    const move = (startIndex: number) =>
+      act(() =>
+        result.current.onRangeChanged({ startIndex, endIndex: startIndex + 5 }),
+      );
+    move(first + 100);
+    expect(result.current.archivedRows.at(-1)?.item).toBeUndefined();
+    move(first + 2450);
+    await waitFor(() =>
+      expect(result.current.archivedRows.at(-1)?.item?.key).toBe("m6099"),
+    );
+    expect(requests).toEqual([6100, 4200, 6100]);
+    expect(result.current.retryHistory).toBeUndefined();
+    expect(result.current.archivedRows).toHaveLength(2500);
+  });
+
+  it.each([
+    ["conflicting", 409],
+    ["closed", 404],
+  ])(
+    "asks for the chat again instead of retrying a %s revision",
+    async (_, status) => {
+      let requests = 0;
+      server.use(
+        http.get("*/v1/chats/:chatId/history", () => {
+          requests++;
+          return new HttpResponse(null, { status });
+        }),
+      );
+      const { result, store, chatId } = setup(300, 32);
+      act(() => result.current.onStartReached());
+      await waitFor(() => expect(requests).toBe(1));
+      await waitFor(() =>
+        expect(store.getState().chat.sse_refresh_requested).toBe(chatId),
+      );
+      const first = result.current.firstItemIndex;
+      act(() =>
+        result.current.onRangeChanged({
+          startIndex: first + 3,
+          endIndex: first + 4,
+        }),
+      );
+      act(() => result.current.onStartReached());
+      expect(requests).toBe(1);
+      expect(result.current.retryHistory).toBeUndefined();
+      expect(result.current.archivedRows).toEqual([]);
+    },
+  );
 });

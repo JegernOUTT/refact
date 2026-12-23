@@ -1106,7 +1106,7 @@ async function armRenderProbe(send: Locator, prompt: string, answer: string) {
         return readableRange(part, range);
       };
       const assistantProseSelector =
-        ':scope > .rt-ContainerInner > .rf-enter-rise > .rt-Box:has(> :first-child > [data-testid="message-footer"][data-overlay="false"])' +
+        ':scope > .rt-ContainerInner > .rf-enter > .rt-Box:has(> :first-child > [data-testid="message-footer"][data-overlay="false"])' +
         " > [data-assistant-prose] > div > div:first-child";
       document.addEventListener(
         "click",
@@ -2205,7 +2205,7 @@ test(
       <button aria-label="Send message">Send</button>
       <div class="rt-Container" data-testid="chat-virtuoso-item" data-chat-scroll-anchor-key="${assistantId}">
         <div class="rt-ContainerInner">
-          <div class="rf-enter-rise">
+          <div class="rf-enter">
             <div class="rt-Box rt-r-py-4" data-assistant-lead><div><div>${marker}</div></div></div>
             <div class="rt-Box rt-r-py-4" data-testid="reasoning-content"><div><div>${marker}</div></div></div>
             <div class="rt-Box rt-r-py-2">
@@ -2223,7 +2223,7 @@ test(
       </div>
       <div class="rt-Container" data-testid="chat-virtuoso-item" data-chat-scroll-anchor-key="unrelated">
         <div class="rt-ContainerInner">
-          <div class="rf-enter-rise">
+          <div class="rf-enter">
             <div class="rt-Box rt-r-py-2"><div data-assistant-prose><div><div>${marker}</div></div></div></div>
             <div><div data-testid="message-footer" data-overlay="false"></div></div>
           </div>

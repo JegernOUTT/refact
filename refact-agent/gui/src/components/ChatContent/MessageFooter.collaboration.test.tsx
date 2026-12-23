@@ -1,3 +1,4 @@
+import { act } from "react-dom/test-utils";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   cleanup,
@@ -14,6 +15,8 @@ import {
   CollaborationProvider,
 } from "../../features/Collaboration/Collaboration";
 import type { Snapshot } from "../../features/Collaboration/types";
+import { applyChatEvent } from "../../features/Chat/Thread/actions";
+import type { ChatMessages } from "../../services/refact";
 
 const ALICE = { id: "alice", name: "Alice", kind: "user" as const };
 
@@ -24,16 +27,18 @@ function json(body: unknown, status = 200) {
   });
 }
 
-function renderTranscript({ hold = false } = {}) {
+const MESSAGES: ChatMessages = [
+  { role: "user", content: "first question", message_id: "m1" },
+  { role: "assistant", content: "first answer", message_id: "m2" },
+  { role: "user", content: "second question", message_id: "m3" },
+  { role: "assistant", content: "second answer", message_id: "m4" },
+];
+
+function renderTranscript({ hold = false, messages = MESSAGES } = {}) {
   const chat = createDefaultChatState();
   const chatId = chat.current_thread_id;
   const runtime = chat.threads[chatId];
-  runtime.thread.messages = [
-    { role: "user", content: "first question", message_id: "m1" },
-    { role: "assistant", content: "first answer", message_id: "m2" },
-    { role: "user", content: "second question", message_id: "m3" },
-    { role: "assistant", content: "second answer", message_id: "m4" },
-  ] as typeof runtime.thread.messages;
+  runtime.thread.messages = messages;
   const snapshot: Snapshot = {
     chat_id: chatId,
     revision: 4,
@@ -128,6 +133,35 @@ describe("message collaboration in the transcript", () => {
   afterEach(() => {
     cleanup();
     vi.unstubAllGlobals();
+  });
+
+  it("leaves a finished step's table alone while the next step is written", async () => {
+    const { store } = renderTranscript({
+      messages: [
+        { role: "user", content: "compare", message_id: "m1" },
+        {
+          role: "assistant",
+          content: "| Run | Time |\n| --- | --- |\n| one | 3 s |",
+          message_id: "m2",
+        },
+      ],
+    });
+    await screen.findByRole("button", { name: "Discuss table" });
+    const table = screen.getByRole("table");
+    act(() => {
+      store.dispatch(
+        applyChatEvent({
+          chat_id: store.getState().chat.current_thread_id,
+          seq: "1",
+          type: "stream_started",
+          message_id: "m3",
+        }),
+      );
+    });
+    expect(screen.getByRole("table")).toBe(table);
+    expect(
+      screen.getByRole("button", { name: "Discuss table" }),
+    ).toBeInTheDocument();
   });
 
   it("locks the anchor and earlier rewinds, keeps later edits and Branch", async () => {

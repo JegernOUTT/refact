@@ -25,6 +25,7 @@ import {
   selectRuntimeById,
   switchToThread,
 } from "../../features/Chat/Thread";
+import { setApiKey, setThemeMode } from "../../features/Config/configSlice";
 import { selectVisibleChatMountIds } from "../../features/Connection";
 import { PaneSurfaceActivityProvider } from "../../features/Workspace/PaneHeaderContext";
 import { Chat } from "./Chat";
@@ -88,6 +89,20 @@ it("registers only active chat surfaces and standalone mounts as visible", () =>
   expect(visible()).toEqual([chat.current_thread_id]);
   view.unmount();
   expect(visible()).toEqual([]);
+});
+
+it("stays mounted when the theme changes, but not for another API key", () => {
+  const store = setUpStore({ chat: createDefaultChatState() });
+  render(<ChatView />, { store });
+  const composer = screen.getByTestId("chat-form-textarea");
+  act(() => {
+    store.dispatch(setThemeMode("light"));
+  });
+  expect(screen.getByTestId("chat-form-textarea")).toBe(composer);
+  act(() => {
+    store.dispatch(setApiKey("another-key"));
+  });
+  expect(screen.getByTestId("chat-form-textarea")).not.toBe(composer);
 });
 
 describe("member transcript admission", () => {

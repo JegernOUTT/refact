@@ -143,16 +143,15 @@ type ChatActivityIdentityState = {
   current_project?: { workspaceRoots?: unknown; name?: unknown };
 };
 
-const connectionTokens = new WeakMap<object, number>();
-let nextConnectionToken = 1;
+// Tells API keys apart without putting one into a cache key.
+const connectionTokens = new Map<string, number>();
 
-const connectionToken = (
-  config: ChatActivityIdentityState["config"],
-): number => {
-  const existing = connectionTokens.get(config);
-  if (existing !== undefined) return existing;
-  const token = nextConnectionToken++;
-  connectionTokens.set(config, token);
+const connectionToken = ({
+  apiKey,
+}: ChatActivityIdentityState["config"]): number => {
+  const key = apiKey ?? "";
+  const token = connectionTokens.get(key) ?? connectionTokens.size + 1;
+  connectionTokens.set(key, token);
   return token;
 };
 
@@ -161,6 +160,7 @@ export const chatActivityIdentity = (
 ): string =>
   JSON.stringify({
     endpoint: getEngineEndpointIdentity(state.config),
+    port: state.config.lspPort,
     roots: state.current_project?.workspaceRoots,
     project: state.current_project?.name,
     connection: connectionToken(state.config),

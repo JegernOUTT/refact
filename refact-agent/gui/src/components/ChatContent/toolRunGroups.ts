@@ -970,8 +970,10 @@ function assistantPieces(item: DisplayItemAssistant): Piece[] {
   return pieces;
 }
 
-export function readingBoundaryKeys(rows: readonly TranscriptDisplayItem[]) {
-  const keys = new Set<string>();
+export function readingBoundaryKeys(
+  rows: readonly TranscriptDisplayItem[],
+  keys = new Set<string>(),
+) {
   for (const row of rows) {
     if (row.type === "tool_run" || row.type === "error") continue;
     keys.add(row.key);

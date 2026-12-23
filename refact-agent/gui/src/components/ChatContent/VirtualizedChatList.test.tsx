@@ -1,12 +1,13 @@
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import { act } from "react-dom/test-utils";
-import { beforeEach, describe, expect, test, vi } from "vitest";
-import { render } from "../../utils/test-utils";
+import { beforeEach, describe, expect, onTestFinished, test, vi } from "vitest";
+import { render, reportMutationsPromptly } from "../../utils/test-utils";
 import { VirtualizedChatList } from "./VirtualizedChatList";
 import { ToolCard } from "./ToolCard/ToolCard";
 import {
   captureScrollAnchor,
+  moveScrollAnchor,
   restoreScrollAnchor,
 } from "./useChatScrollAnchor";
 
@@ -25,6 +26,7 @@ type VirtuosoCall = {
   rangeChanged?: (range: { startIndex: number; endIndex: number }) => void;
   startReached?: (index: number) => void;
   skipAnimationFrameInResizeObserver?: boolean;
+  itemSize?: (element: HTMLElement, field: "offsetHeight") => number;
 };
 
 type ResizeObserverMockInstance = {
@@ -109,6 +111,52 @@ function layoutRows() {
   return { scroller, rows, resize };
 }
 
+// The browser scrolls the transcript for a wheel over a frame, but only the
+// frame gets the event.
+function hoverFrame(scroller: HTMLElement) {
+  const frame = document.createElement("iframe");
+  const find = scroller.querySelector.bind(scroller);
+  vi.spyOn(scroller, "querySelector").mockImplementation((selector: string) =>
+    selector === "iframe:hover" ? frame : find(selector),
+  );
+}
+
+// Rows are 300px in Virtuoso's model; the first can mount taller unmeasured.
+function layoutUnmeasuredRows() {
+  const { scroller, rows } = layoutRows();
+  const page = scroller.querySelector("[data-chat-virtualized-rows]")
+    ?.parentElement;
+  if (!page) throw new Error("expected the row list");
+  // happy-dom has no CSS translate; keep the inline value readable.
+  page.style.translate = "";
+  const held = () =>
+    -Number.parseFloat(page.style.translate.split(" ")[1] ?? "0");
+  const layout = { mounted: 0 };
+  rows.forEach((row, index) => {
+    row.dataset.knownSize = "300";
+    row.getBoundingClientRect = () =>
+      new DOMRect(
+        0,
+        60 +
+          index * 300 +
+          (index > 0 && rows[0].isConnected ? layout.mounted : 0) -
+          scroller.scrollTop -
+          held(),
+        320,
+        300 + (index === 0 ? layout.mounted : 0),
+      );
+  });
+  const measure = (row: HTMLElement) =>
+    getVirtuosoCalls().at(-1)?.itemSize?.(row, "offsetHeight");
+  rows.forEach(measure);
+  scroller.scrollTop = 340;
+  fireEvent.wheel(scroller, { deltaY: -20 });
+  scroller.scrollTop -= 20;
+  fireEvent.scroll(scroller);
+  const top = rows[1].getBoundingClientRect().top;
+  return { scroller, rows, page, held, layout, measure, top };
+}
+
 describe("VirtualizedChatList", () => {
   beforeEach(() => {
     (globalThis as Record<string, unknown>).__VIRTUOSO_CALLS__ = [];
@@ -144,6 +192,50 @@ describe("VirtualizedChatList", () => {
     act(() => getVirtuosoCalls().at(-1)?.atBottomStateChange?.(true));
     expectFollowOnGrowth(getVirtuosoCalls().at(-1), false);
     expect(screen.getByTitle("Follow stream")).toBeVisible();
+  });
+
+  test("announces Virtuoso's own scroll compensation, not our small corrections", async () => {
+    const nativeScrollBy = Object.getOwnPropertyDescriptor(
+      Element.prototype,
+      "scrollBy",
+    );
+    Element.prototype.scrollBy = function (this: Element, options?: unknown) {
+      this.scrollTop += (options as ScrollToOptions | undefined)?.top ?? 0;
+    };
+    try {
+      render(
+        <VirtualizedChatList items={items} renderItem={(item) => item.text} />,
+      );
+      const { scroller, resize } = layoutRows();
+      const notices: { top: number; flushSync: boolean }[] = [];
+      scroller.addEventListener("scroll", (event) =>
+        notices.push({
+          top: scroller.scrollTop,
+          flushSync: !(event as Event & { suppressFlushSync?: boolean })
+            .suppressFlushSync,
+        }),
+      );
+
+      scroller.scrollBy({ top: 120 });
+      scroller.scrollBy({ top: 30 });
+      expect(scroller.scrollTop).toBe(490);
+      expect(notices).toEqual([]);
+      await Promise.resolve();
+      expect(notices).toEqual([{ top: 490, flushSync: false }]);
+
+      fireEvent.wheel(scroller, { deltaY: -20 });
+      scroller.scrollTop -= 20;
+      fireEvent.scroll(scroller);
+      notices.length = 0;
+      resize(180);
+      expect(scroller.scrollTop).toBe(650);
+      await Promise.resolve();
+      expect(notices).toEqual([]);
+    } finally {
+      if (nativeScrollBy)
+        Object.defineProperty(Element.prototype, "scrollBy", nativeScrollBy);
+      else delete (Element.prototype as Partial<Element>).scrollBy;
+    }
   });
 
   test("a late nested result above the reader in a single expanded group keeps the visible member still", () => {
@@ -185,6 +277,72 @@ describe("VirtualizedChatList", () => {
     expect(restoreScrollAnchor(scroller, snapshot)).toBe(true);
     expect(scroller.scrollTop).toBe(640);
   });
+
+  test("a moved anchor keeps its place in the row after the anchored part is replaced", () => {
+    render(
+      <VirtualizedChatList
+        items={items}
+        renderItem={(item) => <p data-member-key={item.key}>{item.text}</p>}
+      />,
+    );
+    const { scroller, rows } = layoutRows();
+    const part = screen.getByText("item-1");
+    part.getBoundingClientRect = () =>
+      new DOMRect(0, rows[1].getBoundingClientRect().top + 100, 320, 36);
+    const snapshot = captureScrollAnchor(scroller);
+    if (!snapshot) throw new Error("expected a reading anchor");
+    expect(snapshot.element).toBe(part);
+    const moved = moveScrollAnchor(
+      snapshot,
+      { element: part, topOffset: 0 },
+      40,
+    );
+    part.remove();
+    restoreScrollAnchor(scroller, moved);
+    expect(scroller.scrollTop).toBe(300);
+  });
+
+  test.each(["its button", "the whole step"])(
+    "a row stays put when %s goes after the step has shrunk",
+    (gone) => {
+      vi.useFakeTimers();
+      render(
+        <VirtualizedChatList
+          items={items}
+          renderItem={(item) => (
+            <div data-member-key={item.key} data-testid={item.key}>
+              <ToolCard
+                icon={null}
+                summary={item.text}
+                status="success"
+                isOpen={false}
+                onToggle={() => undefined}
+              />
+            </div>
+          )}
+        />,
+      );
+      const { rows, resize } = layoutRows();
+      const step = screen.getByTestId("k-1");
+      const button = screen.getByRole("button", { name: /item-1/ });
+      let above = 200;
+      step.getBoundingClientRect = () =>
+        new DOMRect(0, rows[1].getBoundingClientRect().top + 10, 320, 280);
+      button.getBoundingClientRect = () =>
+        new DOMRect(0, step.getBoundingClientRect().top + above, 320, 36);
+      const { top } = button.getBoundingClientRect();
+      fireEvent.click(button);
+      above = 80;
+      resize(0);
+      expect(button.getBoundingClientRect().top).toBe(top);
+
+      const place = rows[1].getBoundingClientRect().top;
+      if (gone === "its button") button.remove();
+      else step.remove();
+      resize(0);
+      expect(rows[1].getBoundingClientRect().top).toBe(place);
+    },
+  );
 
   test("Back waits for an evicted archive placeholder to hydrate before revealing its member", async () => {
     const ready = vi.fn();
@@ -353,7 +511,7 @@ describe("VirtualizedChatList", () => {
     expect(scroller.scrollTop).toBe(scroller.scrollHeight);
   });
 
-  test.each(["PageDown", "touch", "scrollbar"])(
+  test.each(["PageDown", "touch", "scrollbar", "a wheel over a frame"])(
     "%s takes over from an expanding trigger",
     (input) => {
       vi.useFakeTimers();
@@ -378,7 +536,9 @@ describe("VirtualizedChatList", () => {
       fireEvent.click(trigger);
       if (input === "touch") fireEvent.touchStart(scroller);
       else if (input === "scrollbar") fireEvent.pointerDown(scroller);
-      else fireEvent.keyDown(scroller, { key: input });
+      else if (input === "PageDown")
+        fireEvent.keyDown(scroller, { key: input });
+      else hoverFrame(scroller);
       scroller.scrollTop += 100;
       fireEvent.scroll(scroller);
       act(() => {
@@ -386,6 +546,109 @@ describe("VirtualizedChatList", () => {
       });
       expect(scroller.scrollTop).toBe(440);
       expect(screen.getByTitle("Follow stream")).toBeVisible();
+    },
+  );
+
+  test.each([
+    { input: "wheel", init: { deltaY: -20 } },
+    { input: "touchMove", init: {} },
+    { input: "keyDown", init: { key: "ArrowUp" } },
+  ] as const)(
+    "content that resizes in the reader's own row just before a $input moves them by their scroll alone",
+    ({ input, init }) => {
+      render(
+        <VirtualizedChatList
+          items={items}
+          isStreaming
+          renderItem={(item) => <p data-member-key={item.key}>{item.text}</p>}
+        />,
+      );
+      const { scroller, rows } = layoutRows();
+      const step = screen.getByText("item-1");
+      let above = 100;
+      step.getBoundingClientRect = () =>
+        new DOMRect(0, rows[1].getBoundingClientRect().top + above, 320, 36);
+      fireEvent.wheel(scroller, { deltaY: -20 });
+      scroller.scrollTop -= 20;
+      fireEvent.scroll(scroller);
+      const { top } = step.getBoundingClientRect();
+      above += 90;
+      fireEvent[input](scroller, init);
+      scroller.scrollTop -= 20;
+      fireEvent.scroll(scroller);
+      expect(step.getBoundingClientRect().top).toBe(top + 20);
+      // Rounding is not a shift: a write could stop the browser's own scroll.
+      above += 1;
+      const { scrollTop } = scroller;
+      scroller.scrollTop -= 20;
+      fireEvent.scroll(scroller);
+      expect(scroller.scrollTop).toBe(scrollTop - 20);
+    },
+  );
+
+  test("a reply that gets shorter and longer again before its scroll event keeps the reader's place", async () => {
+    reportMutationsPromptly();
+    render(
+      <VirtualizedChatList
+        items={items}
+        isStreaming
+        renderItem={(item) => <p data-member-key={item.key}>{item.text}</p>}
+      />,
+    );
+    const { scroller, rows } = layoutRows();
+    const step = screen.getByText("item-1");
+    let above = 250;
+    const resize = (pixels: number) => {
+      above += pixels;
+      const height = scroller.scrollHeight + pixels;
+      Object.defineProperty(scroller, "scrollHeight", { value: height });
+      scroller.scrollTop = Math.min(scroller.scrollTop, height - 300);
+    };
+    Object.defineProperty(scroller, "scrollHeight", { value: 700 });
+    step.getBoundingClientRect = () =>
+      new DOMRect(0, rows[1].getBoundingClientRect().top + above, 320, 36);
+    fireEvent.wheel(scroller, { deltaY: -20 });
+    scroller.scrollTop -= 20;
+    fireEvent.scroll(scroller);
+    const { top } = step.getBoundingClientRect();
+
+    resize(-200);
+    expect(scroller.scrollTop).toBe(200);
+    step.before(document.createElement("svg"));
+    await waitFor(() => expect(step.getBoundingClientRect().top).toBe(top));
+    resize(60);
+    fireEvent.scroll(scroller);
+    expect(step.getBoundingClientRect().top).toBe(top);
+  });
+
+  test.each([
+    { target: "Home", to: 0 },
+    { target: "a focused link", to: 700 },
+  ])(
+    "a scroll to $target ends there, though content above grew just before",
+    ({ target, to }) => {
+      vi.useFakeTimers();
+      render(
+        <VirtualizedChatList
+          items={items}
+          isStreaming
+          renderItem={(item) => <p data-member-key={item.key}>{item.text}</p>}
+        />,
+      );
+      const { scroller, rows } = layoutRows();
+      const step = screen.getByText("item-1");
+      let above = 100;
+      step.getBoundingClientRect = () =>
+        new DOMRect(0, rows[1].getBoundingClientRect().top + above, 320, 36);
+      fireEvent.wheel(scroller, { deltaY: -20 });
+      scroller.scrollTop -= 20;
+      fireEvent.scroll(scroller);
+      vi.advanceTimersByTime(1000);
+      above += 90;
+      if (target === "Home") fireEvent.keyDown(scroller, { key: target });
+      else scroller.scrollTop = to;
+      fireEvent.scroll(scroller);
+      expect(scroller.scrollTop).toBe(to);
     },
   );
 
@@ -663,6 +926,54 @@ describe("VirtualizedChatList", () => {
       expect(scroller.scrollTop).toBe(340);
     },
   );
+
+  test("its own seek to a far row under a frame is not the reader's scroll", () => {
+    const scrollIntoView =
+      vi.fn<
+        (location: {
+          calculateViewLocation: (view: { itemTop: number }) => null;
+        }) => void
+      >();
+    const globals = globalThis as Record<string, unknown>;
+    globals.__VIRTUOSO_HANDLE__ = { scrollIntoView };
+    onTestFinished(() => {
+      delete globals.__VIRTUOSO_HANDLE__;
+    });
+    const cancelled = vi.fn();
+    render(
+      <VirtualizedChatList
+        items={items}
+        renderItem={(item) =>
+          item.key === "k-3" ? <div data-history-placeholder="" /> : item.text
+        }
+        jump={{ index: 3, nonce: 1, onCancel: cancelled }}
+      />,
+    );
+    const { scroller } = layoutRows();
+    hoverFrame(scroller);
+    scrollIntoView.mock.lastCall?.[0].calculateViewLocation({ itemTop: 900 });
+    expect(scroller.scrollTop).toBe(900);
+    fireEvent.scroll(scroller);
+    expect(cancelled).not.toHaveBeenCalled();
+  });
+
+  test("scrolling over the cover keeps a restore the reader did not start", () => {
+    const cancelled = vi.fn();
+    render(
+      <VirtualizedChatList
+        items={items}
+        renderItem={() => <div data-history-placeholder="" />}
+        keepRestore
+        jump={{ restoring: true, index: 1, nonce: 0, onCancel: cancelled }}
+      />,
+    );
+    layoutRows();
+    const overlay = screen.getByTestId("chat-loading");
+    fireEvent.wheel(overlay, { deltaY: -60 });
+    fireEvent.touchMove(overlay);
+    expect(cancelled).not.toHaveBeenCalled();
+    expect(overlay).toBeInTheDocument();
+  });
 
   test("a stuck bookmark cannot extend the initial overlay deadline as the stream grows", () => {
     vi.useFakeTimers();
@@ -973,6 +1284,68 @@ describe("VirtualizedChatList", () => {
     expect(screen.queryByTitle("Follow stream")).not.toBeInTheDocument();
   });
 
+  test.each(["mouse", "touch"])(
+    "leaves the live end when a %s scrolls over an embedded frame",
+    (pointer) => {
+      const matchMedia = window.matchMedia.bind(window);
+      vi.spyOn(window, "matchMedia").mockImplementation((query) =>
+        Object.assign(
+          matchMedia(query),
+          query === "(hover: none)" && { matches: pointer === "touch" },
+        ),
+      );
+      render(
+        <VirtualizedChatList
+          items={items}
+          isStreaming
+          renderItem={() => <iframe title="Preview" />}
+        />,
+      );
+      const { scroller, resize } = layoutRows();
+      scroller.scrollTop = 1900;
+      fireEvent.scroll(scroller);
+      if (pointer === "mouse") hoverFrame(scroller);
+      scroller.scrollTop = 1800;
+      fireEvent.scroll(scroller);
+      resize(50);
+      expect(scroller.scrollTop).toBe(1800);
+
+      scroller.scrollTop = 1950;
+      fireEvent.scroll(scroller);
+      resize(100);
+      expect(scroller.scrollTop).toBe(2300);
+    },
+  );
+
+  test.each([
+    { left: "a frame", wait: 0, top: 1800 },
+    { left: "a frame", wait: 100, top: 2250 },
+    { left: "a row", wait: 0, top: 2250 },
+  ])(
+    "ends at $top if the pointer left $left $wait ms before the page scrolled",
+    ({ left, wait, top }) => {
+      vi.useFakeTimers();
+      render(
+        <VirtualizedChatList
+          items={items}
+          isStreaming
+          renderItem={() => <iframe title="Preview" />}
+        />,
+      );
+      const { scroller, rows, resize } = layoutRows();
+      scroller.scrollTop = 1900;
+      fireEvent.scroll(scroller);
+      fireEvent.mouseOut(
+        left === "a frame" ? screen.getAllByTitle("Preview")[0] : rows[0],
+      );
+      vi.advanceTimersByTime(wait);
+      scroller.scrollTop = 1800;
+      fireEvent.scroll(scroller);
+      resize(50);
+      expect(scroller.scrollTop).toBe(top);
+    },
+  );
+
   test("shows the follow button when an idle chat scrolls away from bottom", () => {
     render(
       <div style={{ height: 400 }}>
@@ -1127,6 +1500,127 @@ describe("VirtualizedChatList", () => {
     expectFollowOnGrowth(getVirtuosoCalls().at(-1), true);
   });
 
+  test("holds a row Virtuoso has not measured until it can scroll within its range", () => {
+    render(
+      <VirtualizedChatList items={items} renderItem={(item) => item.text} />,
+    );
+    const { scroller, rows, page, layout, measure, top } =
+      layoutUnmeasuredRows();
+    layout.mounted = 11000;
+    Object.defineProperty(scroller, "scrollHeight", { value: 13200 });
+    act(() => getVirtuosoCalls().at(-1)?.totalListHeightChanged?.(2200));
+    expect(scroller.scrollTop).toBe(320);
+    expect(rows[1].getBoundingClientRect().top).toBe(top);
+
+    expect(measure(rows[0])).toBe(11300);
+    act(() => getVirtuosoCalls().at(-1)?.totalListHeightChanged?.(13200));
+    expect(page.style.translate).toBe("");
+    expect(scroller.scrollTop).toBe(11320);
+    expect(rows[1].getBoundingClientRect().top).toBe(top);
+  });
+
+  test("holds a row of fractional height without the nudge that turns Virtuoso's direction", () => {
+    render(
+      <VirtualizedChatList items={items} renderItem={(item) => item.text} />,
+    );
+    const { scroller, rows, held, layout, top } = layoutUnmeasuredRows();
+    layout.mounted = 11000.5;
+    act(() => getVirtuosoCalls().at(-1)?.totalListHeightChanged?.(2200));
+    expect(scroller.scrollTop).toBe(320);
+    expect(held()).toBe(11000.5);
+    expect(rows[1].getBoundingClientRect().top).toBe(top);
+  });
+
+  test("releases the hold without moving the reader when Virtuoso evicts the unmeasured row", () => {
+    const { rerender } = render(
+      <VirtualizedChatList items={items} renderItem={(item) => item.text} />,
+    );
+    const { scroller, rows, page, held, layout, top } = layoutUnmeasuredRows();
+    layout.mounted = 11000;
+    act(() => getVirtuosoCalls().at(-1)?.totalListHeightChanged?.(2200));
+    expect(held()).toBe(11000);
+
+    // Virtuoso keys rows; the mock reuses them by position. Evict the node.
+    rows[0].remove();
+    rerender(
+      <VirtualizedChatList items={items} renderItem={(item) => item.text} />,
+    );
+    expect(page.style.translate).toBe("");
+    expect(scroller.scrollTop).toBe(320);
+    expect(rows[1].getBoundingClientRect().top).toBe(top);
+  });
+
+  test("a drawing stays where the reader has scrolled it while a row above waits to be measured", () => {
+    render(
+      <VirtualizedChatList
+        items={items}
+        renderItem={({ key }) => (
+          <div data-assistant-prose="">
+            <div>
+              <p>Intro</p>
+              <div data-testid={key} />
+              <p>Outro</p>
+            </div>
+          </div>
+        )}
+      />,
+    );
+    const { scroller, rows, layout, measure } = layoutUnmeasuredRows();
+    const place = (block: Element | null, top: number, height: number) => {
+      if (!block) throw new Error("expected a block");
+      block.getBoundingClientRect = () =>
+        new DOMRect(0, rows[1].getBoundingClientRect().top + top, 320, height);
+      return block;
+    };
+    const source = screen.getByTestId("k-1");
+    place(source.previousElementSibling, -150, 40);
+    place(source, -100, 1000);
+    place(source.nextElementSibling, 920, 40);
+    fireEvent.wheel(scroller, { deltaY: 20 });
+    scroller.scrollTop += 20;
+    fireEvent.scroll(scroller);
+
+    const drawing = place(document.createElement("div"), -100, 120);
+    source.replaceWith(drawing);
+    layout.mounted = 500;
+    fireEvent.wheel(scroller, { deltaY: 80 });
+    scroller.scrollTop += 80;
+    fireEvent.scroll(scroller);
+    // Its place is above the middle of the view, less what they scrolled.
+    const top = scroller.getBoundingClientRect().top + 150 - 120 - 80;
+    expect(drawing.getBoundingClientRect().top).toBe(top);
+
+    measure(rows[0]);
+    act(() => getVirtuosoCalls().at(-1)?.totalListHeightChanged?.(2700));
+    expect(drawing.getBoundingClientRect().top).toBe(top);
+  });
+
+  test("a late diagram above the reader is not baked into the next scroll anchor", async () => {
+    reportMutationsPromptly();
+    render(
+      <VirtualizedChatList items={items} renderItem={(item) => item.text} />,
+    );
+    const { scroller, rows, page, held, layout, measure, top } =
+      layoutUnmeasuredRows();
+    layout.mounted = 500;
+    rows[0].append(document.createElement("svg"));
+    await waitFor(() => expect(held()).toBe(500));
+    expect(scroller.scrollTop).toBe(320);
+    expect(rows[1].getBoundingClientRect().top).toBe(top);
+
+    fireEvent.wheel(scroller, { deltaY: -100 });
+    scroller.scrollTop -= 100;
+    fireEvent.scroll(scroller);
+    expect(rows[1].getBoundingClientRect().top).toBe(top + 100);
+
+    expect(measure(rows[0])).toBe(800);
+    // Virtuoso's upward correction for the row it just measured.
+    scroller.scrollTop += 500;
+    act(() => getVirtuosoCalls().at(-1)?.totalListHeightChanged?.(2700));
+    expect(page.style.translate).toBe("");
+    expect(rows[1].getBoundingClientRect().top).toBe(top + 100);
+  });
+
   test("a resize before the native scroll event compensates only the load above the reader", () => {
     render(
       <VirtualizedChatList items={items} renderItem={(item) => item.text} />,
@@ -1147,6 +1641,87 @@ describe("VirtualizedChatList", () => {
     fireEvent.scroll(scroller);
     resize(240);
     expect(top()).toBe(before - 70);
+    expect(screen.getByTitle("Follow stream")).toBeVisible();
+  });
+
+  test("an offset clamped while the tab was hidden does not become the reader's place", () => {
+    const visibility = vi.spyOn(document, "visibilityState", "get");
+    render(
+      <VirtualizedChatList
+        items={items}
+        isStreaming
+        renderItem={(item) => item.text}
+      />,
+    );
+    const { scroller, rows, resize } = layoutRows();
+    fireEvent.wheel(scroller, { deltaY: -20 });
+    scroller.scrollTop -= 20;
+    fireEvent.scroll(scroller);
+    const top = rows[1].getBoundingClientRect().top;
+
+    visibility.mockReturnValue("hidden");
+    fireEvent(document, new Event("visibilitychange"));
+    // Hidden layout shrank and grew back: the browser clamped the offset and
+    // reports it as a scroll in the first frame after the tab returns.
+    scroller.scrollTop = 100;
+    visibility.mockReturnValue("visible");
+    fireEvent(document, new Event("visibilitychange"));
+    fireEvent.scroll(scroller);
+    expect(rows[1].getBoundingClientRect().top).toBe(top);
+    resize(180);
+    expect(rows[1].getBoundingClientRect().top).toBe(top);
+    expect(screen.getByTitle("Follow stream")).toBeVisible();
+  });
+
+  test("does not take Virtuoso's own compensation for outstanding wheel motion", () => {
+    const nativeScrollBy = Object.getOwnPropertyDescriptor(
+      Element.prototype,
+      "scrollBy",
+    );
+    Element.prototype.scrollBy = function (this: Element, options?: unknown) {
+      this.scrollTop += (options as ScrollToOptions | undefined)?.top ?? 0;
+    };
+    try {
+      render(
+        <VirtualizedChatList items={items} renderItem={(item) => item.text} />,
+      );
+      const { scroller, rows, resize } = layoutRows();
+      fireEvent.scroll(scroller);
+      const before = rows[1].getBoundingClientRect().top;
+      fireEvent.wheel(scroller, { deltaY: -60 });
+      // A row above the reader remounts shorter: Virtuoso scrolls by the
+      // difference before it reports the new height.
+      scroller.scrollBy({ top: -100 });
+      resize(-100);
+      expect(rows[1].getBoundingClientRect().top).toBe(before);
+      scroller.scrollTop -= 60;
+      fireEvent.scroll(scroller);
+      expect(rows[1].getBoundingClientRect().top).toBe(before + 60);
+    } finally {
+      if (nativeScrollBy)
+        Object.defineProperty(Element.prototype, "scrollBy", nativeScrollBy);
+      else delete (Element.prototype as Partial<Element>).scrollBy;
+    }
+  });
+
+  test("an idle wheel burst re-arms follow at the live bottom, not the edge it started from", () => {
+    render(
+      <VirtualizedChatList items={items} renderItem={(item) => item.text} />,
+    );
+    const { scroller } = layoutRows();
+    fireEvent.wheel(scroller, { deltaY: -20 });
+    scroller.scrollTop -= 20;
+    fireEvent.scroll(scroller);
+    fireEvent.wheel(scroller, { deltaY: 800 });
+    scroller.scrollTop += 800;
+    fireEvent.scroll(scroller);
+    // Rows below the reader measure taller than estimated as they mount.
+    Object.defineProperty(scroller, "scrollHeight", {
+      configurable: true,
+      value: 3000,
+    });
+    fireEvent.wheel(scroller, { deltaY: 800 });
+    expectFollowOnGrowth(getVirtuosoCalls().at(-1), false);
     expect(screen.getByTitle("Follow stream")).toBeVisible();
   });
 
@@ -1244,6 +1819,59 @@ describe("VirtualizedChatList", () => {
     fireEvent.wheel(scroller, { deltaY: 2000, deltaMode: 0 });
     expectFollowOnGrowth(getVirtuosoCalls().at(-1), true);
     expect(screen.queryByTitle("Follow stream")).not.toBeInTheDocument();
+  });
+
+  test.each([
+    { what: "does not restart the count of a wheel burst", by: 0 },
+    { what: "that scrolls restarts the count of a wheel burst", by: -570 },
+  ])("a focus change $what", ({ by }) => {
+    vi.useFakeTimers();
+    render(
+      <VirtualizedChatList
+        items={items}
+        isStreaming
+        renderItem={(item) => item.text}
+      />,
+    );
+    const { scroller } = layoutRows();
+    fireEvent.wheel(scroller, { deltaY: -20 });
+    scroller.scrollTop = 1780;
+    fireEvent.scroll(scroller);
+    fireEvent.wheel(scroller, { deltaY: 70 });
+    fireEvent.focus(scroller);
+    scroller.scrollTop += 70;
+    fireEvent.scroll(scroller);
+    scroller.scrollTop += by;
+    fireEvent.scroll(scroller);
+    Object.defineProperty(scroller, "scrollHeight", { value: 2500 });
+    fireEvent.wheel(scroller, { deltaY: 70 });
+    const held = screen.queryByTitle("Follow stream");
+    if (by) expect(held).toBeVisible();
+    else expect(held).not.toBeInTheDocument();
+  });
+
+  test("a focus change that scrolls to the end of a growing reply does not follow it", () => {
+    vi.useFakeTimers();
+    render(
+      <VirtualizedChatList
+        items={items}
+        isStreaming
+        renderItem={(item) => item.text}
+      />,
+    );
+    const { scroller, resize } = layoutRows();
+    fireEvent.wheel(scroller, { deltaY: -20 });
+    scroller.scrollTop -= 20;
+    fireEvent.scroll(scroller);
+    fireEvent.wheel(scroller, { deltaY: 50 });
+    scroller.scrollTop += 50;
+    fireEvent.scroll(scroller);
+    resize(100);
+    fireEvent.focus(scroller);
+    scroller.scrollTop = scroller.scrollHeight - scroller.clientHeight;
+    fireEvent.scroll(scroller);
+    act(() => getVirtuosoCalls().at(-1)?.atBottomStateChange?.(true));
+    expectFollowOnGrowth(getVirtuosoCalls().at(-1), false);
   });
 
   test("wheel scroll-up disables follow before Virtuoso emits scroll", () => {

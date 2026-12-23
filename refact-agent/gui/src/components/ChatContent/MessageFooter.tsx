@@ -423,10 +423,16 @@ export const MessageFooter = React.memo(function MessageFooter({
   );
 });
 
-export const MessageWrapper: React.FC<{ children: React.ReactNode }> = ({
-  children,
-}) => {
+export const MessageWrapper: React.FC<{
+  children: React.ReactNode;
+  overlaid?: boolean;
+}> = ({ children, overlaid }) => {
   return (
-    <div className={`${styles.messageWrapper} rf-enter-rise`}>{children}</div>
+    <div
+      className={`${styles.messageWrapper} rf-enter`}
+      data-overlaid={overlaid ? "" : undefined}
+    >
+      {children}
+    </div>
   );
 };

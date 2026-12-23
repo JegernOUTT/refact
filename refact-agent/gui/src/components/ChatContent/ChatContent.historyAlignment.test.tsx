@@ -66,13 +66,14 @@ describe("ChatContent history alignment", () => {
     const retry = await screen.findByRole("button", {
       name: "Retry loading history",
     });
-    expect(screen.getByRole("alert")).toHaveTextContent(
-      "Could not load earlier messages",
-    );
+    const notice = screen.getByRole("alert");
+    expect(notice).toHaveTextContent("Could not load earlier messages");
     expect(
       screen.queryByText(/Private server details/),
     ).not.toBeInTheDocument();
-    expect(screen.getByText("Latest answer")).toBeInTheDocument();
+    expect(
+      screen.getByText("Latest answer").compareDocumentPosition(notice),
+    ).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
     expect(pages).toHaveLength(1);
     await user.click(retry);
     await screen.findByText("Older question");

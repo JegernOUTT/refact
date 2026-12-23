@@ -103,6 +103,26 @@ describe("MessageFooter", () => {
     expect(footerCss).toContain(".messageWrapper:focus-within .trigger");
   });
 
+  it("reserves the lane on whatever comes first, a nested wrapper too", () => {
+    expect(footerCss).toMatch(
+      /\.messageWrapper\[data-overlaid\] > :first-child:not\(\.footerLaneOverlay\) \{\s*margin-inline-end: var\(--footer-lane\);/u,
+    );
+    const lanes = [
+      ...footerCss.matchAll(/([^{}/]+) \{\s*--footer-lane: (.*?);/gsu),
+    ].map(([, selector, value]) => [selector.trim(), value]);
+    expect(lanes).toEqual([
+      [".messageWrapper[data-overlaid]", "0"],
+      [
+        ".messageWrapper:has(> .footerLaneOverlay)",
+        "var(--rf-trajectory-action, var(--rf-control-h-sm))",
+      ],
+      [
+        ".messageWrapper:has(> .footerLaneOverlay[data-collab-direct])",
+        expect.stringMatching(/^calc\(\s*3 \* /u),
+      ],
+    ]);
+  });
+
   it("lets Tab reach the first action after a pointer open without Copy", async () => {
     const user = userEvent.setup();
     render(<MessageFooter onEdit={vi.fn()} />);
@@ -380,7 +400,7 @@ describe("MessageFooter direct collaboration actions", () => {
       "--rf-control-h-icon-sm: var(--rf-trajectory-action, var(--rf-control-h-sm))",
     );
     expect(footerCss).toMatch(
-      /\.footerLaneOverlay\[data-collab-direct\]\)\s*> :first-child:not\(\.footerLaneOverlay\)\s*\{\s*margin-inline-end: calc\(\s*3 \*/u,
+      /\.messageWrapper:has\(> \.footerLaneOverlay\[data-collab-direct\]\)\s*\{\s*--footer-lane: calc\(\s*3 \*/u,
     );
     expect(footerCss).toMatch(
       /--rf-message-action: calc\(\s*3 \* var\(--rf-trajectory-action\) \+ 2 \* var\(--rf-space-2xs\) \+\s*var\(--rf-trajectory-tick\)\s*\)/u,

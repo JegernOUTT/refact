@@ -287,6 +287,8 @@ export type ChatThreadRuntime = {
     | null;
   thread: ChatThread;
   streaming: boolean;
+  /** The chat stopped receiving a live reply; the next snapshot completes it. */
+  reply_cut_off?: boolean;
   waiting_for_response: boolean;
   prevent_send: boolean;
   error: string | null;
@@ -311,8 +313,10 @@ export type ChatThreadRuntime = {
   context_rebuild_reason?:
     | import("../../../services/refact/chatSubscription").ContextRebuildReason
     | null;
-  /** Reason the subscription ended for good before any snapshot arrived */
+  /** Why the subscription ended; cleared by the next snapshot or a Retry */
   subscription_failure?: string | null;
+  /** The failure lost only live updates, so a loaded transcript stays */
+  subscription_recoverable?: boolean;
   sse_status_authoritative?: boolean;
   /** Whether the engine is running segment summarization */
   is_compressing?: boolean;

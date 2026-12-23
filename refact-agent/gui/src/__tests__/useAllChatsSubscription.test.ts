@@ -32,6 +32,7 @@ import { setEventBusAccount } from "../services/refact/eventBus/account";
 import type { Topic } from "../services/refact/eventBus/protocol";
 import { useSubmissionReceiptSubscriptions } from "../features/Chat/PendingSubmission/usePendingSubmissions";
 import {
+  selectKeepsTranscriptById,
   selectOpenThreadIds,
   selectRuntimeById,
   selectSubscriptionFailureById,
@@ -712,6 +713,31 @@ describe("direct worker replacement", () => {
     }
   });
 
+  it("reconnects on Retry when the replacement worker fails before its first snapshot", async () => {
+    const f = await restartFixture("a");
+    try {
+      await f.restart();
+      await f.roots();
+      f.calls[0].reply();
+      await f.settle();
+      f.bus.emit({
+        v: 1,
+        ...f.bus.meta("a", "0", "worker-current"),
+        type: "unavailable",
+        payload: { code: "unavailable" },
+      });
+      await f.settle();
+      expect(
+        selectSubscriptionFailureById(f.store.getState(), "a"),
+      ).toBeTruthy();
+      syncAct(() => f.store.dispatch(requestSseRefresh({ chatId: "a" })));
+      await f.settle();
+      expect(f.bus.controls.at(-1)?.reset).toEqual([busKey("a")]);
+    } finally {
+      f.close();
+    }
+  });
+
   it("does not reuse root authority while the replacement stream is disconnected", async () => {
     const f = await restartFixture("a");
     try {
@@ -742,6 +768,38 @@ describe("direct worker replacement", () => {
       f.close();
     }
   });
+
+  it.each([
+    [503, true],
+    [401, false],
+    [403, false],
+    [404, false],
+    [410, false],
+  ])(
+    "on %i for a loaded chat after a restart, keeps its transcript: %s",
+    async (status, kept) => {
+      const f = await restartFixture("a");
+      try {
+        await f.send(
+          {
+            ...chatSnapshot("a", "22"),
+            messages: [{ role: "user" as const, content: "Private" }],
+          },
+          "1",
+        );
+        await f.restart();
+        await f.roots();
+        f.calls[0].reply(status);
+        await f.settle();
+        expect(
+          selectSubscriptionFailureById(f.store.getState(), "a"),
+        ).toBeTruthy();
+        expect(selectKeepsTranscriptById(f.store.getState(), "a")).toBe(kept);
+      } finally {
+        f.close();
+      }
+    },
+  );
 
   it("keeps a member locked after a refused worker resume", async () => {
     setEventBusAccount({ id: "member", role: "user" });
@@ -1245,6 +1303,128 @@ describe("chat.thread adapter", () => {
       setEventBusAccount(null);
     }
   });
+
+  it("reopens a loaded chat on Retry after the engine unloads it", async () => {
+    vi.useFakeTimers();
+    const f = setup("idle");
+    const incarnation = "12345678123442348223123456789abc";
+    const opens: string[] = [];
+    const original = f.bus.fetchMock.getMockImplementation();
+    if (!original) throw new Error("Missing mock fetch");
+    f.bus.fetchMock.mockImplementation((input, init) => {
+      if (!String(input).endsWith("/v1/chats/idle/commands"))
+        return original(input, init);
+      const { type, client_request_id } = JSON.parse(String(init?.body)) as {
+        type: string;
+        client_request_id: string;
+      };
+      opens.push(type);
+      return Promise.resolve(
+        opens.length === 1
+          ? new Response(null, { status: 503 })
+          : Response.json({
+              status: "existing",
+              client_request_id,
+              settings_revision: `${incarnation}.0000000000000000`,
+              incarnation,
+            }),
+      );
+    });
+    const loaded = {
+      ...chatSnapshot("idle"),
+      messages: [
+        { role: "user" as const, message_id: "kept", content: "Still here" },
+      ],
+    };
+    const failure = () =>
+      selectSubscriptionFailureById(f.store.getState(), "idle");
+    const kept = () => selectKeepsTranscriptById(f.store.getState(), "idle");
+    const retry = async () => {
+      syncAct(() => f.store.dispatch(requestSseRefresh({ chatId: "idle" })));
+      await f.settle();
+    };
+    try {
+      await f.settle();
+      await f.send(loaded, "0");
+      f.bus.emit({
+        v: 1,
+        ...f.bus.meta("idle", "1"),
+        type: "unavailable",
+        payload: { code: "unavailable" },
+      });
+      await f.settle();
+      expect(failure()).toBeTruthy();
+      expect(kept()).toBe(true);
+      expect(opens).toEqual([]);
+
+      await retry();
+      expect(opens).toEqual(["open_chat"]);
+      expect(failure()).toMatch(/503/);
+      expect(kept()).toBe(true);
+
+      await retry();
+      expect(opens).toHaveLength(2);
+      expect(failure()).toBeNull();
+      await f.send(loaded, "0", "epoch-b");
+      expect(failure()).toBeNull();
+      expect(f.store.getState().connection.sseConnections.idle?.status).toBe(
+        "connected",
+      );
+    } finally {
+      f.close();
+    }
+  });
+
+  it.each(["revoked", 403, 404])(
+    "takes a loaded transcript away after %s",
+    async (loss) => {
+      vi.useFakeTimers();
+      const f = setup("lost");
+      const original = f.bus.fetchMock.getMockImplementation();
+      if (!original) throw new Error("Missing mock fetch");
+      let status = Number(loss);
+      f.bus.fetchMock.mockImplementation((input, init) =>
+        String(input).endsWith("/v1/chats/lost/commands")
+          ? Promise.resolve(new Response(null, { status }))
+          : original(input, init),
+      );
+      const expectLost = (reason: RegExp) => {
+        const state = f.store.getState();
+        expect(selectSubscriptionFailureById(state, "lost")).toMatch(reason);
+        expect(selectKeepsTranscriptById(state, "lost")).toBe(false);
+      };
+      const retry = async () => {
+        syncAct(() => f.store.dispatch(requestSseRefresh({ chatId: "lost" })));
+        await f.settle();
+      };
+      try {
+        await f.settle();
+        await f.send(
+          {
+            ...chatSnapshot("lost"),
+            messages: [{ role: "user" as const, content: "Private" }],
+          },
+          "0",
+        );
+        f.bus.emit({
+          v: 1,
+          ...f.bus.meta("lost", "1"),
+          type: "unavailable",
+          payload: { code: loss === "revoked" ? "revoked" : "unavailable" },
+        });
+        await f.settle();
+        if (loss !== "revoked") await retry();
+        expectLost(new RegExp(String(loss)));
+        if (loss === "revoked") return;
+        // A later failure that says nothing about access does not restore it.
+        status = 503;
+        await retry();
+        expectLost(/503/);
+      } finally {
+        f.close();
+      }
+    },
+  );
 
   it("opens a cold chat stub before admitting its first interests without probing for a 404", async () => {
     vi.useFakeTimers();

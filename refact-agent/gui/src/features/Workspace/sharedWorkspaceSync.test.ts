@@ -21,6 +21,7 @@ import {
   pendingSubmissionScope,
 } from "../Chat/PendingSubmission/state";
 import { openRailApp } from "../Apps/appsSlice";
+import { findLeafByTab } from "../ChatPanes/panesTree";
 import {
   applyChatEvent,
   createChatWithId,
@@ -91,6 +92,46 @@ function entry(
         },
       },
     },
+  };
+}
+
+// Side by side; each pane shows its first chat, and the first pane has focus.
+function panes(...chats: string[][]) {
+  const leaves = chats.map((ids, index) => {
+    const tabIds = ids.map((id) => `chat:${id}`);
+    return {
+      kind: "leaf" as const,
+      id: `n${chats.length > 1 ? index + 1 : 0}`,
+      tabIds,
+      activeTabId: tabIds[0],
+    };
+  });
+  return {
+    root:
+      leaves.length === 1
+        ? leaves[0]
+        : {
+            kind: "split" as const,
+            id: "n0",
+            dir: "row" as const,
+            children: leaves,
+            sizes: leaves.map(() => 1 / leaves.length),
+          },
+    focusedLeafId: leaves[0].id,
+  };
+}
+
+function layout(
+  active: string,
+  groups: Record<string, ReturnType<typeof panes>>,
+) {
+  const named = Object.entries(groups).map(
+    ([id, group]) => [`chat:${id}`, group] as const,
+  );
+  return {
+    tabs: named.map(([key]) => key),
+    activeTabId: `chat:${active}`,
+    groups: Object.fromEntries(named),
   };
 }
 
@@ -425,6 +466,221 @@ describe("shared workspaces", () => {
       ).toMatchObject({ activeTabId: "chat:first" });
     },
   );
+
+  it("keeps each browser tab on its own chat while a peer switches, opens and closes chats", async () => {
+    const saved = entry("default", "Default", "first");
+    const root = saved.layout.groups["chat:first"]?.root;
+    if (root?.kind !== "leaf") throw new Error("Missing chat pane");
+    root.tabIds.push("chat:second");
+    const api = service(saved);
+    const reader = client(api);
+    const peer = client(api);
+    for (const { store, sync } of [reader, peer]) {
+      await sync.refresh();
+      store.dispatch(openLocalWorkspace("default"));
+    }
+    const shown = ({ store }: typeof reader) =>
+      selectVisibleThreadIds(store.getState());
+    expect(shown(reader)).toEqual(["first"]);
+
+    peer.store.dispatch(setActiveTab("chat:second"));
+    await peer.sync.save();
+    expect(
+      api.data.get("default")?.layout.groups["chat:first"]?.root,
+    ).toMatchObject({ activeTabId: "chat:second" });
+    await reader.sync.refresh();
+    expect(shown(reader)).toEqual(["first"]);
+    expect(shown(peer)).toEqual(["second"]);
+    const newcomer = client(api);
+    await newcomer.sync.refresh();
+    newcomer.store.dispatch(openLocalWorkspace("default"));
+    expect(shown(newcomer)).toEqual(["second"]);
+
+    peer.store.dispatch(createChatWithId({ id: "third" }));
+    await peer.sync.save();
+    await reader.sync.refresh();
+    expect(shown(reader)).toEqual(["first"]);
+    expect(
+      reader.store.getState().workspace.groups["chat:first"]?.root,
+    ).toMatchObject({
+      tabIds: ["chat:first", "chat:second", "chat:third"],
+      activeTabId: "chat:first",
+    });
+
+    const pane = peer.store.getState().workspace.groups["chat:first"]?.root;
+    if (!pane) throw new Error("Missing peer pane");
+    const leaf = findLeafByTab(pane, "chat:first");
+    if (!leaf) throw new Error("Missing peer leaf");
+    peer.store.dispatch(
+      closePaneTab({
+        tabId: "chat:first",
+        leafId: leaf.id,
+        surfaceKey: "chat:first",
+      }),
+    );
+    await peer.sync.save();
+    await reader.sync.refresh();
+    expect(shown(reader)).toEqual(shown(peer));
+    expect(shown(reader)).toEqual(["third"]);
+    await reader.sync.save();
+    expect(api.save).toHaveBeenCalledTimes(3);
+  });
+
+  it("keeps each browser tab's split panes and focus while a peer selects in them", async () => {
+    const saved = entry("default", "Default", "first");
+    const group = saved.layout.groups["chat:first"];
+    if (!group) throw new Error("Missing chat pane");
+    group.root = {
+      kind: "split",
+      id: "n0",
+      dir: "row",
+      sizes: [0.5, 0.5],
+      children: [
+        {
+          kind: "leaf",
+          id: "n1",
+          tabIds: ["chat:first"],
+          activeTabId: "chat:first",
+        },
+        {
+          kind: "leaf",
+          id: "n2",
+          tabIds: ["chat:second", "chat:third"],
+          activeTabId: "chat:second",
+        },
+      ],
+    };
+    group.focusedLeafId = "n1";
+    const api = service(saved);
+    const reader = client(api);
+    const peer = client(api);
+    for (const { store, sync } of [reader, peer]) {
+      await sync.refresh();
+      store.dispatch(openLocalWorkspace("default"));
+    }
+    peer.store.dispatch(setActiveTab("chat:third"));
+    await peer.sync.save();
+    expect(api.data.get("default")?.layout.groups["chat:first"]).toMatchObject({
+      focusedLeafId: "n2",
+    });
+    await reader.sync.refresh();
+    expect(selectVisibleThreadIds(reader.store.getState())).toEqual([
+      "first",
+      "second",
+    ]);
+    expect(selectFocusedWorkspaceSurfaceKey(reader.store.getState())).toBe(
+      "chat:first",
+    );
+    expect(selectVisibleThreadIds(peer.store.getState())).toEqual([
+      "first",
+      "third",
+    ]);
+    expect(api.save).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    {
+      change: "closes the focused chat, which leads the group, and moves on",
+      before: layout("first", { first: panes(["first"], ["second"]) }),
+      after: layout("other", {
+        second: panes(["second"]),
+        other: panes(["other"]),
+      }),
+      shown: ["second"],
+    },
+    {
+      change: "drops a chat from a background tab into the pane beside it",
+      before: layout("first", {
+        first: panes(["first"], ["second"]),
+        third: panes(["third"], ["fourth"]),
+      }),
+      after: layout("first", {
+        first: panes(["first"], ["third", "second"]),
+        fourth: panes(["fourth"]),
+      }),
+      shown: ["first", "second"],
+    },
+    {
+      change: "closes its chat, not the others of that tab",
+      before: layout("first", { first: panes(["second", "first"]) }),
+      after: layout("other", {
+        first: panes(["first"]),
+        other: panes(["other"]),
+      }),
+      shown: ["first"],
+    },
+    {
+      change: "moves its focused chat into another tab",
+      before: layout("first", {
+        first: { ...panes(["first"], ["second"]), focusedLeafId: "n2" },
+        other: panes(["other"]),
+      }),
+      after: layout("first", {
+        first: panes(["first"]),
+        other: panes(["other"], ["second"]),
+      }),
+      shown: ["other", "second"],
+      focus: "second",
+    },
+  ])(
+    "keeps what a browser tab shows when a peer $change",
+    async ({ before, after, shown, focus = shown[0] }) => {
+      const api = service({ ...entry(), layout: before });
+      const { store, sync } = client(api);
+      await sync.refresh();
+      store.dispatch(openLocalWorkspace("default"));
+      api.data.set("default", { ...entry(), revision: 2, layout: after });
+      await sync.refresh();
+      expect(selectVisibleThreadIds(store.getState())).toEqual(shown);
+      expect(selectFocusedWorkspaceSurfaceKey(store.getState())).toBe(
+        `chat:${focus}`,
+      );
+    },
+  );
+
+  it("keeps a private draft beside a chat when a peer only selects another one", async () => {
+    const before = layout("first", { first: panes(["first", "second"]) });
+    const api = service({ ...entry(), layout: before });
+    const { store, sync } = client(api);
+    await sync.refresh();
+    store.dispatch(openLocalWorkspace("default"));
+    store.dispatch(newOrdinaryChat());
+    const draft = store.getState().chat.current_thread_id;
+    store.dispatch(
+      splitPaneWithSurface({
+        tabId: "chat:first",
+        leafId: "n0",
+        dir: "row",
+        surfaceKey: `chat:${draft}`,
+      }),
+    );
+    const shown = selectVisibleThreadIds(store.getState());
+    expect(shown).toEqual(["first", draft]);
+
+    const after = structuredClone(before);
+    const { root } = after.groups["chat:first"];
+    if (root.kind === "leaf") root.activeTabId = "chat:second";
+    api.data.set("default", { ...entry(), revision: 2, layout: after });
+    await sync.refresh();
+    expect(selectVisibleThreadIds(store.getState())).toEqual(shown);
+  });
+
+  it("opens a workspace where its peers left it", async () => {
+    const team = entry("team", "Team", "beta");
+    const chats = { beta: panes(["beta"]), gamma: panes(["gamma"]) };
+    const api = service(entry(), { ...team, layout: layout("beta", chats) });
+    const { store, sync } = client(api);
+    await sync.refresh();
+    store.dispatch(openLocalWorkspace("default"));
+    api.data.set("team", {
+      ...team,
+      revision: 2,
+      layout: layout("gamma", chats),
+    });
+    await sync.refresh();
+    store.dispatch(openLocalWorkspace("team"));
+    expect(selectVisibleThreadIds(store.getState())).toEqual(["gamma"]);
+  });
 
   it("keeps a chat artifact open in Default without saving its private path or creating a draft", async () => {
     const api = service(entry());

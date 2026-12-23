@@ -82,6 +82,63 @@ it("holds reading boundaries across new reports without freezing edits, then rel
   ]);
 });
 
+it("holds later replies only as far as the reader got, until Follow", () => {
+  const project = createTranscriptProjection(false, 100000);
+  let messages: ChatMessages = [...prefix, tail];
+  const keys = (following: boolean) =>
+    project("left", messages, true, following).rows.map((row) => row.key);
+  const reply = (id: string, following = false) => {
+    messages = [...messages, { ...tail, message_id: id }];
+    return keys(following);
+  };
+  keys(true);
+  keys(false);
+  expect(reply("b")).toEqual(["request", "run:actions", "tail", "b"]);
+  project.reach(3);
+  project.reach(0);
+  expect(reply("c")).toEqual(["request", "run:actions", "tail", "b", "c"]);
+  expect(reply("d")).toEqual([
+    "request",
+    "run:actions",
+    "tail",
+    "b",
+    "run:c",
+    "d",
+  ]);
+
+  expect(reply("e", true)).toEqual(["request", "run:actions", "e"]);
+  expect(reply("f")).toEqual(["request", "run:actions", "e", "f"]);
+  expect(reply("g")).toEqual(["request", "run:actions", "e", "run:f", "g"]);
+});
+
+it("leaves the rows of a returning reader unfolded until they follow again", () => {
+  const step: AssistantMessage = { ...tail, message_id: "step" };
+  const messages: ChatMessages = [...prefix, step, tail];
+  const keys = (
+    project: ReturnType<typeof createTranscriptProjection>,
+    following: boolean,
+  ) => project("chat", messages, true, following).rows.map((row) => row.key);
+  const reading = createTranscriptProjection(false, 100000);
+  reading("chat", [...prefix, step], true);
+  reading("chat", [...prefix, step], true, false);
+  const unfolded = ["request", "run:actions", "step", "tail"];
+  expect(keys(reading, false)).toEqual(unfolded);
+
+  const returned = createTranscriptProjection(
+    false,
+    100000,
+    reading.boundaries(),
+  );
+  expect(keys(returned, false)).toEqual(unfolded);
+  expect(keys(returned, false)).toEqual(unfolded);
+  expect(returned.boundaries().has("step")).toBe(true);
+
+  const folded = ["request", "run:actions", "tail"];
+  expect(keys(returned, true)).toEqual(folded);
+  expect(keys(returned, false)).toEqual(folded);
+  expect(returned.boundaries().has("step")).toBe(false);
+});
+
 it("includes every source message in Trace without applying conversation visibility or grouping", () => {
   const messages: ChatMessages = [
     { role: "system", content: "instructions" },

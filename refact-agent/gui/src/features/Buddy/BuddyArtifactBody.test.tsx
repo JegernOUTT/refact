@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from "vitest";
+import { beforeEach, describe, it, expect, vi } from "vitest";
 const mermaidMock = vi.hoisted(() => ({
   render: vi.fn(() =>
     Promise.resolve({
@@ -20,9 +20,16 @@ vi.mock("./reportBuddyFrontendError", async (importOriginal) => ({
 }));
 
 import { render, screen, waitFor } from "../../utils/test-utils";
+import { clearBlockSizes } from "../../components/Markdown/blockSizes";
+import { clearMermaidRenders } from "../../components/Markdown/mermaidRender";
 import { BuddyArtifactBody } from "./BuddyArtifactBody";
 
 describe("Buddy artifact body", () => {
+  beforeEach(() => {
+    clearMermaidRenders();
+    clearBlockSizes();
+  });
+
   it("fences machine payload lines into a code block", () => {
     const { container } = render(
       <BuddyArtifactBody

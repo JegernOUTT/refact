@@ -1,8 +1,13 @@
+import { act } from "react-dom/test-utils";
 import { describe, expect, it } from "vitest";
+import { chatSnapshot } from "../../__tests__/chatBusFixture";
 import { ChatContent } from "./ChatContent";
 import { setUpStore } from "../../app/store";
 import { createDefaultChatState, render, screen } from "../../utils/test-utils";
-import { markThreadSseError } from "../../features/Chat/Thread/actions";
+import {
+  applyChatEvent,
+  markThreadSseError,
+} from "../../features/Chat/Thread/actions";
 import { selectSubscriptionFailureById } from "../../features/Chat/Thread/selectors";
 
 function renderChat(busy = false, waiting = false) {
@@ -31,7 +36,80 @@ function renderChat(busy = false, waiting = false) {
   return { ...view, store, chatId };
 }
 
+async function renderLoadedChat() {
+  const chat = createDefaultChatState();
+  const chatId = chat.current_thread_id;
+  const view = render(<ChatContent onStopStreaming={() => undefined} />, {
+    preloadedState: {
+      chat,
+      config: { host: "vscode", lspPort: 8001, themeProps: {} },
+    },
+  });
+  act(() => {
+    view.store.dispatch(
+      applyChatEvent({
+        ...chatSnapshot(chatId),
+        messages: [
+          { role: "user", message_id: "ask", content: "Where was I?" },
+          {
+            role: "assistant",
+            message_id: "reply",
+            content: "Right here.",
+            finish_reason: "stop",
+          },
+        ],
+      }),
+    );
+  });
+  const lose = (recoverable?: boolean) =>
+    act(() => {
+      view.store.dispatch(
+        markThreadSseError({
+          id: chatId,
+          error: "The stream ended",
+          final: true,
+          recoverable,
+        }),
+      );
+    });
+  return {
+    ...view,
+    chatId,
+    lose,
+    reply: await screen.findByText("Right here."),
+  };
+}
+
 describe("ChatContent subscription failure", () => {
+  it("keeps a loaded transcript in place while its chat can come back", async () => {
+    const { store, chatId, lose, reply, user } = await renderLoadedChat();
+    lose(true);
+    expect(screen.getByText("Right here.")).toBe(reply);
+    expect(
+      screen.queryByTestId("chat-subscription-failure"),
+    ).not.toBeInTheDocument();
+    const notice = screen.getByRole("alert");
+    expect(notice).toHaveTextContent("Live updates stopped. The stream ended");
+    // Above the transcript, the notice would push the text being read.
+    expect(
+      reply.compareDocumentPosition(notice) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(store.getState().chat.sse_refresh_requested).toBe(chatId);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByText("Right here.")).toBe(reply);
+  });
+
+  it("replaces a loaded transcript when the chat itself is lost", async () => {
+    const { lose } = await renderLoadedChat();
+    lose();
+    expect(screen.queryByText("Right here.")).not.toBeInTheDocument();
+    expect(screen.getByTestId("chat-subscription-failure")).toHaveTextContent(
+      "The stream ended",
+    );
+  });
+
   it("shows the close reason with Retry instead of an endless loader", async () => {
     const { store, chatId, user } = renderChat();
     expect(screen.queryByTestId("chat-loading")).not.toBeInTheDocument();

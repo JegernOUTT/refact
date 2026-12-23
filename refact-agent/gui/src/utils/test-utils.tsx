@@ -191,6 +191,26 @@ export function stubResizeObserver() {
  * @returns an array of n numbers
  *
  */
+// happy-dom reports mutations from a real timer of its own window, and never
+// again after a garbage collection. Browsers report them in a microtask.
+export function reportMutationsPromptly() {
+  vi.stubGlobal(
+    "WeakRef",
+    class<T> {
+      constructor(private readonly value: T) {}
+      deref() {
+        return this.value;
+      }
+    },
+  );
+  const proto = MutationObserver.prototype as unknown as Record<symbol, Window>;
+  const [view] = Object.getOwnPropertySymbols(proto).map((key) => proto[key]);
+  vi.spyOn(view, "setTimeout").mockImplementation((report) => {
+    queueMicrotask(report as () => void);
+    return 0;
+  });
+}
+
 export const repeat = (n: number) =>
   Array.from({ length: n }).map((_d, i) => i + 1);
 

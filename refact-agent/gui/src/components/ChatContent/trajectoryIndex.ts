@@ -109,6 +109,17 @@ export function assistantCalls(
       : []),
   ];
 }
+/** The last loaded message up to where one that is gone used to be. */
+export function locateUpTo(rows: TrajectoryRow[], messageIndex: number) {
+  for (let index = rows.length - 1; index >= 0; index--) {
+    const row = rows[index];
+    const item = members(row)
+      .filter((entry) => locationOf(row, entry).messageIndex <= messageIndex)
+      .at(-1);
+    if (item) return { index, key: item.key };
+  }
+  return undefined;
+}
 export function locate(rows: TrajectoryRow[], target: Location) {
   const direct = rows.findIndex((row) => row.key === target.rowKey);
   if (direct >= 0 && !rowItem(rows[direct]))

@@ -1,0 +1,14 @@
+diff --git a/node_modules/react-virtuoso/dist/index.mjs b/node_modules/react-virtuoso/dist/index.mjs
+index 96715a3..b6f8f2a 100644
+--- a/node_modules/react-virtuoso/dist/index.mjs
++++ b/node_modules/react-virtuoso/dist/index.mjs
+@@ -730,7 +730,8 @@ const Vo = {
+ }, Pt = K(
+   ([{ log: t }, { recalcInProgress: e }]) => {
+     const n = U(), o = U(), r = ht(o, 0), s = U(), i = U(), l = C(0), u = C([]), d = C(void 0), m = C(void 0), S = C(void 0), h = C(void 0), T = C((c, p) => zt(c, Vo[p])), w = C(void 0), R = C(0), g = Ro(), f = ht(
+-      x(n, $(u, t, R), Lt(zo, g), J()),
++      // Shifting the sizes bypasses an accumulator, which would bring the old ones back.
++      x(n, $(u, t, R), k((c) => zo(rt(f), c)), J()),
+       g
+     ), a = ht(
+       x(

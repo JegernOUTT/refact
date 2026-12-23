@@ -3,6 +3,7 @@ import {
   assistantCalls,
   locate,
   locationOf,
+  locateUpTo,
   members,
   rowItem,
   type Location,
@@ -48,8 +49,9 @@ export function capture(
     visible,
   );
   const list = members(row);
-  const item =
-    list.find((entry) => entry.key === member?.dataset.memberKey) ?? list.at(0);
+  const item = member
+    ? list.find((entry) => entry.key === member.dataset.memberKey)
+    : list.at(0);
   if (!item) return { trace };
   return {
     trace,
@@ -366,19 +368,25 @@ export function useTrajectoryNavigation(
   );
   const destination = useMemo(() => {
     const active = request?.chatId === chatId ? request : undefined;
-    const position = active?.position ?? restore;
-    if (!position || (!active && loading)) return;
+    const wanted = active?.position ?? restore;
+    if (!wanted || (!active && loading)) return;
     const nonce = active?.nonce ?? 0;
-    if (position.latest)
+    if (wanted.latest)
       return { jump: { index: rows.length - 1, nonce, latest: true } };
-    if (!position.location) return;
-    const match = locate(rows, position.location);
+    const { location } = wanted;
+    if (!location) return;
+    const found = locate(rows, location);
+    // The message being read can be gone, or no longer be on a loaded page. Go
+    // on from where it was.
+    const match =
+      found ?? (active ? undefined : locateUpTo(rows, location.messageIndex));
     if (!match) return;
+    const position = found ? wanted : { ...wanted, collapsed: true, offset: 0 };
     const row = rows[match.index];
     if (!active && !rowItem(row)) return;
     const key =
       (rowItem(row)?.type === "tool_run" ||
-        (!rowItem(row) && position.location.grouped)) &&
+        (!rowItem(row) && location.grouped)) &&
       !position.collapsed
         ? match.key
         : undefined;

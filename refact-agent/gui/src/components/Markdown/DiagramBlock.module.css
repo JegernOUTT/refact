@@ -9,10 +9,24 @@
 .diagram_canvas,
 .diagram_fallback,
 .svg_render {
+  --diagram-max-h: clamp(240px, 70vh, 720px);
+
   min-width: 0;
   max-width: 100%;
-  max-height: clamp(240px, 70vh, 720px);
+  max-height: var(--diagram-max-h);
   overflow: auto;
+}
+
+/* An unzoomed drawing fits its box, so the wheel scrolls the chat. */
+.diagram_canvas.diagram_fit,
+.diagram_fallback.diagram_fit,
+.svg_render.diagram_fit {
+  overflow: auto hidden;
+}
+
+.diagram_fit > svg {
+  width: auto;
+  max-height: var(--diagram-max-h);
 }
 
 .diagram_canvas:focus-visible {
@@ -21,6 +35,10 @@
 }
 
 .diagram_render {
+  max-width: calc(
+    var(--diagram-scale) *
+      min(100%, var(--diagram-max-h) * var(--diagram-ratio))
+  );
   margin-inline: auto;
   line-height: 0;
 }
@@ -43,10 +61,18 @@
   margin-inline: auto;
 }
 
-.diagram_loading {
-  padding: var(--rf-space-3);
+.diagram_placeholder {
+  max-width: min(100%, var(--diagram-max-h) * var(--diagram-ratio));
+  margin-inline: auto;
+  border-radius: var(--rf-radius-card);
+}
+
+.diagram_placeholder_label {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
   color: var(--rf-color-muted);
   font-size: var(--rf-text-2);
   line-height: var(--rf-line-2);
-  text-align: center;
 }

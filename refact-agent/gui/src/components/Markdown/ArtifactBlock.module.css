@@ -1,3 +1,14 @@
+.frame {
+  position: relative;
+}
+
+.frame_loading {
+  position: absolute;
+  inset: 0;
+  border-radius: var(--rf-radius-card);
+  pointer-events: none;
+}
+
 .iframe {
   display: block;
   width: 100%;
