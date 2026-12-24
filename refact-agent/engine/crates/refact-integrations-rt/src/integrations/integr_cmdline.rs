@@ -18,7 +18,9 @@ use shell_escape::escape;
 use crate::at_commands::at_commands::AtCommandsContext;
 use crate::call_validation::{ChatContent, ChatMessage, ContextEnum};
 use crate::custom_error::YamlError;
-use crate::exec::command_policy::{build_exec_request, CommandKind, CommandPolicyInput, ExecSource};
+use crate::exec::command_policy::{
+    bind_to_worktree, build_exec_request, CommandKind, CommandPolicyInput, ExecSource,
+};
 use crate::exec::{
     generate_short_description, sanitize_short_description, ExecMode, ExecOutputStream,
     ExecOwnerMeta, ExecProcessSnapshot, ExecReadResult, ExecStatus,
@@ -32,7 +34,9 @@ use crate::integrations::utils::{
     serialize_opt_num_to_str,
 };
 use crate::postprocessing::pp_command_output::{output_mini_postprocessing, OutputFilter};
+use crate::tools::file_edit::auxiliary::active_execution_scope;
 use crate::tools::tools_description::{Tool, ToolDesc, ToolSource, ToolSourceType};
+use crate::worktrees::scope::ExecutionScope;
 use refact_buddy_core::user_action::UserAction;
 
 const CMDLINE_TRANSCRIPT_MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -207,6 +211,16 @@ fn resolve_cmdline_workdir(command_workdir: &str, project_dirs: &[PathBuf]) -> O
     }
 }
 
+/// The configured folder for a chat in a worktree. A folder of the project stands for the same one in
+/// the worktree.
+pub(super) fn workdir_in_worktree(
+    scope: &ExecutionScope,
+    command_workdir: &str,
+) -> Result<PathBuf, String> {
+    let configured = Some(command_workdir.trim()).filter(|workdir| !workdir.is_empty());
+    Ok(scope.resolve_command_folder(configured)?.path)
+}
+
 fn collect_exec_output(read: &ExecReadResult) -> (String, String) {
     let mut stdout = String::new();
     let mut stderr = String::new();
@@ -357,18 +371,17 @@ pub async fn execute_blocking_command(
     gcx: Arc<GlobalContext>,
     command: &str,
     cfg: &CmdlineToolConfig,
-    command_workdir: &str,
+    cwd: Option<PathBuf>,
+    scope: Option<&ExecutionScope>,
     env_variables: &HashMap<String, String>,
-    project_dirs: Vec<PathBuf>,
     exec_registry: &crate::exec::ExecRegistry,
     owner: ExecOwnerMeta,
     abort_flag: Arc<AtomicBool>,
     short_description: String,
 ) -> Result<(String, ExecProcessSnapshot, Duration), String> {
-    info!("EXEC workdir {:?}:\n{:?}", command_workdir, command);
+    info!("EXEC workdir {:?}:\n{:?}", cwd, command);
 
     let timeout_secs = cfg.timeout.parse::<u64>().unwrap_or(10);
-    let cwd = resolve_cmdline_workdir(command_workdir, &project_dirs);
     let request = build_exec_request(
         gcx,
         CommandPolicyInput {
@@ -386,6 +399,7 @@ pub async fn execute_blocking_command(
     .with_transcript_limit(CMDLINE_TRANSCRIPT_MAX_BYTES)
     .with_short_description(short_description)
     .with_abort_flag(abort_flag);
+    let request = bind_to_worktree(request, scope);
     tracing::info!("command: {}", command);
 
     let started = tokio::time::Instant::now();
@@ -450,13 +464,14 @@ impl Tool for ToolCmdline {
     ) -> Result<(bool, Vec<ContextEnum>), String> {
         let (command, workdir) = _parse_command_args(args, &self.cfg)?;
 
-        let (gcx, exec_registry, abort_flag, chat_id) = {
+        let (gcx, exec_registry, abort_flag, chat_id, execution_scope) = {
             let cgcx = ccx.lock().await;
             (
                 cgcx.global_context.clone(),
                 cgcx.app.runtime.exec_registry.clone(),
                 cgcx.abort_flag.clone(),
                 cgcx.chat_id.clone(),
+                cgcx.execution_scope.clone(),
             )
         };
         let user_activity = gcx.user_activity.clone();
@@ -474,7 +489,14 @@ impl Tool for ToolCmdline {
                 &mut error_log,
             )
             .await;
-        let project_dirs = crate::files_correction::get_project_dirs(gcx.clone()).await;
+        let scope = active_execution_scope(execution_scope.as_ref());
+        let project_dirs =
+            crate::files_correction::get_project_dirs_with_execution_scope(gcx.clone(), scope)
+                .await;
+        let cwd = match scope {
+            Some(scope) => Some(workdir_in_worktree(scope, &workdir)?),
+            None => resolve_cmdline_workdir(&workdir, &project_dirs),
+        };
 
         let owner = ExecOwnerMeta {
             chat_id: Some(chat_id),
@@ -488,9 +510,9 @@ impl Tool for ToolCmdline {
             gcx.clone(),
             &command,
             &self.cfg,
-            &workdir,
+            cwd,
+            scope,
             &env_variables,
-            project_dirs,
             &exec_registry,
             owner,
             abort_flag,
@@ -581,7 +603,7 @@ fields:
     f_placeholder: "echo Hello World"
   command_workdir:
     f_type: string_long
-    f_desc: "The working directory for the command. If empty then workspace directory will be used. There you can use %param_name% as well."
+    f_desc: "The working directory for the command. If empty then workspace directory will be used. In a chat that works in a Git worktree, a directory of the project means the same one there. There you can use %param_name% as well."
     f_placeholder: "/path/to/workdir"
   description:
     f_type: string_long

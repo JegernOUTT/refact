@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{
     ext::{
-        config_dirs::get_skill_roots,
+        config_dirs::get_chat_skill_roots,
         skill_catalogs, skill_update,
         skill_sources::{self, SourceContext},
     },
@@ -79,15 +79,15 @@ impl NestedDispatcher {
             self.live_skill_authority().await?;
             return serde_json::to_value(report).map_err(|_| Error::Worker);
         }
-        let chat_project;
         let project = if matches!(function, SKILL_ENABLE | SKILL_INSPECT) {
-            chat_project = crate::ext::temporary_skills::chat_project(&live.0, scope.as_ref())
+            crate::ext::temporary_skills::chat_project(&live.0, scope.as_ref())
                 .await
-                .map_err(Error::Source)?;
-            chat_project.as_path()
+                .map_err(Error::Source)?
         } else {
-            live.2.as_deref().unwrap_or(&c.project_root)
+            let in_worktree = scope.as_ref().map(|scope| scope.project_dir());
+            in_worktree.unwrap_or_else(|| c.project_root.clone())
         };
+        let project = project.as_path();
         if function == SKILL_UPDATE {
             return self
                 .update_skill(kwargs, &live, scope.as_ref(), project, mode_ask)
@@ -580,7 +580,7 @@ impl NestedDispatcher {
         model: &str,
     ) -> Result<refact_skills::SkillResolution, Error> {
         let app = &self.config.app;
-        let roots = get_skill_roots(app.clone(), scope).await;
+        let roots = get_chat_skill_roots(app.clone(), scope, &self.config.chat_id).await;
         let mut installed = refact_skills::resolve_skills(&roots).await;
         crate::ext::skill_activation::filter_skill_sources(app, model, &mut installed)
             .map_err(Error::Denied)?;
@@ -723,6 +723,7 @@ fn installed_scopes(
             | AdditionalSkills {
                 project: Some(_), ..
             } => search::SearchScope::Project,
+            LentByEditor(_) => search::SearchScope::Chat,
             BuiltinRefact => continue,
             _ => search::SearchScope::User,
         };

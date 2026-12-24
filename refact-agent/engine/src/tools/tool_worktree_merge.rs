@@ -1286,8 +1286,7 @@ fn start_self_merge(
                             .get_worktree(&worktree_id)
                             .await?
                             .meta
-                            .base_branch
-                            .ok_or("Merge target branch is required")?,
+                            .default_merge_target()?,
                     );
                 }
                 let landing = crate::tools::worktree_landing::land_under_available_lease(
@@ -1383,6 +1382,7 @@ impl Tool for ToolWorktreeMerge {
         let parent_chat_id = ccx.lock().await.chat_id.clone();
         let app = ccx.lock().await.app.clone();
         let service = service_from_gcx(&app, source_workspace_root).await?;
+        service.ensure_owned(&worktree_id).await?;
         let required = (!required_checks.is_empty()).then(|| {
             crate::coordination::merge_gate::required_commands_check(
                 gcx.clone(),
@@ -1466,8 +1466,7 @@ impl Tool for ToolWorktreeMerge {
                 .get_worktree(&worktree_id)
                 .await?
                 .meta
-                .base_branch
-                .ok_or("Merge target branch is required")?,
+                .default_merge_target()?,
         });
 
         if let (Some(session), Some(before)) = (&self_session, &before) {

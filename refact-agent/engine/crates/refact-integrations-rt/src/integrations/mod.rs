@@ -32,6 +32,9 @@ pub mod setup_chat;
 pub mod utils;
 pub mod yaml_schema;
 
+#[cfg(test)]
+mod integr_cmdline_worktree_tests;
+
 use integr_abstract::IntegrationTrait;
 
 pub fn integration_from_name(n: &str) -> Result<Box<dyn IntegrationTrait + Send + Sync>, String> {

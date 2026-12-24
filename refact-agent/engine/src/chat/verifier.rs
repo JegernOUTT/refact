@@ -534,10 +534,12 @@ impl RuntimeVerifierActor {
                 self.ensure_current(app, true).await?;
                 {
                     let session = self.session.lock().await;
-                    // Completed is published before the accepted Send receipt is settled.
+                    // Completed is published before the accepted Send receipt is settled, and
+                    // the outcome of a Send comes last. Both make another version.
                     if session.runtime.state == refact_runtime_api::SessionState::Completed
                         && session.turn_depth == 0
                         && session.commands_taken == 0
+                        && !session.has_open_prompts()
                     {
                         self.terminal_version = Some(session.trajectory_version);
                         break;
@@ -2047,6 +2049,7 @@ async fn run_verification_argv_scoped(
     let mut request = match policy {
         Ok(policy) => policy
             .request
+            .bound_to(worktree)
             .with_timeout(timeout)
             .with_output_drain_timeout(drain_timeout)
             .with_transcript_limit(MAX_OUTPUT_CAPTURE_BYTES * 2),
@@ -3797,6 +3800,7 @@ pub(crate) mod tests {
             let mut live = session.lock().await;
             live.turn_depth = 1;
             live.commands_taken = 1;
+            live.begin_prompt_for_test("the message the worker answered");
         }
         let pending = Arc::new(tokio::sync::Notify::new());
         {
@@ -3822,6 +3826,12 @@ pub(crate) mod tests {
                 live.increment_version();
                 live.state_changed.notify_waiters();
             }
+            tokio::select! {
+                _ = pending.notified() => {},
+                result = &mut wait => panic!("verifier did not wait for the prompt's outcome: {result:?}"),
+            }
+            // The outcome is saved with the chat, which makes it another version.
+            assert!(session.lock().await.settle_prompts());
             wait.await.unwrap();
         }
         session.lock().await.increment_version();
@@ -4273,6 +4283,37 @@ pub(crate) mod tests {
         assert!(!result.passed);
         assert!(result.output_tail.contains("timed out"));
         assert!(result.exit_code.is_none());
+    }
+
+    // On Windows nobody can remove the folder in which a process runs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_check_ends_with_its_worktree() {
+        let temp = tempfile::tempdir().unwrap();
+        let worktree = temp.path().join("worktree");
+        std::fs::create_dir(&worktree).unwrap();
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let argv = ["sh", "-c", "touch started; sleep 60"].map(str::to_string);
+        let check = run_verification_argv_impl(
+            gcx,
+            &worktree,
+            "test",
+            None,
+            Vec::new(),
+            argv.to_vec(),
+            Duration::from_secs(60),
+            DRAIN_TIMEOUT,
+        );
+        let removal = async {
+            while !worktree.join("started").exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            std::fs::remove_dir_all(&worktree).unwrap();
+        };
+        let both = async { tokio::join!(check, removal) };
+        let ended = tokio::time::timeout(Duration::from_secs(20), both).await;
+        let (result, ()) = ended.expect("the check goes on without its worktree");
+        assert!(!result.passed);
     }
 
     #[cfg(unix)]

@@ -1118,6 +1118,9 @@ pub struct ReadObservation {
     pub bytes: u64,
     pub digest: String,
     pub at_ms: u64,
+    /// The read counts only if the model gets this text, word for word.
+    #[serde(skip)]
+    pub required_text: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1633,6 +1636,12 @@ impl PartialEq for PendingDelivery {
 }
 
 pub const DELIVERY_EXTRA_KEY: &str = "delivery";
+
+/// On what the @-commands of a message brought, so that they do not run again.
+pub const AT_COMMAND_RESULT_EXTRA_KEY: &str = "at_command_result";
+
+/// On the user messages that a rebuild of the context writes. The commands in them are quoted.
+pub const REBUILT_SUMMARY_EXTRA_KEY: &str = "reconstruction_summary";
 
 /// Deliveries cannot predate the delivery queue itself, so a persisted
 /// `enqueued_at_ms` below this instant is a synthetic or corrupted value rather

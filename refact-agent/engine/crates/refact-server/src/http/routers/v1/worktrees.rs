@@ -16,7 +16,7 @@ use crate::worktrees::types::{
     CreateWorktreeRequest, CreateWorktreeResponse, DeleteWorktreeResponse, MergeWorktreeRequest,
     MergeWorktreeResponse, OpenWorktreeResponse, WorktreeCleanupPlan, WorktreeCleanupRequest,
     WorktreeCleanupResult, WorktreeDiffResponse, WorktreeInventory, WorktreeListResponse,
-    WorktreeSyncRequest,
+    WorktreeMeta, WorktreeSyncRequest,
 };
 
 type ApiResult<T> = Result<Json<T>, (StatusCode, Json<Value>)>;
@@ -69,6 +69,8 @@ fn status_for_error(error: &str) -> StatusCode {
         || lower.contains("already exists")
         || lower.contains("active reference")
         || lower.contains("force_referenced")
+        || lower.contains("refact did not create")
+        || lower.contains("cannot be adopted")
         || lower.contains("refusing")
     {
         StatusCode::CONFLICT
@@ -263,6 +265,28 @@ pub async fn handle_v1_worktrees_create(
         .map_err(map_service_error)
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdoptWorktreeRequest {
+    /// The worktree, or a folder in it.
+    root: PathBuf,
+}
+
+/// Registers a linked worktree that Refact did not create, so that chats can work in it.
+pub async fn handle_v1_worktrees_adopt(
+    State(app): State<AppState>,
+    Query(query): Query<WorktreeQuery>,
+    Json(request): Json<AdoptWorktreeRequest>,
+) -> ApiResult<WorktreeMeta> {
+    let _changed = crate::event_bus::workspace_topics::WorktreeMutation;
+    let service = service_for_request(&app, query.source_workspace_root).await?;
+    service
+        .adopt_worktree(&request.root)
+        .await
+        .map(Json)
+        .map_err(map_service_error)
+}
+
 pub(crate) async fn project_worktree_diff(
     service: &WorktreeService,
     id: &str,
@@ -305,6 +329,7 @@ pub async fn handle_v1_worktrees_merge(
 ) -> ApiResult<MergeWorktreeResponse> {
     let _changed = crate::event_bus::workspace_topics::WorktreeMutation;
     let service = service_for_request(&app, query.source_workspace_root).await?;
+    service.ensure_owned(&id).await.map_err(map_service_error)?;
     if request.generate_commit_message
         && request
             .commit_message

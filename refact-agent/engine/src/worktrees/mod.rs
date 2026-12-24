@@ -7,4 +7,6 @@ pub mod sync_runtime;
 pub mod types;
 
 #[cfg(test)]
+mod adopted_tests;
+#[cfg(test)]
 mod scope_missing_root_tests;

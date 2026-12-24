@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
 
 use tokio::sync::Mutex as AMutex;
 use tracing::{info, warn};
@@ -835,6 +834,11 @@ pub(super) async fn resume_existing_chat(
     chat_id: &str,
 ) -> Result<OpenedSession, SessionOpenError> {
     let sessions = app.chat.sessions.clone();
+    if let Some(live) = sessions.committed_session(chat_id) {
+        if super::trajectories::is_deleted(&app, &live).await {
+            return Err(SessionOpenError::NotFound);
+        }
+    }
     Box::pin(get_or_create_session(
         app,
         &sessions,
@@ -1381,6 +1385,8 @@ pub struct RestoreTasks {
     restoring: std::sync::Mutex<std::collections::HashSet<usize>>,
     detached: std::sync::Mutex<DetachedRestores>,
     deleting: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Some delete does not hold its chat any more.
+    released: tokio::sync::Notify,
 }
 
 /// A chat a delete holds from its last check to its unlink: while it is held, opening the chat
@@ -1398,6 +1404,7 @@ impl Drop for DeleteReservation {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.chat_id);
+        self.sessions.2.released.notify_waiters();
     }
 }
 
@@ -1422,6 +1429,19 @@ pub(super) fn reserved_for_delete(sessions: &SessionsMap, chat_id: &str) -> bool
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .contains(chat_id)
+}
+
+/// Waits while a delete holds the chat.
+pub(super) async fn delete_is_over(sessions: &SessionsMap, chat_id: &str) {
+    loop {
+        let released = sessions.2.released.notified();
+        tokio::pin!(released);
+        released.as_mut().enable();
+        if !reserved_for_delete(sessions, chat_id) {
+            return;
+        }
+        released.await;
+    }
 }
 
 #[derive(Default)]
@@ -1935,6 +1955,7 @@ async fn get_or_create_session_under_transition(
         if let Some(persistence) = persistence {
             session.trajectory_version = persistence.version;
             session.trajectory_committed_version = persistence.version;
+            session.restore_prompts(persistence.prompts);
         }
         session.work_project_root = work_project_root;
         if project_goal_custody.is_some()
@@ -2794,6 +2815,8 @@ pub async fn close_all_chat_sessions(
             Ok(mut session) => {
                 crate::automation::end_chat(&app, &session.chat_id);
                 session.abort_stream();
+                // Before the chat is closed, so that the final flush saves the outcomes.
+                session.finish_prompts_on_close();
                 session.close_event_channel(); // sets closed + closed_flag
                 session.queue_notify.notify_waiters();
             }
@@ -2852,18 +2875,62 @@ pub async fn close_idle_session_now(
     close_session_when(app, sessions, chat_id, session_arc, idle).await
 }
 
-pub(super) async fn prepare_keep_work_removal(
+const LIVE_BUSY: &str = "The chat is busy or has unsaved changes; stop the run and wait for its save before removing it";
+
+/// Waits until the chat's last turn has wound up and is saved, which is a moment after its last
+/// message or a stop. An error when the chat works, or when this takes too long.
+pub(super) async fn comes_to_rest(app: &AppState, chat_id: &str) -> Result<(), String> {
+    let Some(live) = app.chat.sessions.read().await.get(chat_id).cloned() else {
+        return Ok(());
+    };
+    // Nobody saves the changes of a chat that somebody else deleted.
+    if super::trajectories::is_deleted(app, &live).await {
+        return Ok(());
+    }
+    let changes = live.lock().await.state_changed.clone();
+    let rest = async {
+        loop {
+            let changed = changes.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if let Some(rests) = rests(&*live.lock().await) {
+                return rests;
+            }
+            changed.await;
+        }
+    };
+    match tokio::time::timeout(SESSION_OPEN_DRAIN_TIMEOUT, rest).await {
+        Ok(true) => Ok(()),
+        _ => Err(LIVE_BUSY.into()),
+    }
+}
+
+/// Whether nothing happens in the chat before its user does something. None while its last turn
+/// winds up.
+fn rests(session: &ChatSession) -> Option<bool> {
+    let may_rest = match session.runtime.state {
+        SessionState::Idle | SessionState::Completed | SessionState::Error => true,
+        SessionState::WaitingUserInput => !session.waits_for_work(),
+        SessionState::Paused => !session.runtime.pause_reasons.is_empty(),
+        _ => false,
+    };
+    if !may_rest || session.has_runner_lease() {
+        return Some(false);
+    }
+    let has_wound_up = session.turn_depth == 0
+        && session.commands_taken == 0
+        && session.command_queue.is_empty()
+        && session.native_commands_in_flight.load(Ordering::SeqCst) == 0
+        && session.open_prompt_waits_for_user()
+        && !session.trajectory_dirty;
+    has_wound_up.then_some(true)
+}
+
+/// Stops the chat's jobs and keeps new ones out while the chat is removed.
+pub(super) async fn chat_lifecycle_guard(
     app: &AppState,
     chat_id: &str,
 ) -> Result<crate::tool_jobs::ScopeChangeGuard, String> {
-    const LIVE_BUSY: &str = "The chat is busy or has unsaved changes; stop the run and wait for its save before removing it";
-    let sessions = &app.chat.sessions;
-    let live = sessions.read().await.get(chat_id).cloned();
-    if let Some(live) = live {
-        if live.lock().await.trajectory_dirty {
-            return Err(LIVE_BUSY.into());
-        }
-    }
     let key = app.runtime.tool_jobs.chat_scope_key(chat_id);
     let transition = tokio::time::timeout(
         SESSION_OPEN_DRAIN_TIMEOUT,
@@ -2875,28 +2942,38 @@ pub(super) async fn prepare_keep_work_removal(
     Ok(transition)
 }
 
+/// Closes the chat under the lock that also accepts a Send: whoever comes later finds it closed.
 pub(super) async fn close_for_keep_work_removal(
     app: &AppState,
     chat_id: &str,
 ) -> Result<(), String> {
     let sessions = &app.chat.sessions;
-    let live = sessions.read().await.get(chat_id).cloned();
-    if let Some(live) = live {
-        if !remove_session_if_safe(
-            sessions,
-            chat_id,
-            live,
-            |session| {
-                session.project_goal_custody.is_none()
-                    && session.is_idle_to_close()
-                    && session.turn_depth == 0
-            },
-            None,
-        )
-        .await
-        {
-            return Err("The chat is busy or has unsaved changes; stop the run and wait for its save before removing it".into());
+    let Some(live) = sessions.read().await.get(chat_id).cloned() else {
+        return Ok(());
+    };
+    let decisions = {
+        let mut session = live.lock().await;
+        if session.project_goal_custody.is_some() || rests(&session) != Some(true) {
+            return Err(LIVE_BUSY.into());
         }
+        // First, or the rest would be saved after the file is gone.
+        if let Some(source) = session.persistence_source.take() {
+            sessions.3.unbind(&source);
+        }
+        let decisions = super::queue::command_handlers::OpenDecisions::withdraw(app, &mut session);
+        if !session.closed {
+            session.close_event_channel();
+        }
+        session.queue_notify.notify_waiters();
+        decisions
+    };
+    decisions.finish(app);
+    let mut open = sessions.write().await;
+    if open
+        .get(chat_id)
+        .is_some_and(|current| Arc::ptr_eq(current, &live))
+    {
+        open.remove(chat_id);
     }
     Ok(())
 }
@@ -3001,7 +3078,7 @@ async fn remove_session_if_safe(
         return false;
     }
 
-    let removal_snapshot = {
+    let safe_to_remove = {
         let Ok(mut session) = session_arc.try_lock() else {
             return false;
         };
@@ -3010,20 +3087,15 @@ async fn remove_session_if_safe(
         drop(claim);
         let max_refs = MAX_REMOVAL_STRONG_REFS
             + usize::from(session.queue_processor_running.load(Ordering::SeqCst));
-        if Arc::strong_count(&session_arc) > max_refs {
+        if session.trajectory_dirty || Arc::strong_count(&session_arc) > max_refs {
             return false;
         }
+        // Closing wakes everybody who waits for the chat, so the lock is kept until it is decided.
         if !close_session_if(&mut session, idle) {
             return false;
         }
-        CleanupRemovalSnapshot::capture(&session)
-    };
-
-    let safe_to_remove = {
-        let Ok(mut session) = session_arc.try_lock() else {
-            return false;
-        };
-        let safe = !session.trajectory_dirty && removal_snapshot.still_matches_when(&session, idle);
+        // The outcome of a prompt that ended with the chat has to be saved first.
+        let safe = !session.trajectory_dirty;
         if safe {
             if let Some(source) = session.persistence_source.take() {
                 sessions.3.unbind(&source);
@@ -3036,66 +3108,6 @@ async fn remove_session_if_safe(
         return true;
     }
     false
-}
-
-struct CleanupRemovalSnapshot {
-    runtime_state: SessionState,
-    runtime_paused: bool,
-    runtime_error: Option<String>,
-    pause_reasons_len: usize,
-    messages_len: usize,
-    command_queue_len: usize,
-    pending_deliveries: Vec<PendingDelivery>,
-    event_seq: u64,
-    trajectory_version: u64,
-    last_activity: Instant,
-    draft_message_present: bool,
-    pending_browser_message_present: bool,
-    post_tool_side_effects_len: usize,
-}
-
-impl CleanupRemovalSnapshot {
-    fn capture(session: &ChatSession) -> Self {
-        Self {
-            runtime_state: session.runtime.state,
-            runtime_paused: session.runtime.paused,
-            runtime_error: session.runtime.error.clone(),
-            pause_reasons_len: session.runtime.pause_reasons.len(),
-            messages_len: session.messages.len(),
-            command_queue_len: session.command_queue.len(),
-            pending_deliveries: session.pending_deliveries_for_snapshot(),
-            event_seq: session.event_seq,
-            trajectory_version: session.trajectory_version,
-            last_activity: session.last_activity,
-            draft_message_present: session.draft_message.is_some(),
-            pending_browser_message_present: session.pending_browser_message.is_some(),
-            post_tool_side_effects_len: session.post_tool_side_effects.len(),
-        }
-    }
-
-    #[cfg(test)]
-    fn still_matches(&self, session: &ChatSession) -> bool {
-        self.still_matches_when(session, ChatSession::is_idle_for_cleanup)
-    }
-
-    fn still_matches_when(&self, session: &ChatSession, idle: fn(&ChatSession) -> bool) -> bool {
-        session.closed
-            && session.closed_flag.load(Ordering::Relaxed)
-            && idle(session)
-            && session.runtime.state == self.runtime_state
-            && session.runtime.paused == self.runtime_paused
-            && session.runtime.error == self.runtime_error
-            && session.runtime.pause_reasons.len() == self.pause_reasons_len
-            && session.messages.len() == self.messages_len
-            && session.command_queue.len() == self.command_queue_len
-            && session.pending_deliveries_for_snapshot() == self.pending_deliveries
-            && session.event_seq == self.event_seq
-            && session.trajectory_version == self.trajectory_version
-            && session.last_activity == self.last_activity
-            && session.draft_message.is_some() == self.draft_message_present
-            && session.pending_browser_message.is_some() == self.pending_browser_message_present
-            && session.post_tool_side_effects.len() == self.post_tool_side_effects_len
-    }
 }
 
 #[cfg(test)]
@@ -3154,12 +3166,12 @@ async fn schedule_idle_session(
             let Some(live) = session.upgrade() else {
                 return;
             };
-            let deadline = {
+            let (deadline, viewers) = {
                 let live = live.lock().await;
                 if live.closed {
                     return;
                 }
-                if live.is_pending_wake_up() {
+                let deadline = if live.is_pending_wake_up() {
                     let until = live
                         .wake_up_at
                         .as_ref()
@@ -3168,7 +3180,8 @@ async fn schedule_idle_session(
                 } else {
                     live.is_idle_to_close()
                         .then(|| (live.last_activity + session_idle_timeout()).into())
-                }
+                };
+                (deadline, live.open_prompt_viewers().cloned())
             };
             drop(live);
             let due = async {
@@ -3177,9 +3190,17 @@ async fn schedule_idle_session(
                     None => std::future::pending().await,
                 }
             };
+            // Viewers leave without a change of the chat.
+            let left = async {
+                match viewers {
+                    Some(viewers) => viewers.closed().await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 _ = app.gcx.shutdown.cancelled() => return,
                 _ = &mut changed => continue,
+                _ = left => continue,
                 _ = due => {},
             }
             let Some(live) = session.upgrade() else {
@@ -8564,24 +8585,102 @@ mod tests {
             }));
     }
 
-    #[test]
-    fn cleanup_rechecks_pending_deliveries() {
-        let mut session = make_session();
-        session.last_activity =
-            Instant::now() - session_idle_timeout() - std::time::Duration::from_secs(1);
-        assert!(close_idle_session_for_cleanup(&mut session));
-        let snapshot = CleanupRemovalSnapshot::capture(&session);
-        let delivery = PendingDelivery::new(
-            vec![ChatMessage::new("user".into(), "queued".into())],
-            PushMode::WhenIdle,
-            "test",
-            false,
-        );
-        session.pending_deliveries.push_back(delivery.clone());
-        assert!(!snapshot.still_matches(&session));
-        session.pending_deliveries.clear();
-        session.runner_pending_deliveries.push(delivery);
-        assert!(!snapshot.still_matches(&session));
+    #[tokio::test]
+    async fn an_idle_chat_with_an_open_prompt_is_unloaded_once_its_last_viewer_leaves() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (app, _config_dir) = test_app_with_workspace(workspace.path()).await;
+        let chat_id = "idle-viewer";
+        let session = Arc::new(AMutex::new(ChatSession::new(chat_id.into())));
+        let (viewer, mut events) = {
+            let mut live = session.lock().await;
+            live.claim_prompt("waits-for-an-answer");
+            live.last_activity =
+                Instant::now() - session_idle_timeout() - std::time::Duration::from_secs(1);
+            (live.subscribe_ui_thread(), live.subscribe())
+        };
+        let sessions = &app.chat.sessions;
+        sessions
+            .write()
+            .await
+            .insert(chat_id.into(), session.clone());
+        schedule_idle_session(&app, chat_id.into(), &session).await;
+        drop(session);
+        // On this single thread the watcher runs now, up to its wait.
+        tokio::task::yield_now().await;
+        assert!(sessions.read().await.contains_key(chat_id));
+
+        drop(viewer);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !matches!(
+                events.recv().await,
+                Err(tokio::sync::broadcast::error::RecvError::Closed)
+            ) {}
+        })
+        .await
+        .expect("the chat is closed");
+        assert!(!sessions.read().await.contains_key(chat_id));
+    }
+
+    /// Takes the lock of a chat, or its place in the queue for it, as soon as it is woken.
+    struct WantsTheChat {
+        chat: std::sync::Weak<AMutex<ChatSession>>,
+        lock: std::sync::Mutex<
+            Option<futures::future::BoxFuture<'static, tokio::sync::OwnedMutexGuard<ChatSession>>>,
+        >,
+    }
+
+    impl std::task::Wake for WantsTheChat {
+        fn wake(self: Arc<Self>) {
+            let mut lock = Box::pin(self.chat.upgrade().unwrap().lock_owned());
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(std::future::Future::poll(lock.as_mut(), &mut context).is_pending());
+            *self.lock.lock().unwrap() = Some(lock);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_idle_chat_is_removed_although_closing_it_wakes_its_queue() {
+        let sessions = create_sessions_map();
+        let chat_id = "wakes-its-queue";
+        let session = Arc::new(AMutex::new(ChatSession::new(chat_id.into())));
+        sessions
+            .write()
+            .await
+            .insert(chat_id.into(), session.clone());
+        let queue = session.lock().await.queue_notify.clone();
+        let mut woken = std::pin::pin!(queue.notified());
+        let waiter = Arc::new(WantsTheChat {
+            chat: Arc::downgrade(&session),
+            lock: Default::default(),
+        });
+        let waker = std::task::Waker::from(waiter.clone());
+        let mut context = std::task::Context::from_waker(&waker);
+        assert!(std::future::Future::poll(woken.as_mut(), &mut context).is_pending());
+
+        let idle = ChatSession::is_idle_to_close;
+        assert!(remove_session_if_safe(&sessions, chat_id, session, idle, None).await);
+
+        assert!(!sessions.read().await.contains_key(chat_id));
+        let lock = waiter.lock.lock().unwrap().take().expect("it was woken");
+        assert!(lock.await.closed);
+    }
+
+    #[tokio::test]
+    async fn a_chat_that_is_not_removed_stays_open() {
+        let sessions = create_sessions_map();
+        let chat_id = "unsaved";
+        let session = Arc::new(AMutex::new(ChatSession::new(chat_id.into())));
+        sessions
+            .write()
+            .await
+            .insert(chat_id.into(), session.clone());
+        session.lock().await.increment_version();
+
+        let idle = ChatSession::is_idle_to_close;
+        assert!(!remove_session_if_safe(&sessions, chat_id, session.clone(), idle, None).await);
+
+        assert!(sessions.read().await.contains_key(chat_id));
+        assert!(!session.lock().await.closed);
     }
 
     #[test]

@@ -430,6 +430,7 @@ async fn process_exit_does_not_wake_sealed_chat() {
                         tty: false,
                         status: crate::exec::ExecStatus::Running,
                         started_at_ms: 1,
+                        tool_call_id: None,
                     },
                 ),
                 late_runtime.acknowledge_kill()

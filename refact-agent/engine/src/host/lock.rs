@@ -1,6 +1,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fd_lock::{RwLock, RwLockWriteGuard};
@@ -130,7 +131,8 @@ fn workspace_lease_info_path_in(locks_dir: &Path, root: &Path) -> PathBuf {
 
 /// Collapses every alias of a workspace root onto the one path that owns its index.
 ///
-/// Trailing slashes, `..` segments and symlinks collapse the obvious way. A registered managed
+/// Trailing slashes, `..` segments and symlinks collapse the obvious way. An adopted worktree, which
+/// somebody else created, is a project of its own once the user opens it as one. A registered managed
 /// worktree (`~/.cache/refact/worktrees/<project hash>/<uuid>`) **deliberately** collapses onto its
 /// project's `source_workspace_root`, so all worktrees of one project share a single lease key and
 /// therefore a single engine. This is not an accident of path handling:
@@ -231,6 +233,19 @@ impl std::fmt::Display for WorkspaceLeaseError {
 
 impl std::error::Error for WorkspaceLeaseError {}
 
+static HELD_ROOTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn held_roots() -> MutexGuard<'static, Vec<PathBuf>> {
+    HELD_ROOTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The projects that this process serves: the roots of the leases it holds.
+pub fn held_workspace_roots() -> Vec<PathBuf> {
+    held_roots().clone()
+}
+
 pub struct WorkspaceLease {
     root: PathBuf,
     path: PathBuf,
@@ -254,6 +269,11 @@ impl WorkspaceLease {
 
 impl Drop for WorkspaceLease {
     fn drop(&mut self) {
+        let mut held = held_roots();
+        if let Some(index) = held.iter().position(|root| *root == self.root) {
+            held.swap_remove(index);
+        }
+        drop(held);
         #[cfg(unix)]
         if let Err(error) = self._file.unlock() {
             tracing::warn!(
@@ -338,6 +358,7 @@ fn try_acquire_workspace_lease_in(
         });
     }
     std::mem::forget(guard);
+    held_roots().push(root.to_path_buf());
     Ok(WorkspaceLease {
         root: root.to_path_buf(),
         path,
@@ -535,6 +556,36 @@ mod tests {
         drop(lease);
         assert!(info_path.exists());
         assert!(probe_workspace_lease_in(locks_dir.path(), root.path()).is_none());
+    }
+
+    #[tokio::test]
+    async fn the_engine_of_an_opened_worktree_serves_it_and_not_the_main_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dunce::canonicalize(dir.path()).unwrap();
+        let (source, tree, cache) = (top.join("repo"), top.join("robin"), top.join("cache"));
+        std::fs::create_dir(&source).unwrap();
+        for args in [
+            &["init"][..],
+            &["config", "user.name", "Test"],
+            &["config", "user.email", "test@example.com"],
+            &["commit", "--allow-empty", "-m", "initial"],
+            &["worktree", "add", tree.to_str().unwrap()],
+        ] {
+            crate::worktrees::git::run_git(&source, args).unwrap();
+        }
+        let service =
+            crate::worktrees::service::WorktreeService::new(cache.clone(), source).unwrap();
+        service.adopt_worktree(&tree).await.unwrap();
+        let roots = [tree.clone()];
+        assert_eq!(normalize_workspace_roots(&cache, &roots), roots);
+
+        let mapped = || crate::files_correction::registered_worktree_path_mappings(&cache).len();
+        assert_eq!(mapped(), 1);
+        let locks = top.join("locks");
+        let lease = try_acquire_workspace_lease_in(&locks, &tree, &test_info()).unwrap();
+        assert_eq!(mapped(), 0);
+        drop(lease);
+        assert_eq!(mapped(), 1);
     }
 
     #[test]

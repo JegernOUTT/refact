@@ -113,15 +113,8 @@ async fn execute_automation(
     };
     // Reuse the App project's caller/privacy accessor, never process-global active root.
     let project = crate::apps::runtime(&app, &caller).await?;
-    if let Some(scope) = scope {
-        if tokio::fs::canonicalize(scope.effective_root())
-            .await
-            .map_err(|e| e.to_string())?
-            != project.root
-        {
-            return Err("automation checkout scope mismatch".into());
-        }
-    }
+    let folder = scope.as_ref().map(|scope| scope.effective_root());
+    crate::scheduler::automation_approval::check_chat_folder(folder, &project.root).await?;
     crate::apps::preflight_tool_records(&app, &caller).await?;
     crate::privacy::load_privacy_if_needed(app.gcx.clone()).await;
     let caller_scope = crate::coordination::scope::model_caller(&app, &chat_id, &model)

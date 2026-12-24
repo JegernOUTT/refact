@@ -15,6 +15,7 @@ use refact_core::active_context::{
     active_context, make_reconstruction_report, rebuild_context, requires_explicit_rebuild,
     ActiveContext, MessageOrigin, ReconstructionMetadata,
 };
+use refact_core::chat_types::REBUILT_SUMMARY_EXTRA_KEY;
 use refact_chat_api::role_projection::{fold_role_messages, ProjectedRole, ProjectionLimits};
 
 #[derive(Clone, Debug)]
@@ -627,7 +628,7 @@ fn migration_continuation(messages: &[ChatMessage]) -> Vec<ChatMessage> {
             && tool_ids.contains(message.tool_call_id.as_str());
         let pending_turn = super::generation::is_prompt_turn_message(message)
             && !message.extra.contains_key("legacy_summary_context")
-            && !message.extra.contains_key("reconstruction_summary");
+            && !message.extra.contains_key(REBUILT_SUMMARY_EXTRA_KEY);
         let attached_context = matches!(message.role.as_str(), "context_file" | "plain_text")
             && (message.tool_call_id.is_empty()
                 || message.tool_call_id == "manual_memory_enrichment")
@@ -1467,7 +1468,8 @@ async fn rebuild_session_reserved(
         let intent = super::generation::tool_catalog_intent_for_thread(&app, &thread).await;
         let catalog = app
             .tool_registry
-            .acquire_tool_catalog_in_scope(
+            .acquire_chat_tool_catalog(
+                &thread.id,
                 &thread.mode,
                 Some(&record.base.id),
                 execution_scope.as_deref(),

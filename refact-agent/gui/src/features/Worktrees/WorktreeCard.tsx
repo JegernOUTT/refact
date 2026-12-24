@@ -60,6 +60,12 @@ export function WorktreeCard({
     : worktree?.root ?? "Main workspace";
   const path = worktree?.root ?? mainPath;
   const managed = worktree?.kind === "task_agent";
+  const adopted = worktree?.kind === "adopted";
+  const owner = managed
+    ? "Managed by task lifecycle"
+    : adopted
+      ? "Not created by Refact"
+      : null;
   const suffix = selected ? "" : ` ${label}`;
   const mergeLabel =
     inspection?.branch_merged === true
@@ -73,7 +79,7 @@ export function WorktreeCard({
       label: `Merge worktree${suffix}`,
       icon: GitMerge,
       onClick: onMerge,
-      disabled: managed || managementDisabled,
+      disabled: owner !== null || managementDisabled,
     },
     {
       label: selected ? "Copy workspace path" : `Copy workspace path ${label}`,
@@ -94,7 +100,7 @@ export function WorktreeCard({
       label: `Delete or discard worktree${suffix}`,
       icon: Trash2,
       onClick: onDelete,
-      disabled: managed || managementDisabled,
+      disabled: owner !== null || managementDisabled,
       danger: true,
     },
   ];
@@ -143,6 +149,7 @@ export function WorktreeCard({
                 : "refs"}
             </span>
             {managed && <span>Task-managed</span>}
+            {adopted && <span>{owner}</span>}
             {unavailable && <span>Attached · not in this list</span>}
           </>
         ) : (
@@ -159,11 +166,7 @@ export function WorktreeCard({
           .map((action) => (
             <KitTooltip
               key={action.label}
-              label={
-                action.disabled && managed
-                  ? "Managed by task lifecycle"
-                  : action.label
-              }
+              label={action.disabled && owner ? owner : action.label}
             >
               <IconButton
                 className={styles.action}

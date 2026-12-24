@@ -15,10 +15,10 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::{mpsc, Mutex, Notify};
 use tokio::task::JoinHandle;
 
-use crate::env::{apply_pty_child_env, apply_tokio_child_env};
+use crate::env::{apply_pty_child_env, apply_tokio_child_env, lent_child_env};
 use crate::registry::{ExecProcessCommand, ExecProcessRuntime};
 use crate::types::{
-    ExecMode, ExecOutputStream, ExecProcessId, ExecProcessMeta, ExecProcessSnapshot,
+    ExecLentEnv, ExecMode, ExecOutputStream, ExecProcessId, ExecProcessMeta, ExecProcessSnapshot,
     ExecReadinessProbe, ExecSpawnRequest, ExecStatus,
 };
 use crate::ExecRegistry;
@@ -33,6 +33,10 @@ const EXIT_PUMP_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(test)]
 const EXIT_PUMP_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const ABORT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// Of the polls for an abort, every so many also look for the folder of the process.
+const FOLDER_POLL: u32 = 4;
+/// Something may take the folder away for a moment, and bring it back.
+const FOLDER_GONE_AFTER: Duration = Duration::from_secs(2);
 const READINESS_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const READINESS_PORT_CONNECT_TIMEOUT: Duration = Duration::from_millis(100);
 
@@ -245,6 +249,7 @@ fn shell_command(request: &ExecSpawnRequest) -> Result<tokio::process::Command, 
         command.current_dir(cwd);
     }
     apply_tokio_child_env(&mut command, &request.env_policy, &request.env);
+    command.envs(lent_child_env(request));
     Ok(command)
 }
 
@@ -256,6 +261,9 @@ fn pty_command(request: &ExecSpawnRequest) -> Result<CommandBuilder, String> {
         command.cwd(cwd.as_os_str());
     }
     apply_pty_child_env(&mut command, &request.env_policy, &request.env);
+    for (name, value) in lent_child_env(request) {
+        command.env(name, value);
+    }
     Ok(command)
 }
 
@@ -331,17 +339,34 @@ fn incomplete_utf8_suffix_len(bytes: &[u8]) -> usize {
     0
 }
 
+/// A shorter value is no credential, and without it the output could become unreadable.
+const MIN_HIDDEN_BYTES: usize = 8;
+
 #[derive(Default)]
 struct Utf8ChunkDecoder {
     pending: Vec<u8>,
+    /// Values that the output must not show, the longest first.
+    hidden: Vec<String>,
 }
 
 impl Utf8ChunkDecoder {
+    fn hiding(lent: &ExecLentEnv) -> Self {
+        let mut hidden: Vec<_> = lent.vars.values().cloned().collect();
+        hidden.retain(|value| value.len() >= MIN_HIDDEN_BYTES);
+        hidden.sort_by_key(|value| std::cmp::Reverse(value.len()));
+        Self {
+            pending: Vec::new(),
+            hidden,
+        }
+    }
+
     fn decode(&mut self, bytes: &[u8]) -> String {
         let mut data = std::mem::take(&mut self.pending);
         data.extend_from_slice(bytes);
+        let (mut data, held) = self.hide(data, false);
         let split = data.len() - incomplete_utf8_suffix_len(&data);
         self.pending = data.split_off(split);
+        self.pending.extend(held);
         String::from_utf8_lossy(&data).into_owned()
     }
 
@@ -350,7 +375,36 @@ impl Utf8ChunkDecoder {
             return None;
         }
         let pending = std::mem::take(&mut self.pending);
+        let (pending, _) = self.hide(pending, true);
         Some(String::from_utf8_lossy(&pending).into_owned())
+    }
+
+    /// Puts `***` in place of the hidden values. Before the end, the last bytes may be the start of
+    /// one: they come back separately.
+    fn hide(&self, data: Vec<u8>, is_end: bool) -> (Vec<u8>, Vec<u8>) {
+        if self.hidden.is_empty() {
+            return (data, Vec::new());
+        }
+        let mut shown = Vec::with_capacity(data.len());
+        let mut rest = &data[..];
+        while !rest.is_empty() {
+            let mut hidden = self.hidden.iter().map(String::as_bytes);
+            let found = hidden
+                .find(|value| rest.starts_with(value) || (!is_end && value.starts_with(rest)));
+            let taken = match found {
+                Some(value) if value.len() > rest.len() => break,
+                Some(value) => {
+                    shown.extend_from_slice(b"***");
+                    value.len()
+                }
+                None => {
+                    shown.push(rest[0]);
+                    1
+                }
+            };
+            rest = &rest[taken..];
+        }
+        (shown, rest.to_vec())
     }
 }
 
@@ -359,11 +413,11 @@ fn pump_output(
     process_id: crate::types::ExecProcessId,
     stream: ExecOutputStream,
     mut pipe: impl AsyncRead + Unpin + Send + 'static,
+    mut decoder: Utf8ChunkDecoder,
     progress_tx: Option<mpsc::UnboundedSender<crate::types::ExecOutputChunk>>,
 ) -> AbortOnDropTask {
     AbortOnDropTask(tokio::spawn(async move {
         let mut buffer = [0; PIPE_READ_BYTES];
-        let mut decoder = Utf8ChunkDecoder::default();
         loop {
             let (text, eof) = match pipe.read(&mut buffer).await {
                 Ok(0) => (decoder.finish().unwrap_or_default(), true),
@@ -405,10 +459,10 @@ fn drain_reader_into_registry(
     process_id: crate::types::ExecProcessId,
     stream: ExecOutputStream,
     mut reader: Box<dyn Read + Send>,
+    mut decoder: Utf8ChunkDecoder,
     progress_tx: Option<mpsc::UnboundedSender<crate::types::ExecOutputChunk>>,
 ) {
     let mut buffer = [0; PIPE_READ_BYTES];
-    let mut decoder = Utf8ChunkDecoder::default();
     let mut append_failed = false;
     let mut append_raw = |raw_text: String| {
         if raw_text.is_empty() {
@@ -480,6 +534,7 @@ fn pump_pty_output(
     process_id: crate::types::ExecProcessId,
     stream: ExecOutputStream,
     reader: Box<dyn Read + Send>,
+    decoder: Utf8ChunkDecoder,
     progress_tx: Option<mpsc::UnboundedSender<crate::types::ExecOutputChunk>>,
 ) -> AbortOnDropTask {
     let runtime = tokio::runtime::Handle::current();
@@ -489,7 +544,15 @@ fn pump_pty_output(
     let spawned = std::thread::Builder::new()
         .name("refact-pty-pump".to_string())
         .spawn(move || {
-            drain_reader_into_registry(runtime, registry, process_id, stream, reader, progress_tx);
+            drain_reader_into_registry(
+                runtime,
+                registry,
+                process_id,
+                stream,
+                reader,
+                decoder,
+                progress_tx,
+            );
             let _ = finished_tx.send(());
         });
     match spawned {
@@ -740,6 +803,54 @@ fn next_owner_warning_interval(interval: Duration) -> Duration {
     (interval * 2).min(MAX_OWNER_WARNING_INTERVAL)
 }
 
+/// The folder with which a process ends.
+struct BoundFolder {
+    path: std::path::PathBuf,
+    /// Another one at the same path has another number, at least while a process is in this one.
+    number: Option<u64>,
+    missing_since: Option<tokio::time::Instant>,
+}
+
+#[cfg(unix)]
+fn folder_number(folder: &std::fs::Metadata) -> u64 {
+    std::os::unix::fs::MetadataExt::ino(folder)
+}
+
+/// On Windows nobody can remove the folder in which a process runs.
+#[cfg(not(unix))]
+fn folder_number(_: &std::fs::Metadata) -> u64 {
+    0
+}
+
+impl BoundFolder {
+    fn new(path: std::path::PathBuf) -> Self {
+        Self {
+            path,
+            number: None,
+            missing_since: None,
+        }
+    }
+
+    async fn is_gone(&mut self) -> bool {
+        let is_there = match tokio::fs::symlink_metadata(&self.path).await {
+            Ok(found) => {
+                let number = folder_number(&found);
+                *self.number.get_or_insert(number) == number
+            }
+            // A folder that cannot be examined at the moment is not gone.
+            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        };
+        if is_there {
+            self.missing_since = None;
+            return false;
+        }
+        let since = self
+            .missing_since
+            .get_or_insert_with(tokio::time::Instant::now);
+        since.elapsed() >= FOLDER_GONE_AFTER
+    }
+}
+
 async fn monitor_process(
     registry: ExecRegistry,
     process_id: ExecProcessId,
@@ -749,14 +860,16 @@ async fn monitor_process(
     timeout: Option<Duration>,
     output_drain_timeout: Option<Duration>,
     abort_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    bound_to: Option<std::path::PathBuf>,
     startup_replies: Option<crate::pty::PtyTeardown>,
     mut stdout_task: AbortOnDropTask,
     mut stderr_task: AbortOnDropTask,
 ) {
     let mut quiescent = true;
+    let mut bound_to = bound_to.map(BoundFolder::new);
     let (terminal_status, finish_response) = loop {
         let abort_wait = async {
-            loop {
+            for poll in 1u32.. {
                 tokio::time::sleep(ABORT_POLL_INTERVAL).await;
                 #[cfg(any(test, feature = "test-support"))]
                 if timeout.is_some() {
@@ -770,6 +883,12 @@ async fn monitor_process(
                     .unwrap_or(false)
                 {
                     break;
+                }
+                let folder = bound_to.as_mut().filter(|_| poll % FOLDER_POLL == 0);
+                if let Some(folder) = folder {
+                    if folder.is_gone().await {
+                        break;
+                    }
                 }
             }
         };
@@ -1101,6 +1220,7 @@ impl ExecRegistry {
             process_id.clone(),
             ExecOutputStream::Stdout,
             stdout,
+            Utf8ChunkDecoder::hiding(&request.lent_env),
             request.output_progress_tx.clone(),
         );
         let stderr_task = pump_output(
@@ -1108,6 +1228,7 @@ impl ExecRegistry {
             process_id.clone(),
             ExecOutputStream::Stderr,
             stderr,
+            Utf8ChunkDecoder::hiding(&request.lent_env),
             request.output_progress_tx.clone(),
         );
         let snapshot = self.mark_started(&process_id).await?;
@@ -1132,6 +1253,7 @@ impl ExecRegistry {
             request.timeout,
             request.output_drain_timeout,
             request.abort_flag.clone(),
+            request.bound_to.clone(),
             None,
             stdout_task,
             stderr_task,
@@ -1223,6 +1345,7 @@ impl ExecRegistry {
             process_id.clone(),
             ExecOutputStream::Combined,
             output,
+            Utf8ChunkDecoder::hiding(&request.lent_env),
             request.output_progress_tx.clone(),
         );
         let stderr_task = AbortOnDropTask(tokio::spawn(async {}));
@@ -1248,6 +1371,7 @@ impl ExecRegistry {
             request.timeout,
             request.output_drain_timeout,
             request.abort_flag.clone(),
+            request.bound_to.clone(),
             startup_replies,
             stdout_task,
             stderr_task,
@@ -2142,6 +2266,7 @@ pub(crate) mod tests {
             id.clone(),
             ExecOutputStream::Stderr,
             std::io::Cursor::new(input.clone().into_bytes()),
+            Utf8ChunkDecoder::default(),
             None,
         );
         (&mut task.0).await.unwrap();
@@ -2171,6 +2296,85 @@ pub(crate) mod tests {
         let text = decoder.decode(&[b'a', 0xFF, b'b']);
         assert_eq!(text, "a\u{FFFD}b");
         assert!(decoder.finish().is_none());
+    }
+
+    fn lent(vars: &[(&str, &str)]) -> ExecLentEnv {
+        ExecLentEnv {
+            vars: vars
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect(),
+            path: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn output_hides_lent_values_wherever_it_is_cut() {
+        let lent = lent(&[
+            ("TOKEN", "tötöken-1"),
+            ("LONGER", "tötöken-1-and-more"),
+            ("SHORT", "1234567"),
+        ]);
+        let input = "λ=tötöken-1 tötötöken-1-and-more tötöken-1-and 1234567 tötök";
+        let expected = "λ=*** tö*** ***-and 1234567 tötök";
+        let input = input.as_bytes();
+        for first in 0..=input.len() {
+            for second in first..=input.len() {
+                let mut decoder = Utf8ChunkDecoder::hiding(&lent);
+                let mut shown = decoder.decode(&input[..first]);
+                shown += &decoder.decode(&input[first..second]);
+                shown += &decoder.decode(&input[second..]);
+                shown += &decoder.finish().unwrap_or_default();
+                assert_eq!(shown, expected, "cut at {first} and {second}");
+            }
+        }
+        let mut decoder = Utf8ChunkDecoder::hiding(&lent);
+        assert_eq!(decoder.decode(b"no reason to wait>"), "no reason to wait>");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_lent_environment_comes_first_and_is_shown_nowhere() {
+        use crate::types::ExecEnvPolicy;
+        let parent = std::env::var("PATH").unwrap();
+        let scrubbed = ExecEnvPolicy::Scrubbed {
+            passthrough: Vec::new(),
+        };
+        for (policy, path, expected) in [
+            (scrubbed, None, parent.as_str()),
+            (ExecEnvPolicy::Exact, Some("/bin:/usr/bin"), "/bin:/usr/bin"),
+            (
+                ExecEnvPolicy::Inherit,
+                Some("/bin:/usr/bin"),
+                "/bin:/usr/bin",
+            ),
+        ] {
+            for tty in [false, true] {
+                let print = r#"echo "$TOKEN ${#TOKEN} $OWN PATH=$PATH.""#;
+                let mut request = ExecSpawnRequest::foreground(print)
+                    .with_tty(tty)
+                    .with_env_policy(policy.clone())
+                    .with_env("TOKEN", "own-token")
+                    .with_env("OWN", "own");
+                if let Some(path) = path {
+                    request = request.with_env("PATH", path);
+                }
+                request.lent_env = lent(&[("TOKEN", "canary-token")]);
+                request.lent_env.path = vec!["/lent/one".into(), "/lent/two".into()];
+                let request_text = format!("{request:?}");
+                assert!(!request_text.contains("canary"), "{request_text}");
+                assert!(
+                    request_text.contains(r#"vars: ["TOKEN"]"#),
+                    "{request_text}"
+                );
+                let output = spawn_and_read_all(request).await;
+                let expected = format!("*** 12 own PATH=/lent/one:/lent/two:{expected}.");
+                assert!(
+                    output.contains(&expected),
+                    "{policy:?}, tty {tty}: {output}"
+                );
+            }
+        }
     }
 
     #[cfg(unix)]
@@ -2247,6 +2451,7 @@ pub(crate) mod tests {
             process_id.clone(),
             ExecOutputStream::Combined,
             pty_handle.reader,
+            Utf8ChunkDecoder::default(),
             None,
         );
         let stderr_task = AbortOnDropTask(tokio::spawn(async {}));
@@ -2258,6 +2463,7 @@ pub(crate) mod tests {
             child.clone(),
             control_rx,
             monitor_tx,
+            None,
             None,
             None,
             None,
@@ -2362,6 +2568,7 @@ pub(crate) mod tests {
             process_id.clone(),
             ExecOutputStream::Combined,
             Box::new(output),
+            Utf8ChunkDecoder::default(),
             None,
         );
         let stderr_task = AbortOnDropTask(tokio::spawn(async {}));
@@ -2375,6 +2582,7 @@ pub(crate) mod tests {
                 child.clone(),
                 control_rx,
                 monitor_tx,
+                None,
                 None,
                 None,
                 None,
@@ -2704,6 +2912,7 @@ pub(crate) mod tests {
                             id.clone(),
                             ExecOutputStream::Combined,
                             Box::new(Reader(Some(release_rx))),
+                            Utf8ChunkDecoder::default(),
                             None,
                         )
                     } else {
@@ -2725,6 +2934,7 @@ pub(crate) mod tests {
                             child,
                             control_rx,
                             monitor_tx,
+                            None,
                             None,
                             None,
                             None,
@@ -2972,6 +3182,7 @@ pub(crate) mod tests {
                 Arc::new(Mutex::new(RuntimeChild::Tokio(child))),
                 control_rx,
                 control_tx.downgrade(),
+                None,
                 None,
                 None,
                 None,
@@ -3431,6 +3642,67 @@ pub(crate) mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(terminal.status, ExecStatus::Killed);
+    }
+
+    fn bound_to(folder: &std::path::Path) -> ExecSpawnRequest {
+        std::fs::create_dir(folder).unwrap();
+        let command = if cfg!(windows) {
+            "Start-Sleep 30"
+        } else {
+            "sleep 30"
+        };
+        ExecSpawnRequest::background(shell_script(command)).bound_to(folder)
+    }
+
+    async fn start(registry: &ExecRegistry, request: ExecSpawnRequest) -> ExecProcessId {
+        let started = registry.spawn(request).await.unwrap();
+        looks(2).await;
+        started.snapshot.meta.process_id
+    }
+
+    /// Waits until the monitor has looked for the folder so often.
+    async fn looks(number: u32) {
+        tokio::time::sleep(ABORT_POLL_INTERVAL * FOLDER_POLL * number).await;
+    }
+
+    async fn assert_ends(registry: &ExecRegistry, id: &ExecProcessId) {
+        let ended = tokio::time::timeout(Duration::from_secs(10), registry.wait(id)).await;
+        let ended = ended.expect("the command goes on without its folder");
+        assert_eq!(ended.unwrap().status, ExecStatus::Killed);
+    }
+
+    #[tokio::test]
+    async fn a_command_ends_with_the_folder_it_is_bound_to() {
+        let registry = ExecRegistry::new();
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("worktree");
+        let id = start(&registry, bound_to(&folder)).await;
+
+        let elsewhere = dir.path().join("elsewhere");
+        for _ in 0..2 {
+            std::fs::rename(&folder, &elsewhere).unwrap();
+            looks(3).await;
+            std::fs::rename(&elsewhere, &folder).unwrap();
+            looks(3).await;
+        }
+        assert_eq!(registry.get(&id).await.unwrap().status, ExecStatus::Running);
+
+        std::fs::remove_dir(&folder).unwrap();
+        assert_ends(&registry, &id).await;
+        assert!(!folder.exists());
+    }
+
+    /// Commands like `mkdir -p` make it again.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn another_folder_at_the_same_path_does_not_keep_a_command() {
+        let registry = ExecRegistry::new();
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("worktree");
+        let id = start(&registry, bound_to(&folder).with_cwd(&folder)).await;
+        std::fs::remove_dir(&folder).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        assert_ends(&registry, &id).await;
     }
 
     #[tokio::test]

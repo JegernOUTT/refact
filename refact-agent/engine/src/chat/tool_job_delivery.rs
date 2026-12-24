@@ -4966,6 +4966,58 @@ pub(crate) mod tests {
         app.runtime.tool_jobs.shutdown().await;
     }
 
+    /// A delete ends the chat's jobs, and their last words would wake the chat. If it stays after
+    /// all, it hears them then.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_delete_holds_back_the_results_for_its_chat() {
+        use super::super::types::ChatSession;
+        let (deleted, other) = ("result-during-delete", "result-next-to-delete");
+        let (_temp, app, chat) = fresh_call_fixture(deleted).await;
+        let beside = {
+            let chat = chat.lock().await;
+            let mut beside = ChatSession::new(other.into());
+            beside.thread.mode = chat.thread.mode.clone();
+            beside.thread.model = chat.thread.model.clone();
+            beside.work_project_root = chat.work_project_root.clone();
+            Arc::new(tokio::sync::Mutex::new(beside))
+        };
+        let sessions = &app.chat.sessions;
+        sessions.write().await.insert(other.into(), beside.clone());
+        let held = super::super::session_runtime::reserve_for_delete(sessions, deleted).unwrap();
+        let runtime = app.runtime.tool_jobs.clone();
+        let mut jobs = Vec::new();
+        for (id, session) in [(deleted, &chat), (other, &beside)] {
+            let job = |_| async { (JobStatus::Succeeded, tool_output("the end")) };
+            let binding = cat_binding(id, "call-1");
+            let receipt = runtime.submit_background(binding, job).await.unwrap();
+            let mut live = session.lock().await;
+            live.queue_processor_running
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            add_call_and_receipt(&mut live, &receipt);
+            jobs.push(receipt.job_id);
+        }
+        ensure_bridge(&app);
+        wait_for_ack(&app, other, &jobs[1]).await;
+        assert_eq!(
+            landed_text(&*beside.lock().await, &jobs[1]),
+            ["event: the end"]
+        );
+        {
+            let chat = chat.lock().await;
+            assert!(landed_text(&chat, &jobs[0]).is_empty());
+            assert!(chat.pending_deliveries.is_empty());
+            assert!(chat.delivery_wake_sources.is_empty());
+        }
+
+        drop(held);
+        wait_for_ack(&app, deleted, &jobs[0]).await;
+        let chat = chat.lock().await;
+        assert_eq!(landed_text(&chat, &jobs[0]), ["event: the end"]);
+        assert!(chat.delivery_wake_sources.contains("external"));
+        drop(chat);
+        runtime.shutdown().await;
+    }
+
     fn not_kept_notices(session: &super::super::types::ChatSession, job_id: &str) -> usize {
         session
             .messages
@@ -7222,6 +7274,7 @@ impl CatalogRevision {
         let intent = super::generation::tool_catalog_intent_for_thread(app, thread).await;
         let descriptor = super::handlers::instant_settings::with_cache_only_caps(
             app.tool_registry.current_tool_descriptor_in_scope(
+                &thread.id,
                 &thread.mode,
                 Some(model),
                 intent,
@@ -7742,6 +7795,11 @@ async fn run_bridge_work(
     chat: String,
     work: BridgeWork,
 ) -> (String, Vec<(String, Reconcile)>, bool) {
+    // A delete ends the chat's jobs. What they still say would wake the chat, and so keep it.
+    tokio::select! {
+        _ = super::session_runtime::delete_is_over(&app.chat.sessions, &chat) => {},
+        _ = app.gcx.shutdown.cancelled() => {},
+    }
     let (outcomes, complete) = match &work {
         BridgeWork::Terminal {
             job_id,

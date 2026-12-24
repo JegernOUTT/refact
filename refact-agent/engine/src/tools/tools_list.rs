@@ -8,7 +8,7 @@ use crate::custom_error::YamlError;
 use crate::global_context::{try_load_caps_quickly_if_not_present, GlobalContext};
 #[cfg(test)]
 use crate::wiring::integrations::integr_abstract::IntegrationTrait;
-use crate::wiring::integrations::load_integrations;
+use crate::wiring::integrations::{is_chat_mcp_tool, load_integrations};
 use crate::yaml_configs::customization_registry::should_expose_subagent_as_config_tool;
 
 use super::tool_config_subagent::ToolConfigSubagent;
@@ -27,6 +27,9 @@ pub struct ToolGating {
 /// - `mcp_call`        — execute any MCP tool by name + args JSON
 ///
 /// The tool list is FIXED for the entire session (cache-safe).
+///
+/// Tools an editor lent to the chat neither count nor go behind the proxies: `mcp_call` runs
+/// without asking.
 const MCP_LAZY_THRESHOLD: usize = 15;
 
 pub use crate::wiring::integrations::LoadedIntegrations;
@@ -152,10 +155,13 @@ pub struct ToolsForMode {
 
 fn is_integration_mcp_tool(t: &Box<dyn Tool + Send>) -> bool {
     let d = t.tool_description();
-    d.name.starts_with("mcp") && matches!(d.source.source_type, ToolSourceType::Integration)
+    is_mcp_tool(&d) && !is_chat_mcp_tool(&d.source)
 }
 
-pub fn apply_mcp_lazy_filter(mut tools: Vec<Box<dyn Tool + Send>>) -> ToolsForMode {
+pub fn apply_mcp_lazy_filter(
+    mut tools: Vec<Box<dyn Tool + Send>>,
+    chat_mcp: Option<&refact_runtime_api::ChatMcpRef>,
+) -> ToolsForMode {
     // Host-only names and qualified skill IDs are not native tools (including aliases).
     tools.retain(|tool| {
         !crate::python_tool::skill_tools::is_skill_only_name(&tool.tool_description().name)
@@ -173,7 +179,17 @@ pub fn apply_mcp_lazy_filter(mut tools: Vec<Box<dyn Tool + Send>>) -> ToolsForMo
 
     if mcp_lazy_mode {
         tools.retain(|t| !is_integration_mcp_tool(t));
-        tools.push(Box::new(crate::tools::tool_mcp_search::ToolMcpSearch {}));
+        let lent = chat_mcp.map(|chat| crate::tools::tool_mcp_search::LentTools {
+            chat: chat.clone(),
+            tools: tools
+                .iter()
+                .map(|tool| tool.tool_description())
+                .filter(|desc| is_chat_mcp_tool(&desc.source))
+                .collect(),
+        });
+        tools.push(Box::new(crate::tools::tool_mcp_search::ToolMcpSearch {
+            lent,
+        }));
         tools.push(Box::new(crate::tools::tool_mcp_call::ToolMcpCall {}));
     }
 
@@ -219,6 +235,27 @@ pub fn mcp_tool_allowed(
     let server =
         crate::wiring::integrations::config::server_name_from_config_path(&desc.source.config_path);
     policy.tool_access.mcp_allowed(provider, &server)
+}
+
+/// What the mode's confirmation rules say about a tool. `*: auto`, which several shipped modes end
+/// with, is not the user's consent to the tools an editor lent to the chat; a rule that names them is.
+pub fn mode_confirm_action(
+    rules: &[crate::yaml_configs::customization_types::ToolConfirmRule],
+    name: &str,
+    config_path: Option<&str>,
+) -> Option<String> {
+    use crate::yaml_configs::customization_registry::match_tool_confirm_action;
+    let action = match_tool_confirm_action(rules, name);
+    if action.as_deref() == Some("auto")
+        && config_path.is_some_and(crate::wiring::integrations::is_chat_mcp_path)
+    {
+        let naming = rules
+            .iter()
+            .take_while(|rule| rule.match_pattern != "*")
+            .count();
+        return match_tool_confirm_action(&rules[..naming], name);
+    }
+    action
 }
 
 pub async fn mcp_config_allowed_for_model(
@@ -1378,6 +1415,87 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn lent_tools_stay_direct_and_keep_asking() {
+        use crate::wiring::integrations::chat_mcp_config_path;
+        let mcp_tool = |name: String, config_path: String| -> Box<dyn Tool + Send> {
+            Box::new(TestTool(ToolDesc {
+                name,
+                description: String::new(),
+                input_schema: serde_json::json!({"type": "object"}),
+                output_schema: None,
+                annotations: None,
+                experimental: false,
+                allow_parallel: false,
+                display_name: String::new(),
+                source: crate::tools::tools_description::ToolSource {
+                    source_type: ToolSourceType::Integration,
+                    config_path,
+                },
+            }))
+        };
+        let lent_path = chat_mcp_config_path("lease", "idea");
+        let tools = |configured: usize| -> Vec<Box<dyn Tool + Send>> {
+            (0..configured)
+                .map(|n| mcp_tool(format!("mcp_docs_{n}"), "/config/mcp_docs.yaml".into()))
+                .chain((0..20).map(|n| mcp_tool(format!("mcp_ide_idea_{n}"), lent_path.clone())))
+                .collect()
+        };
+        let chat = refact_runtime_api::ChatMcpRef {
+            chat_id: "chat".into(),
+            revision: 1,
+            has_skills: false,
+        };
+        for (configured, lazy) in [(MCP_LAZY_THRESHOLD, false), (MCP_LAZY_THRESHOLD + 1, true)] {
+            let filtered = apply_mcp_lazy_filter(tools(configured), Some(&chat));
+            assert_eq!(filtered.mcp_lazy_mode, lazy);
+            assert_eq!(filtered.mcp_total_count, configured);
+            assert!(!filtered
+                .mcp_tool_index
+                .iter()
+                .any(|(name, _)| name.starts_with("mcp_ide_")));
+            let direct = filtered
+                .tools
+                .iter()
+                .filter(|tool| is_chat_mcp_tool(&tool.tool_description().source))
+                .count();
+            assert_eq!(direct, 20);
+        }
+
+        assert!(!crate::chat::tools::approval_free_mcp(Some(&lent_path)));
+        let decide = |rules: &[(&str, &str)], path: &str| {
+            let rules: Vec<_> = rules
+                .iter()
+                .map(|(pattern, action)| {
+                    crate::yaml_configs::customization_types::ToolConfirmRule {
+                        match_pattern: pattern.to_string(),
+                        action: action.to_string(),
+                    }
+                })
+                .collect();
+            mode_confirm_action(&rules, "mcp_ide_idea_0", Some(path))
+        };
+        let configured_path = "/config/mcp_docs.yaml";
+        for (rules, path, action) in [
+            (&[("*", "auto")][..], &*lent_path, None),
+            (&[("*", "auto")], configured_path, Some("auto")),
+            (&[("*", "deny")], &lent_path, Some("deny")),
+            (&[("*", "ask")], &lent_path, Some("ask")),
+            (
+                &[("mcp_ide_idea_*", "auto"), ("*", "auto")],
+                &lent_path,
+                Some("auto"),
+            ),
+            (
+                &[("*", "auto"), ("mcp_ide_idea_*", "auto")],
+                &lent_path,
+                None,
+            ),
+        ] {
+            assert_eq!(decide(rules, path).as_deref(), action, "{rules:?} {path}");
+        }
+    }
+
     #[tokio::test]
     async fn mcp_public_search_and_proxy_enforce_concrete_child_targets() {
         use crate::subchat::ToolsPolicy;
@@ -1415,7 +1533,9 @@ pub(crate) mod tests {
         ));
         context.lock().await.child_tool_ceiling =
             Some(ToolsPolicy::Only(vec!["mcp_fixture_read".into()]));
-        let mut search = crate::tools::tool_mcp_search::ToolMcpSearch {};
+        let mut search = crate::tools::tool_mcp_search::ToolMcpSearch {
+            lent: None,
+        };
         let result = search
             .tool_execute(
                 context.clone(),
@@ -2098,12 +2218,38 @@ pub(crate) async fn chat_execution_catalog_with_intent(
                 policy: Vec::new(),
                 aliases: refact_tool_api::build_registry_from_names(&Vec::<String>::new()),
                 mode_scope: None,
+                chat_mcp: None,
             })
         }
     }
 }
 
-/// The chat's catalog in `mode_scope`, the scope its own binding resolved to.
+/// `chat_execution_catalog_in_scope` for a turn of the chat itself: with the tools an editor lent
+/// to it.
+pub(crate) async fn chat_turn_catalog_in_scope(
+    app: &crate::app_state::AppState,
+    thread: &refact_chat_api::ThreadParams,
+    model: Option<&str>,
+    scope: Option<&str>,
+    intent: refact_runtime_api::ToolCatalogIntent,
+    mode_scope: &crate::yaml_configs::mode_scope::ModeScope,
+) -> Arc<refact_runtime_api::ToolCatalogSnapshot> {
+    let catalog = app
+        .tool_registry
+        .acquire_chat_tool_catalog(
+            &thread.id,
+            &thread.mode,
+            model,
+            scope,
+            intent,
+            Some(&mode_scope.to_catalog()),
+        )
+        .await;
+    filter_tool_catalog_for_chat(app, &thread.id, catalog).await
+}
+
+/// The chat's catalog in `mode_scope`, the scope its own binding resolved to. Subchats, previews
+/// and verifiers use it too, so it never contains the tools an editor lent to the chat.
 pub async fn chat_execution_catalog_in_scope(
     app: &crate::app_state::AppState,
     thread: &refact_chat_api::ThreadParams,
@@ -2740,6 +2886,19 @@ pub(crate) async fn get_tools_for_mode_in_scope(
     model_id: Option<&str>,
     intent: ToolCatalogIntent,
 ) -> Vec<Box<dyn Tool + Send>> {
+    get_chat_tools_for_mode_in_scope(gcx, scope, mode_id, model_id, intent, None).await
+}
+
+/// `get_tools_for_mode_in_scope` with the tools an editor lent to the chat, under the same mode,
+/// privacy and enablement rules as configured MCP tools.
+pub(crate) async fn get_chat_tools_for_mode_in_scope(
+    gcx: Arc<GlobalContext>,
+    scope: &crate::yaml_configs::mode_scope::ModeScope,
+    mode_id: &str,
+    model_id: Option<&str>,
+    intent: ToolCatalogIntent,
+    chat_mcp: Option<&refact_runtime_api::ChatMcpRef>,
+) -> Vec<Box<dyn Tool + Send>> {
     let user_facing = intent == ToolCatalogIntent::UserFacing;
     use crate::yaml_configs::customization_registry::map_legacy_mode_to_id;
     use crate::yaml_configs::mode_scope::committed_mode_config;
@@ -2791,6 +2950,14 @@ pub(crate) async fn get_tools_for_mode_in_scope(
     )
     .await;
 
+    if let Some(chat) = chat_mcp {
+        let lent = crate::wiring::integrations::chat_mcp_tools(&gcx, chat, &registered_tool_names);
+        described_tools.extend(
+            lent.into_iter()
+                .map(|tool| (ToolGroupCategory::MCP, tool.tool_description(), tool)),
+        );
+    }
+
     let mcp_access = match model_id {
         Some(mid) => {
             let span = perf_diagnostics::span(PerfComponent::ToolAccessPolicy, None, None);
@@ -2836,11 +3003,27 @@ pub(crate) async fn get_tools_for_mode_in_scope(
     // Mandatory Python does not grant optional tool groups to an empty Policy mode.
     let allow_optional_groups =
         intent != ToolCatalogIntent::Policy || !mode_config.tools.is_empty();
+    let allow_mcp = allow_optional_groups && mode_config.allow_mcp;
+    // The skills an editor lends explain the tools it lends, so they go together in every mode.
+    let has_lent_skills = allow_mcp && chat_mcp.is_some_and(|chat| chat.has_skills);
+    if has_lent_skills && !effective_tools.iter().any(|name| name == "activate_skill") {
+        for (_, desc, tool) in &mut described_tools {
+            if desc.name == "activate_skill"
+                && matches!(desc.source.source_type, ToolSourceType::Builtin)
+            {
+                *tool = Box::new(crate::tools::tool_activate_skill::ToolActivateSkill {
+                    config_path: desc.source.config_path.clone(),
+                    only_lent: true,
+                });
+                effective_tools.push(desc.name.clone());
+            }
+        }
+    }
     select_and_order_mode_tools(
         described_tools,
         &effective_tools,
         allow_optional_groups && mode_config.allow_integrations,
-        allow_optional_groups && mode_config.allow_mcp,
+        allow_mcp,
         allow_optional_groups && mode_config.allow_subagents,
         mcp_access
             .as_ref()

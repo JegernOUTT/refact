@@ -1,0 +1,7 @@
+<!-- Loaded only when JetBrains Air is installed and enabled. It tells us that Air is there;
+     Air's own classes are internal API and must not be used. -->
+<idea-plugin>
+    <extensions defaultExtensionNs="com.intellij">
+        <applicationService serviceImplementation="com.smallcloud.refactai.acp.AirPresence"/>
+    </extensions>
+</idea-plugin>

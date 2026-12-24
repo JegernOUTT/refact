@@ -2,6 +2,7 @@ pub mod activity_sessions;
 pub mod alias;
 pub mod app_context;
 pub mod app_workspace;
+pub mod archived;
 pub mod attachment_store;
 mod attachments;
 pub(crate) use image_files::supports_image_file_upload;
@@ -34,6 +35,7 @@ mod instant_enrichment;
 mod instant_progress;
 pub mod mail;
 pub mod native_decisions;
+pub(crate) mod prompt_run;
 pub use generation::{
     compute_code_mode_status, request_tool_availability_notice, tool_catalog_intent_for_thread,
     ProviderGovernance,
@@ -136,6 +138,7 @@ mod request_timing;
 pub(crate) mod retry_policy;
 pub(crate) mod send_events;
 mod session;
+mod unused;
 pub mod worktree_lifecycle;
 pub use session::goal_snapshot_from_messages;
 pub use session::NativeMutationGuard;
@@ -325,6 +328,7 @@ pub mod trajectory_archive;
 pub mod trajectory_index;
 pub mod trajectory_ops;
 pub mod trajectory_search;
+mod transcript_text;
 pub mod types;
 pub mod ui_history;
 pub mod verifier;

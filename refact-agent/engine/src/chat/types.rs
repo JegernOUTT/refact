@@ -364,6 +364,9 @@ pub struct ChatSession {
     pub(super) authors: Vec<refact_chat_api::ChatAuthor>,
     pub(super) persistence_source: Option<super::persistence::Source>,
     pub(super) persistence_binding: Option<(std::path::PathBuf, super::persistence::FilePin)>,
+    /// Somebody else deleted the chat, so this session was emptied. Says nothing any more once there
+    /// is another `persistence_binding`.
+    pub(super) deleted_elsewhere: bool,
     pub runtime: RuntimeState,
     pub(crate) planner_pause: Option<PlannerPause>,
     pub planner_pause_revision: u64,

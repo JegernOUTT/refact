@@ -14,6 +14,19 @@ export const STREAMING_SPECIAL_FENCE_LANGUAGES: ReadonlySet<string> = new Set([
   ...ARTIFACT_LANGUAGES,
 ]);
 
+/**
+ * Highlighted code without the background of its theme. Shiki does not escape quotes in the code, so
+ * an attribute is one only inside a tag.
+ */
+export function stripShikiBackground(html: string): string {
+  return html.replace(/<[^>]*>/g, (tag) =>
+    tag
+      .replace(/style="[^"]*background-color:[^;"]*;?/gi, 'style="')
+      .replace(/style="[^"]*background:[^;"]*;?/gi, 'style="')
+      .replace(/style="\s*"/g, ""),
+  );
+}
+
 export const MAX_IFRAME_HEIGHT = 800;
 export const DEFAULT_IFRAME_HEIGHT = 200;
 export const RESIZE_DEBOUNCE_MS = 50;

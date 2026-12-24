@@ -687,6 +687,7 @@ impl ExecutePython for ToolPython {
             });
             skill_tools.project_catalog(&mut effective.python);
             skill_tools.project_catalog(&mut catalog);
+            crate::ext::lent_skills::bind_short_names(&mut catalog, descriptions);
             // Bind exactly the namespace host calls discovery offers; dispatch checks them here.
             catalog
                 .helpers
@@ -722,7 +723,7 @@ impl ExecutePython for ToolPython {
         };
         let read_only = script_read_only(&write_policy);
         let (mut deny_write, mut deny_read) =
-            protected_paths(&app, &root, &workspace, policy).await;
+            protected_paths(&app, &root, scope.as_ref(), &workspace, policy).await;
         #[cfg(test)]
         crate::python_tool::workspace::pause_point(&root, "before_run_privacy").await;
         let privacy = crate::privacy::filename_filter::committed(&app.gcx)?;
@@ -1010,11 +1011,11 @@ impl ExecutePython for ToolPython {
         let mut result_text = String::new();
         let mut error = Value::Null;
         let mut images = std::collections::BTreeMap::new();
+        // Reads that count only if the model finds them in the output.
+        let mut for_model = Vec::new();
         let mut last_chrome = (0, None);
-        let mut captures = std::collections::BTreeMap::new();
-        let mut renames = std::collections::BTreeMap::new();
+        let mut changes = crate::python_tool::run_output::FileRecord::default();
         let mut reads = std::collections::BTreeSet::new();
-        let mut writes = std::collections::BTreeMap::new();
         let mut usable = true;
         let mut suspended: Option<Vec<u32>> = None;
         let mut detached = false;
@@ -1180,9 +1181,7 @@ impl ExecutePython for ToolPython {
                         .await
                         .map_err(|e| e.to_string())?;
                     for (_, observations) in reads {
-                        for read in observations {
-                            crate::file_activity::publish_read(&read);
-                        }
+                        for_model.extend(crate::file_activity::publish_script_reads(observations));
                     }
                 }
             }
@@ -1339,7 +1338,7 @@ impl ExecutePython for ToolPython {
                             }
                         }
                     } else {
-                        sync_helper(&discovery_catalog, &inventory, &function, &args, too_large.as_deref())
+                        sync_helper(&discovery_catalog, &catalog, &inventory, &function, &args, too_large.as_deref())
                     };
                     if stop() {
                         suspended = Some(vec![]);
@@ -1398,14 +1397,14 @@ impl ExecutePython for ToolPython {
                     dst,
                     ..
                 }) => {
-                    renames.insert(src, dst);
+                    changes.renamed(src, dst);
                 }
                 ClientEvent::Kernel(KernelEvent::WriteCapture {
                     path,
                     original,
                     ..
                 }) => {
-                    captures.entry(path).or_insert(original);
+                    changes.captured(path, original);
                 }
                 ClientEvent::Kernel(KernelEvent::Fs {
                     op,
@@ -1414,7 +1413,7 @@ impl ExecutePython for ToolPython {
                     ..
                 }) => {
                     if is_write(&op) {
-                        writes.insert(path, bytes);
+                        changes.wrote(&op, path, bytes);
                     } else {
                         reads.insert(crate::python_tool::run_output::reported_read_path(path));
                     }
@@ -1539,9 +1538,6 @@ impl ExecutePython for ToolPython {
         if let Some(reason) = limit_reason {
             start.reset_reason = Some(reason);
         }
-        for path in captures.keys() {
-            writes.entry(path.clone()).or_insert(0);
-        }
         let mut not_saved = None;
         let persisted = if usable {
             match lease.capture_state(&run).await {
@@ -1568,21 +1564,15 @@ impl ExecutePython for ToolPython {
             progress.update(update).await;
         }
         calls.sort_by_key(|call| call.seq);
-        let (files, spilled_diffs) = crate::python_tool::run_output::collect_written_files(
-            &writes,
-            &captures,
-            &renames,
-            (256usize * 1024).saturating_sub(
-                calls
-                    .iter()
-                    .map(|call| serde_json::to_vec(&call.diffs).map_or(0, |bytes| bytes.len()))
-                    .sum(),
-            ),
-            |_| true,
-        )
-        .await?;
+        let budget = (256usize * 1024).saturating_sub(
+            calls
+                .iter()
+                .map(|call| serde_json::to_vec(&call.diffs).map_or(0, |bytes| bytes.len()))
+                .sum(),
+        );
+        let (files, spilled_diffs) = changes.files(&run_dir, budget, |_| true).await?;
         let mut artifacts = vec![];
-        for (path, _) in &writes {
+        for path in changes.paths() {
             if std::path::Path::new(path).starts_with(workspace.artifacts_dir()) {
                 if let Ok(m) = tokio::fs::metadata(path).await {
                     if m.is_file() {
@@ -1685,11 +1675,7 @@ impl ExecutePython for ToolPython {
         #[cfg(test)]
         let mut summary_error = None;
         let publish: Result<(), String> = async {
-            for (name, bytes) in &spilled_diffs {
-                crate::python_tool::workspace::atomic_write(&run_dir.join(name), bytes)
-                    .await
-                    .map_err(|error| format!("diff sidecar: {error}"))?;
-            }
+            spilled_diffs.map_err(|error| format!("diff sidecar: {error}"))?;
             let data = result_json.as_deref().unwrap_or(&result_text).as_bytes();
             crate::python_tool::workspace::atomic_write(
                 &run_dir.join("stdout.txt"),
@@ -1780,6 +1766,7 @@ impl ExecutePython for ToolPython {
             tool_call_id: id.clone(),
             content: ChatContent::SimpleText(text),
             tool_failed: Some(status != "completed"),
+            pending_reads: for_model,
             ..Default::default()
         };
         if !images.is_empty() {
@@ -1939,7 +1926,7 @@ tokio::task_local! {
     static FAIL_AFTER_FEED: bool;
     static LIVE_BROWSER_TAB: Arc<AtomicBool>;
 }
-fn is_write(op: &str) -> bool {
+pub(crate) fn is_write(op: &str) -> bool {
     let op = op.to_ascii_lowercase();
     [
         "write", "append", "mkdir", "unlink", "rmdir", "rename", "create",
@@ -1956,6 +1943,7 @@ fn too_large(
 }
 fn sync_helper(
     catalog: &refact_python_catalog::PythonCatalog,
+    calls: &refact_python_catalog::PythonCatalog,
     inventory: &crate::python_tool::catalog_binding::ToolInventory,
     function: &str,
     args: &Value,
@@ -1984,6 +1972,7 @@ fn sync_helper(
                 // The namespaces' docs live in their embedded files; only offered ones answer.
                 refact_python_kernel::kernel::facade_help(&catalog.facade_roots(), name)
                     .or_else(|| catalog.help_text(name))
+                    .or_else(|| catalog.help_text(&listed_name(catalog, calls, name)?))
                     .unwrap_or_else(|| {
                         format!(
                             "No help entry for {name:?}; help() lists the names and topics this \
@@ -2027,6 +2016,20 @@ fn sync_helper(
             message: format!("Invalid arguments or unknown function: {function}"),
         })
 }
+
+/// The name in `catalog` of a function that `calls` also knows by a shorter one.
+fn listed_name(
+    catalog: &refact_python_catalog::PythonCatalog,
+    calls: &refact_python_catalog::PythonCatalog,
+    short: &str,
+) -> Option<String> {
+    let name = short.trim_end_matches('?');
+    let tool = &calls.resolve(name)?.tool_name;
+    let mut functions = catalog.functions.iter();
+    let listed = functions.find(|function| function.tool_name == *tool)?;
+    Some(format!("{}{}", listed.py_name, &short[name.len()..]))
+}
+
 fn python_filename_filter(
     privacy: &crate::privacy::filename_filter::FilenameSnapshot,
     model_id: &str,
@@ -2043,8 +2046,10 @@ fn python_filename_filter(
     let worktree = scope.map(|scope| {
         let effective = scope.effective_root().to_path_buf();
         let source = scope.source_workspace_root().to_path_buf();
-        roots.extend([effective.clone(), source.clone()]);
-        (effective, source)
+        let copied = scope.in_main_checkout(&effective);
+        let copied = copied.unwrap_or_else(|| source.clone());
+        roots.extend([effective.clone(), source]);
+        (effective, copied)
     });
     roots.sort();
     roots.dedup();
@@ -2053,7 +2058,7 @@ fn python_filename_filter(
     let aliases = privacy
         .mappings()
         .iter()
-        .map(|m| (m.root.clone(), m.source_root.clone()))
+        .map(|m| (m.root.clone(), m.copy_of.clone()))
         .collect();
     Some(FilenameFilterSnapshot {
         policy: if enabled {
@@ -2208,19 +2213,27 @@ pub(crate) mod tests;
 async fn protected_paths(
     app: &AppState,
     root: &std::path::Path,
+    scope: Option<&refact_worktrees::scope::ExecutionScope>,
     workspace: &PythonWorkspace,
     policy: ProjectSettingsRead<'_>,
 ) -> (PathDenyRules, PathDenyRules) {
     let gcx = &app.gcx;
     let ext = crate::ext::config_dirs::get_ext_dirs(app.clone()).await;
-    let mut paths = crate::tools::file_edit::auxiliary::protected_config_locations(gcx, root);
+    // The project may be in a subfolder of its worktree.
+    let mut own = vec![root.to_path_buf()];
+    own.extend(scope.map(|scope| scope.project_dir()));
+    own.dedup();
+    let mut paths = Vec::new();
+    for root in &own {
+        paths.extend(crate::tools::file_edit::auxiliary::protected_config_locations(gcx, root));
+    }
     let mut roots = gcx
         .documents_state
         .workspace_folders
         .lock()
         .unwrap()
         .clone();
-    roots.push(root.to_path_buf());
+    roots.extend(own.iter().cloned());
     for root in &roots {
         paths.push(root.join(".refact/hooks.yaml"));
     }
@@ -2230,11 +2243,11 @@ async fn protected_paths(
             .into_iter()
             .chain(ext.installed_dirs)
             .chain(ext.project_dirs)
-            .chain([
-                root.join(".claude"),
-                root.join(".refact"),
-                workspace.dir().to_owned(),
-            ])
+            .chain(
+                own.iter()
+                    .flat_map(|root| [root.join(".claude"), root.join(".refact")]),
+            )
+            .chain([workspace.dir().to_owned()])
             .collect(),
         allow_prefixes: vec![workspace.artifacts_dir()],
         files: vec![],

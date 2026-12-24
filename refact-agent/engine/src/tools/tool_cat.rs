@@ -38,14 +38,14 @@ use crate::tools::tools_description::{
     Tool, ToolDesc, ToolSource, ToolSourceType, json_schema_from_params,
 };
 use crate::call_validation::{ChatMessage, ChatContent, ContextEnum, ContextFile};
+use crate::editor_link::EditorNote;
 use crate::files_correction::{
     canonical_path, correct_to_nearest_dir_path, get_project_dirs,
     preprocess_path_for_normalization,
 };
 use crate::files_in_workspace::{
-    check_file_privacy_for_model_context,
-    get_file_text_from_memory_or_disk_for_model_context_with_context, ls_files_limited,
-    prepare_model_file_read_context,
+    check_file_privacy_for_model_context, get_requested_file_text, ls_files_limited,
+    prepare_model_file_read_context, RequestedText,
 };
 use crate::scratchpads::multimodality::MultimodalElement;
 use crate::knowledge_index::format_related_memories_section;
@@ -239,10 +239,21 @@ impl Tool for ToolCat {
             context_enums,
             multimodal,
             scope_notices,
+            editor_notes,
             mut output,
         ) = paths_and_symbols_to_cat_with_path_ranges(ccx.clone(), paths, symbols, &limits).await?;
 
         let mut content = format_scope_notices(&scope_notices);
+        if !editor_notes.is_empty() {
+            content.push_str(&format!(
+                "Open in the editor:\n{}\n\n",
+                editor_notes
+                    .iter()
+                    .map(|note| &note.text)
+                    .unique()
+                    .join("\n")
+            ));
+        }
         if !filenames_present.is_empty() {
             content.push_str(&format!(
                 "Paths found:\n{}\n\n",
@@ -277,7 +288,8 @@ impl Tool for ToolCat {
             .into_iter()
             .map(|ctx| {
                 if let ContextEnum::ContextFile(mut cf) = ctx {
-                    cf.skip_pp = true;
+                    // Only the editor's text comes along; postprocessing reads the rest on disk.
+                    cf.skip_pp = cf.file_content.is_empty();
                     ContextEnum::ContextFile(cf)
                 } else {
                     ctx
@@ -350,6 +362,10 @@ impl Tool for ToolCat {
             },
             tool_calls: None,
             tool_call_id: tool_call_id.clone(),
+            pending_reads: editor_notes
+                .into_iter()
+                .filter_map(|note| note.read)
+                .collect(),
             ..Default::default()
         };
         output
@@ -594,6 +610,7 @@ async fn paths_and_symbols_to_cat_with_path_ranges(
         Vec<ContextEnum>,
         Vec<MultimodalElement>,
         Vec<String>,
+        Vec<EditorNote>,
         CatOutput,
     ),
     String,
@@ -619,6 +636,7 @@ async fn paths_and_symbols_to_cat_with_path_ranges(
     let aborted = || abort_flag.load(std::sync::atomic::Ordering::Relaxed);
     let mut not_found_messages = vec![];
     let mut scope_notices = vec![];
+    let mut editor_notes = vec![];
     let mut resolved_paths = vec![];
     let mut seen_by_path = HashMap::new();
     let mut expanded_files_count: usize = 0;
@@ -965,15 +983,29 @@ async fn paths_and_symbols_to_cat_with_path_ranges(
                 }
             }
         } else {
-            match get_file_text_from_memory_or_disk_for_model_context_with_context(
+            match get_requested_file_text(
                 gcx.clone(),
                 &path_buf,
                 &read_context,
-                Some(limits.max_file_bytes),
+                limits.max_file_bytes,
             )
             .await
             {
-                Ok(text) => {
+                Ok(RequestedText {
+                    text,
+                    from_editor,
+                    note,
+                }) => {
+                    editor_notes.extend(note);
+                    if from_editor && text.is_empty() {
+                        // An empty context file would be filled from disk.
+                        editor_notes.push(EditorNote {
+                            text: format!("{p} is empty."),
+                            read: crate::file_activity::empty_read(&path_buf),
+                        });
+                        filenames_present.push(p.clone());
+                        continue;
+                    }
                     let total_lines = text.lines().count();
                     let (start_line, end_line) = match line_range {
                         Some((start, end)) => {
@@ -1004,7 +1036,7 @@ async fn paths_and_symbols_to_cat_with_path_ranges(
                     });
                     let cf = ContextFile {
                         file_name: refact_core::chat_types::normalize_file_name(p.clone()),
-                        file_content: "".to_string(),
+                        file_content: if from_editor { text } else { String::new() },
                         line1: start_line,
                         line2: end_line,
                         file_rev: None,
@@ -1028,17 +1060,22 @@ async fn paths_and_symbols_to_cat_with_path_ranges(
             }
         }
     }
-    for cf in context_enums.iter().filter_map(|ctx| match ctx {
+    for cf in context_enums.iter_mut().filter_map(|ctx| match ctx {
         ContextEnum::ContextFile(cf) if !cf.symbols.is_empty() => Some(cf),
         _ => None,
     }) {
-        let text = get_file_text_from_memory_or_disk_for_model_context_with_context(
+        let RequestedText {
+            text,
+            from_editor,
+            note,
+        } = get_requested_file_text(
             gcx.clone(),
             &PathBuf::from(&cf.file_name),
             &read_context,
-            Some(limits.max_file_bytes),
+            limits.max_file_bytes,
         )
         .await?;
+        editor_notes.extend(note);
         output.files.push(CatFileOutput {
             path: cf.file_name.clone(),
             line1: cf.line1,
@@ -1050,6 +1087,9 @@ async fn paths_and_symbols_to_cat_with_path_ranges(
                 .collect(),
             total_lines: Some(text.lines().count()),
         });
+        if from_editor {
+            cf.file_content = text;
+        }
     }
     for cf in context_enums.iter().filter_map(|x| {
         if let ContextEnum::ContextFile(cf) = x {
@@ -1067,6 +1107,7 @@ async fn paths_and_symbols_to_cat_with_path_ranges(
         context_enums,
         multimodal,
         scope_notices,
+        editor_notes,
         output,
     ))
 }

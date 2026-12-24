@@ -495,6 +495,7 @@ pub fn source_trust(source: &CommandSource, trusted_projects: &[String]) -> Hook
         CommandSource::BuiltinRefact
         | CommandSource::GlobalAgents
         | CommandSource::ProjectAgents(_)
+        | CommandSource::LentByEditor(_)
         | CommandSource::AdditionalSkills {
             ..
         } => HookTrust::UntrustedProject,
@@ -511,6 +512,7 @@ pub fn source_label(source: &CommandSource) -> String {
         CommandSource::BuiltinRefact
         | CommandSource::GlobalAgents
         | CommandSource::ProjectAgents(_)
+        | CommandSource::LentByEditor(_)
         | CommandSource::AdditionalSkills {
             ..
         } => "skill-only source".to_string(),
@@ -1223,6 +1225,7 @@ pub fn hook_source_allowed(source: &CommandSource, trusted_projects: &[String]) 
         | CommandSource::InstalledPlugin(_)
         | CommandSource::GlobalAgents
         | CommandSource::ProjectAgents(_)
+        | CommandSource::LentByEditor(_)
         | CommandSource::AdditionalSkills {
             ..
         } => false,
@@ -1848,16 +1851,18 @@ impl PromptHookView {
             return Err(PromptHookCaptureError::ProjectMoved);
         }
         // Only the registry the engine keeps for this source, in its own cache, registers it.
-        // The checkout must sit directly in that directory. They are compared as directories,
-        // since canonical spellings of one directory can differ (Windows keeps the verbatim
-        // prefix only on long paths); a redirected registry has no identity and is refused.
+        // The checkout must sit directly in that directory, unless somebody else created it. They
+        // are compared as directories, since canonical spellings of one directory can differ
+        // (Windows keeps the verbatim prefix only on long paths); a redirected registry has no
+        // identity and is refused.
         let hash = refact_worktrees::service::project_hash_for_path(&source);
         let registry = dunce::canonicalize(cache_dir.join("worktrees"))
             .map(|worktrees| worktrees.join(hash))
             .ok()
             .filter(|registry| {
-                let parent = root.parent().and_then(directory_identity);
-                parent.is_some() && parent == directory_identity(registry)
+                let identity = directory_identity(registry);
+                let is_inside = root.parent().and_then(directory_identity) == identity;
+                identity.is_some() && (is_inside || is_adopted_checkout(registry, &root))
             })
             .ok_or(PromptHookCaptureError::UnresolvedRegistration)?;
         let checkout = PromptHookCheckout {
@@ -2093,6 +2098,17 @@ impl PromptHookCheckout {
             );
             true
         })
+    }
+}
+
+/// Whether the registry has `root` as a worktree that Refact did not create.
+fn is_adopted_checkout(registry: &Path, root: &Path) -> bool {
+    use crate::files_correction::{registered_worktree_project_mappings, ProjectRegistry};
+    match registered_worktree_project_mappings(registry) {
+        Ok(ProjectRegistry::Mappings(mappings)) => {
+            mappings.iter().any(|it| it.adopted && it.root == root)
+        }
+        _ => false,
     }
 }
 
@@ -3933,6 +3949,54 @@ mod tests {
         assert_eq!(view.project_dir(), root.to_str().unwrap());
         assert!(view.evidence.checkout.is_some());
         assert!(view.evidence.is_current());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(permission_decision_hooks)]
+    async fn prompt_hook_capture_accepts_only_adopted_checkouts_outside_the_cache() {
+        clear_hook_cache_for_tests();
+        let workspace = tempfile::tempdir().unwrap();
+        let config = tempfile::tempdir().unwrap();
+        let editor = tempfile::tempdir().unwrap();
+        let source = dunce::canonicalize(workspace.path()).unwrap();
+        let config = dunce::canonicalize(config.path()).unwrap();
+        let root = dunce::canonicalize(editor.path()).unwrap();
+        let app = test_app(&config, &source, true).await;
+        write_prompt_config(&config, &["echo prompt"]);
+        let registry = |id: String| {
+            let record = serde_json::json!({
+                "meta": {
+                    "id": id, "kind": "adopted", "root": root, "enforce": true,
+                    "source_workspace_root": source, "repo_root": source,
+                },
+                "created_at": "test", "updated_at": "test",
+            });
+            let hash = refact_worktrees::service::project_hash_for_path(&source);
+            let registry = serde_json::json!({
+                "schema_version": 1, "source_workspace_root": source, "project_hash": hash,
+                "records": [], "adopted": [record],
+            });
+            registry.to_string()
+        };
+        let id = refact_worktrees::service::adopted_worktree_id(&root);
+        for (id, accepted) in [(id, true), ("adopted-another".into(), false)] {
+            let registry = registry(id);
+            write_worktree_registration(&app.paths.cache_dir, &source, registry.as_bytes());
+            let checkout = Some((root.clone(), source.clone()));
+            let project = Some(source.clone());
+            let cancellation = PromptHookCancellation::default();
+            let view = PromptHookView::capture(&app, project, checkout, cancellation).await;
+            match view {
+                Ok(view) => {
+                    assert!(accepted && view.evidence.is_current());
+                    assert_eq!(view.project_dir(), root.to_str().unwrap());
+                }
+                Err(error) => {
+                    assert!(!accepted, "{error:?}");
+                    assert_eq!(error, PromptHookCaptureError::UnresolvedRegistration);
+                }
+            }
+        }
     }
 
     #[cfg(unix)]

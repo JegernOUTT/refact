@@ -15,7 +15,7 @@ use super::state::DaemonState;
 /// the probe into a connect timeout, so elsewhere the port is released again, exactly as a
 /// crashed daemon leaves it. Another process may then claim the released port; a test that
 /// expects a refusal fails rather than passes when that happens.
-pub(super) fn refused_loopback_port() -> (u16, Option<tokio::net::TcpSocket>) {
+pub(crate) fn refused_loopback_port() -> (u16, Option<tokio::net::TcpSocket>) {
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let port = socket.local_addr().unwrap().port();

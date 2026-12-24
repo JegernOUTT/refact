@@ -113,6 +113,7 @@ pub(crate) fn end_chat(app: &AppState, chat_id: &str) {
     app.runtime.feeds.end_chat(chat_id);
     app.runtime.automation.end_chat(chat_id);
     app.runtime.desktop.end_chat(chat_id);
+    app.gcx.editor_links.end_chat(chat_id);
     crate::feeds::delivery::end_chat(app, chat_id);
 }
 

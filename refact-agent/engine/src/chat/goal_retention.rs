@@ -2594,11 +2594,19 @@ async fn existing_store(root: &Path) -> Result<Option<(PathBuf, ProjectKey, u64)
     Ok(Some((path, project, timeout)))
 }
 
+/// Whether a child agent waits for the answer. What the chat itself asks goes with the chat.
+pub(super) fn is_asked_by_child(app: &AppState, set: &refact_chat_api::PendingQuestionSet) -> bool {
+    use crate::agents::approval::{is_user_approval, may_be_answered};
+    let question = &set.tool_call_id;
+    set.is_open() && is_user_approval(question) && may_be_answered(app, question)
+}
+
 pub(super) async fn prepare(
     app: &AppState,
     saved: LoadedTrajectory,
 ) -> Result<Option<(PathBuf, WorkKey, RetainedGoal)>, String> {
-    if !saved.pending_questions.is_empty()
+    let mut questions = saved.pending_questions.iter();
+    if questions.any(|set| is_asked_by_child(app, set))
         || saved.pending_browser_decision.is_some()
         || !saved.pending_deliveries.is_empty()
         || saved.wake_up_at.is_some()

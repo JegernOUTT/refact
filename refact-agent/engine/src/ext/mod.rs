@@ -6,6 +6,7 @@ pub mod hooks;
 mod hooks_cache_key_tests;
 pub mod hooks_catalog;
 pub mod hooks_runner;
+pub mod lent_skills;
 pub mod operator_service;
 pub mod plugins;
 pub mod skill_activation;

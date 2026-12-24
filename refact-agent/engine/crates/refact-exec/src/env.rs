@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::{OsStr, OsString};
 
 use portable_pty::CommandBuilder;
 
-use crate::types::{ExecEnvPolicy, EXEC_ENV_DEFAULTS};
+use crate::types::{ExecEnvPolicy, ExecSpawnRequest, EXEC_ENV_DEFAULTS};
 
 /// Parent environment variables retained by scrubbed child processes.
 #[cfg(not(windows))]
@@ -174,6 +175,33 @@ pub fn build_child_env(
         insert_env(&mut child_env, name.clone(), value.clone());
     }
     child_env.into_iter().collect()
+}
+
+#[cfg(not(windows))]
+const PATH_SEPARATOR: &str = ":";
+#[cfg(windows)]
+const PATH_SEPARATOR: &str = ";";
+
+fn is_path(name: &str) -> bool {
+    name == "PATH" || (cfg!(windows) && name.eq_ignore_ascii_case("PATH"))
+}
+
+/// What the lent environment sets on top of all others.
+pub(crate) fn lent_child_env(request: &ExecSpawnRequest) -> Vec<(OsString, OsString)> {
+    let lent = &request.lent_env;
+    let vars = lent.vars.iter();
+    let mut env: Vec<_> = vars
+        .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+        .collect();
+    if !lent.path.is_empty() {
+        let other = build_child_env(&request.env_policy, &request.env)
+            .into_iter()
+            .find(|(name, value)| is_path(name) && !value.is_empty())
+            .map(|(_, path)| path.into());
+        let path: Vec<OsString> = lent.path.iter().map(Into::into).chain(other).collect();
+        env.push(("PATH".into(), path.join(OsStr::new(PATH_SEPARATOR))));
+    }
+    env
 }
 
 pub(crate) fn apply_tokio_child_env(

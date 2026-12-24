@@ -17,6 +17,7 @@ use chrono::Utc;
 use refact_codegraph::QueuedPath;
 
 use refact_buddy_core::user_action::UserAction;
+use crate::editor_link::{EditorNote, OpenFile};
 use crate::files_correction::{canonical_path, resolve_codegraph_queue_path, CommandSimplifiedDirExt};
 use crate::git::operations::git_ls_files;
 use crate::global_context::{get_app_searchable_id, GlobalContext};
@@ -70,10 +71,14 @@ enum WatchSubtreeClass {
 
 pub use refact_core::ast_types::Document;
 
-fn normalize_path_for_workspace_state(gcx: &Arc<GlobalContext>, path: &Path) -> PathBuf {
+/// Where the text of an open file is kept: for one in a worktree of Refact, its place in the main checkout.
+/// An editor's worktrees are open next to it, so their files have places of their own.
+fn normalize_path_for_workspace_state(gcx: &GlobalContext, path: &Path) -> PathBuf {
     let worktree_mappings =
         crate::files_correction::registered_worktree_path_mappings(gcx.cache_dir.as_path());
-    crate::files_correction::normalize_path_for_unscoped_root_selection(path, &worktree_mappings)
+    let own = worktree_mappings.iter().filter(|it| !it.adopted);
+    let own: Vec<_> = own.cloned().collect();
+    crate::files_correction::normalize_path_for_unscoped_root_selection(path, &own)
         .unwrap_or_else(|| crate::files_correction::canonical_path(path.to_string_lossy()))
 }
 
@@ -350,7 +355,11 @@ pub async fn remove_memory_document_for_path(gcx: Arc<GlobalContext>, path: &Pat
     let mut doc_map = gcx.documents_state.memory_document_map.lock().await;
     let mut removed = doc_map.remove(&canonical_path).is_some();
     if normalized_path != canonical_path {
-        removed |= doc_map.remove(&normalized_path).is_some();
+        let is_open = match doc_map.get(&normalized_path) {
+            Some(doc) => doc.read().await.doc_path == canonical_path,
+            None => false,
+        };
+        removed |= is_open && doc_map.remove(&normalized_path).is_some();
     }
     removed
 }
@@ -359,11 +368,15 @@ pub async fn remove_memory_documents_under_path(gcx: Arc<GlobalContext>, path: &
     let canonical_path = crate::files_correction::canonical_path(path.to_string_lossy());
     let normalized_path = normalize_path_for_workspace_state(&gcx, path);
     let mut doc_map = gcx.documents_state.memory_document_map.lock().await;
-    let paths_to_remove = doc_map
-        .keys()
-        .filter(|p| p.starts_with(&canonical_path) || p.starts_with(&normalized_path))
-        .cloned()
-        .collect::<Vec<_>>();
+    let mut paths_to_remove = Vec::new();
+    for (place, doc) in doc_map.iter() {
+        let is_open = place.starts_with(&canonical_path)
+            || place.starts_with(&normalized_path)
+                && doc.read().await.doc_path.starts_with(&canonical_path);
+        if is_open {
+            paths_to_remove.push(place.clone());
+        }
+    }
     let removed = paths_to_remove.len();
     for path in paths_to_remove {
         doc_map.remove(&path);
@@ -378,6 +391,128 @@ pub async fn get_file_text_from_memory_or_disk(
     let read_context = prepare_file_read_context(global_context.clone()).await;
     get_file_text_from_memory_or_disk_with_context(global_context, file_path, &read_context, None)
         .await
+}
+
+/// The file as the editor that serves the running tool's chat shows it. `None` without such an
+/// editor, or when the file is not one of its files.
+pub async fn open_in_chat_editor(
+    global_context: &Arc<GlobalContext>,
+    file_path: &Path,
+) -> Result<Option<OpenFile>, String> {
+    let link = global_context.editor_links.current();
+    if !link.is_some_and(|link| link.covers(file_path)) {
+        return Ok(None);
+    }
+    let read_context = prepare_file_read_context(global_context.clone()).await;
+    open_in_chat_editor_with_context(global_context, file_path, &read_context, false).await
+}
+
+async fn open_in_chat_editor_with_context(
+    global_context: &Arc<GlobalContext>,
+    file_path: &Path,
+    read_context: &FileReadContext,
+    for_model_context: bool,
+) -> Result<Option<OpenFile>, String> {
+    let link = global_context.editor_links.current();
+    let Some(link) = link.filter(|link| link.covers(file_path)) else {
+        return Ok(None);
+    };
+    let requested_path =
+        check_file_read_access(global_context, file_path, read_context, for_model_context)?;
+    OpenFile::read(link, &requested_path).await
+}
+
+/// A new file that gets its text through the chat's editor, or `None` when it is to be created on
+/// disk. Nothing is left behind unless a text is written to it.
+pub async fn create_in_chat_editor(
+    global_context: &Arc<GlobalContext>,
+    file_path: &Path,
+    text: &str,
+) -> Result<Option<OpenFile>, String> {
+    let Some(link) = global_context.editor_links.current() else {
+        return Ok(None);
+    };
+    let read_context = prepare_file_read_context(global_context.clone()).await;
+    check_file_read_access(global_context, file_path, &read_context, false)?;
+    OpenFile::create(link, file_path, text).await
+}
+
+/// What an edit starts from: the text in the chat's editor, or else the shared readers' text.
+pub async fn get_file_text_for_edit(
+    global_context: Arc<GlobalContext>,
+    file_path: &PathBuf,
+) -> Result<String, String> {
+    match open_in_chat_editor(&global_context, file_path).await? {
+        Some(file) => Ok(file.text().to_string()),
+        None => get_file_text_from_memory_or_disk(global_context, file_path).await,
+    }
+}
+
+/// A file read on request of the model.
+pub struct RequestedText {
+    pub text: String,
+    pub from_editor: bool,
+    /// What the reader should know about where the text comes from.
+    pub note: Option<EditorNote>,
+}
+
+pub async fn get_requested_file_text(
+    global_context: Arc<GlobalContext>,
+    file_path: &PathBuf,
+    read_context: &FileReadContext,
+    max_bytes: usize,
+) -> Result<RequestedText, String> {
+    let mut note = None;
+    match open_in_chat_editor_with_context(&global_context, file_path, read_context, true).await {
+        Ok(Some(file)) => {
+            if file.text().len() > max_bytes {
+                return Err(format!("File exceeds {max_bytes} byte search limit"));
+            }
+            return Ok(RequestedText {
+                note: file.note(),
+                text: file.text().to_string(),
+                from_editor: true,
+            });
+        }
+        Ok(None) => {}
+        Err(error) => {
+            note = Some(EditorNote {
+                text: format!(
+                    "{error}. The file on disk is shown instead; it may lack unsaved changes."
+                ),
+                read: None,
+            })
+        }
+    }
+    let text = get_file_text_from_memory_or_disk_for_model_context_with_context(
+        global_context,
+        file_path,
+        read_context,
+        Some(max_bytes),
+    )
+    .await?;
+    Ok(RequestedText {
+        text,
+        from_editor: false,
+        note,
+    })
+}
+
+/// The text of `path` in an editor that reports its buffers to the engine. Never that of the same
+/// file in another checkout.
+pub async fn reported_buffer_text(gcx: &GlobalContext, path: &Path) -> Option<String> {
+    let path = crate::files_correction::canonical_path(path.to_string_lossy());
+    let place = normalize_path_for_workspace_state(gcx, &path);
+    let doc = {
+        let doc_map = gcx.documents_state.memory_document_map.lock().await;
+        doc_map
+            .get(&path)
+            .or_else(|| doc_map.get(&place))
+            .cloned()?
+    };
+    let doc = doc.read().await;
+    let text = doc.doc_text.as_ref().filter(|_| doc.doc_path == path);
+    text.map(|text| text.to_string())
 }
 
 pub async fn get_file_text_from_memory_or_disk_for_model_context(
@@ -448,7 +583,7 @@ pub(crate) fn registered_alias_paths(
         &canonical,
         mappings
             .iter()
-            .map(|m| (m.root.as_path(), m.source_root.as_path())),
+            .map(|m| (m.root.as_path(), m.copy_of.as_path())),
     )
 }
 
@@ -574,19 +709,14 @@ pub async fn get_file_text_from_memory_or_disk_for_model_context_with_context(
     .await
 }
 
-async fn get_file_text_from_memory_or_disk_with_context_impl(
-    global_context: Arc<GlobalContext>,
-    file_path: &PathBuf,
+/// Refuses paths that may not be read, before any content is looked at.
+fn check_file_read_access(
+    global_context: &Arc<GlobalContext>,
+    file_path: &Path,
     read_context: &FileReadContext,
-    max_bytes: Option<usize>,
     for_model_context: bool,
-) -> Result<String, String> {
+) -> Result<PathBuf, String> {
     let requested_path = crate::files_correction::canonical_path(file_path.to_string_lossy());
-    let mapped_path = crate::files_correction::normalize_path_for_unscoped_root_selection(
-        &requested_path,
-        &read_context.worktree_mappings,
-    )
-    .unwrap_or_else(|| requested_path.clone());
     read_context
         .privacy_matcher
         .check_read_builtins(file_path)?;
@@ -596,21 +726,43 @@ async fn get_file_text_from_memory_or_disk_with_context_impl(
         check_file_privacy_with_context(read_context, &requested_path)?;
     } else {
         read_context.check_legacy_read(&requested_path)?;
-        if file_path != &requested_path {
+        if file_path != requested_path {
             read_context.check_legacy_read(file_path)?;
         }
     }
-    read_context.check_filename(&global_context, file_path)?;
+    read_context.check_filename(global_context, file_path)?;
+    Ok(requested_path)
+}
 
-    let doc = {
+async fn get_file_text_from_memory_or_disk_with_context_impl(
+    global_context: Arc<GlobalContext>,
+    file_path: &PathBuf,
+    read_context: &FileReadContext,
+    max_bytes: Option<usize>,
+    for_model_context: bool,
+) -> Result<String, String> {
+    let requested_path =
+        check_file_read_access(&global_context, file_path, read_context, for_model_context)?;
+    let mapped_path = crate::files_correction::normalize_path_for_unscoped_root_selection(
+        &requested_path,
+        &read_context.worktree_mappings,
+    )
+    .unwrap_or_else(|| requested_path.clone());
+
+    // Reported buffers do not tell which checkout they belong to. A chat with an editor of its own
+    // gets its open files from there and must not see another checkout's text.
+    let doc = if global_context.editor_links.current().is_some() {
+        None
+    } else {
         let doc_map = global_context
             .documents_state
             .memory_document_map
             .lock()
             .await;
-        doc_map.get(&requested_path).cloned().or_else(|| {
+        let kept_here = doc_map.get(&requested_path).cloned().map(|doc| (doc, true));
+        kept_here.or_else(|| {
             if mapped_path != requested_path {
-                doc_map.get(&mapped_path).cloned().filter(|_| {
+                let kept_there = doc_map.get(&mapped_path).cloned().filter(|_| {
                     let governed = if for_model_context {
                         check_file_privacy_for_read_preparation_with_context(
                             read_context,
@@ -625,15 +777,19 @@ async fn get_file_text_from_memory_or_disk_with_context_impl(
                         && read_context
                             .check_filename(&global_context, &mapped_path)
                             .is_ok()
-                })
+                });
+                kept_there.map(|doc| (doc, false))
             } else {
                 None
             }
         })
     };
-    if let Some(doc) = doc {
+    if let Some((doc, kept_here)) = doc {
         let doc = doc.read().await;
-        if let Some(text) = doc.doc_text.as_ref() {
+        // Another checkout's file may be the one that is open. Not every editor says that it closed one,
+        // so the text of a file in a worktree can outlive the worktree.
+        let is_open = doc.doc_path == requested_path || kept_here && doc.doc_path.exists();
+        if let Some(text) = doc.doc_text.as_ref().filter(|_| is_open) {
             if let Some(limit) = max_bytes {
                 if text.len_bytes() > limit {
                     return Err(format!("File exceeds {} byte search limit", limit));
@@ -647,8 +803,7 @@ async fn get_file_text_from_memory_or_disk_with_context_impl(
             read_file_from_disk_without_privacy_check_limited(&requested_path, limit).await
         }
         None => read_file_from_disk_without_privacy_check(&requested_path).await,
-    }
-    .map_err(|e| format!("Not found in memory, not found on disk: {}", e))?;
+    }?;
     Ok(text.to_string())
 }
 
@@ -769,7 +924,9 @@ pub struct DocumentsState {
     pub jsonl_files: Arc<StdMutex<Vec<PathBuf>>>,
     // document_map on windows: c%3A/Users/user\Documents/file.ext
     // query on windows: C:/Users/user/Documents/file.ext
-    pub memory_document_map: Arc<AMutex<HashMap<PathBuf, Arc<ARwLock<Document>>>>>, // if a file is open in IDE, and it's outside workspace dirs, it will be in this map and not in workspace_files
+    /// If a file is open in IDE, and it's outside workspace dirs, it will be in this map and not in workspace_files.
+    /// A file in a worktree of Refact is kept under its place in the main checkout; `doc_path` is the one that is open.
+    pub memory_document_map: Arc<AMutex<HashMap<PathBuf, Arc<ARwLock<Document>>>>>,
     pub cache_dirty: Arc<AMutex<f64>>,
     pub cache_correction: Arc<StdMutex<Arc<CacheCorrection>>>,
     pub fs_watcher: Arc<StdMutex<Option<Arc<ARwLock<RecommendedWatcher>>>>>,
@@ -808,24 +965,26 @@ impl Drop for RecoveryInFlight {
     }
 }
 
+/// Keeps the text of an open file at `place`, and says whether there was none before.
 async fn mem_overwrite_or_create_document(
     global_context: Arc<GlobalContext>,
-    document: Document,
-) -> (Arc<ARwLock<Document>>, Arc<AMutex<f64>>, bool) {
+    place: &Path,
+    open_file: &Path,
+    text: &String,
+) -> (Arc<AMutex<f64>>, bool) {
+    let mut document = Document::new(&crate::files_correction::canonical_path(
+        open_file.to_string_lossy(),
+    ));
+    document.update_text(text);
     let cx = global_context.clone();
     let mut doc_map = cx.documents_state.memory_document_map.lock().await;
-    if let Some(existing_doc) = doc_map.get_mut(&document.doc_path) {
+    if let Some(existing_doc) = doc_map.get_mut(place) {
         *existing_doc.write().await = document;
-        (
-            existing_doc.clone(),
-            cx.documents_state.cache_dirty.clone(),
-            false,
-        )
+        (cx.documents_state.cache_dirty.clone(), false)
     } else {
-        let path = document.doc_path.clone();
         let darc = Arc::new(ARwLock::new(document));
-        doc_map.insert(path, darc.clone());
-        (darc, cx.documents_state.cache_dirty.clone(), true)
+        doc_map.insert(place.to_path_buf(), darc);
+        (cx.documents_state.cache_dirty.clone(), true)
     }
 }
 
@@ -2719,15 +2878,13 @@ pub async fn on_did_open(
         return;
     }
     gcx.file_index.refresh(cpath);
-    let normalized_path = normalize_path_for_workspace_state(&gcx, cpath);
-    let mut doc = Document::new(&normalized_path);
-    doc.update_text(text);
+    let place = normalize_path_for_workspace_state(&gcx, cpath);
     info!(
         "on_did_open {}",
         crate::nicer_logs::last_n_chars(&cpath.display().to_string(), 30)
     );
-    let (_doc_arc, dirty_arc, mark_dirty) =
-        mem_overwrite_or_create_document(gcx.clone(), doc).await;
+    let (dirty_arc, mark_dirty) =
+        mem_overwrite_or_create_document(gcx.clone(), &place, cpath, text).await;
     if mark_dirty {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2757,14 +2914,9 @@ pub async fn on_did_change(gcx: Arc<GlobalContext>, path: &PathBuf, text: &Strin
     }
     gcx.file_index.refresh(path);
     let t0 = Instant::now();
-    let normalized_path = normalize_path_for_workspace_state(&gcx, path);
-    let (doc_arc, dirty_arc, mark_dirty) = {
-        let mut doc = Document::new(&normalized_path);
-        doc.update_text(text);
-        let (doc_arc, dirty_arc, set_mark_dirty) =
-            mem_overwrite_or_create_document(gcx.clone(), doc).await;
-        (doc_arc, dirty_arc, set_mark_dirty)
-    };
+    let place = normalize_path_for_workspace_state(&gcx, path);
+    let (dirty_arc, mark_dirty) =
+        mem_overwrite_or_create_document(gcx.clone(), &place, path, text).await;
 
     if mark_dirty {
         let now = std::time::SystemTime::now()
@@ -2776,6 +2928,7 @@ pub async fn on_did_change(gcx: Arc<GlobalContext>, path: &PathBuf, text: &Strin
 
     set_active_file_path(&gcx, path.clone()).await;
 
+    let normalized_path = normalize_path_for_index_store(&gcx, path);
     let mut go_ahead = true;
     {
         let is_it_good = is_valid_file(&normalized_path, false, false);
@@ -2789,14 +2942,8 @@ pub async fn on_did_change(gcx: Arc<GlobalContext>, path: &PathBuf, text: &Strin
         }
     }
 
-    let cpath = doc_arc
-        .read()
-        .await
-        .doc_path
-        .clone()
-        .to_string_lossy()
-        .to_string();
     if go_ahead {
+        let cpath = normalized_path.to_string_lossy().to_string();
         enqueue_some_docs(gcx.clone(), &vec![cpath]).await;
     }
 
@@ -3818,6 +3965,9 @@ pub async fn file_watcher_event(event: Event, gcx_weak: Weak<GlobalContext>) {
     }
 
     crate::event_bus_core::signals::state::paths_changed(&event);
+    if let Some(gcx) = gcx_weak.upgrade() {
+        gcx.editor_links.files_changed(&event.paths);
+    }
     match event.kind {
         // We may receive specific event that a folder is being added/removed, but not the .git itself, this happens on Unix systems
         EventKind::Create(CreateKind::Folder) | EventKind::Remove(RemoveKind::Folder)
@@ -4094,6 +4244,8 @@ mod tests {
             mappings.push(crate::files_correction::RegisteredWorktreePathMapping {
                 root: temp.path().join(format!("alias-{index}")),
                 source_root: normalized(&source),
+                copy_of: normalized(&source),
+                adopted: false,
             });
         }
 
@@ -4558,6 +4710,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn linked_chat_does_not_get_the_buffer_of_another_checkout() {
+        let source_temp = tempfile::Builder::new()
+            .prefix("refact-src-")
+            .tempdir()
+            .unwrap();
+        let source = source_temp.path().join("source");
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        allow_all_privacy(&gcx);
+        let source_file = source.join("src").join("lib.rs");
+        write_file(&source_file, "fn source_disk() {}\n");
+        let worktree = worktree_root(&gcx.cache_dir, &source, "wt");
+        let worktree_file = worktree.join("src").join("lib.rs");
+        write_file(&worktree_file, "fn worktree_disk() {}\n");
+        write_worktree_registry(&gcx.cache_dir, &source, &worktree);
+        let unsaved = "fn unsaved_in_source() {}\n".to_string();
+        on_did_change(gcx.clone(), &source_file, &unsaved).await;
+
+        let request = crate::editor_link::LinkRequest {
+            client: "Zed".into(),
+            roots: vec![source.clone()],
+            read: true,
+            write: true,
+        };
+        let _editor = gcx.editor_links.open("chat", request).unwrap();
+        let read = get_file_text_from_memory_or_disk(gcx.clone(), &worktree_file);
+        let text = crate::editor_link::in_chat("chat".into(), read).await;
+        assert_eq!(text.unwrap(), "fn worktree_disk() {}\n");
+    }
+
+    #[tokio::test]
     async fn worktree_read_rejects_blocked_mapped_source_alias() {
         let source_temp = tempfile::Builder::new()
             .prefix("refact-src-")
@@ -4590,7 +4772,9 @@ mod tests {
         let mappings = Arc::new(vec![
             crate::files_correction::RegisteredWorktreePathMapping {
                 root: worktree,
-                source_root: source,
+                source_root: source.clone(),
+                copy_of: source,
+                adopted: false,
             },
         ]);
         let controlled_settings = Arc::new(PrivacySettings {
@@ -4661,6 +4845,8 @@ mod tests {
         let mappings = vec![crate::files_correction::RegisteredWorktreePathMapping {
             root: worktree,
             source_root: source.clone(),
+            copy_of: source.clone(),
+            adopted: false,
         }];
 
         assert_eq!(policy.zone_for_path(&source_file).name, "normal");

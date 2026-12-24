@@ -28,6 +28,33 @@ mod skill_typed_workflows;
 #[path = "daemon_skill_portable_activation.rs"]
 mod skill_portable_activation;
 
+#[cfg(target_os = "linux")]
+#[path = "daemon_acp.rs"]
+mod acp;
+
+/// CI accepts only a run of exactly the tests that it lists, so a new one has to be added there.
+#[test]
+fn ci_lists_every_test_of_this_suite() {
+    let suite = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["daemon_e2e::", "--ignored", "--list"])
+        .output()
+        .unwrap();
+    let suite = String::from_utf8(suite.stdout).unwrap();
+    let tests: Vec<_> = suite
+        .lines()
+        .filter_map(|line| line.strip_prefix("daemon_e2e::")?.strip_suffix(": test"))
+        .collect();
+    assert!(!tests.is_empty(), "{suite}");
+    let list = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../../tools/dev/ci_tests.py"
+    );
+    let listed = std::fs::read_to_string(list).unwrap();
+    let is_missing = |test: &&str| !listed.contains(&format!("'{test}',"));
+    let missing: Vec<_> = tests.into_iter().filter(is_missing).collect();
+    assert_eq!(missing, [""; 0], "add them to DAEMON_E2E_TESTS in {list}");
+}
+
 fn future_minute_cron(offset_secs: i64) -> (String, u64) {
     let tz = refact_features::scheduler::scheduler_timezone();
     let target = Utc::now().with_timezone(&tz) + chrono::Duration::seconds(offset_secs);

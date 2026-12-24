@@ -212,6 +212,48 @@ pub async fn check_managed_attachment(
     })
 }
 
+/// Whether a turn can start in the chat's worktree. One that Refact did not create may be gone, or
+/// on another branch than before.
+pub async fn check_attachment(
+    app: &crate::app_state::AppState,
+    session: &Arc<AsyncMutex<ChatSession>>,
+    chat_id: &str,
+    thread: &ThreadParams,
+) -> Result<(), String> {
+    check_managed_attachment(app, chat_id, thread).await?;
+    let Some(worktree) = thread.worktree.as_ref() else {
+        return Ok(());
+    };
+    let refused = |error: String| format!("This chat cannot work in its worktree: {error}");
+    let source = &worktree.source_workspace_root;
+    if !worktree.is_adopted() {
+        // The privacy rules of the project reach a worktree through the registry.
+        let cache_dir = app.paths.cache_dir.clone();
+        let service =
+            crate::worktrees::service::WorktreeService::new_async(cache_dir, source.clone());
+        let service = service.await.map_err(refused)?;
+        return service.load_registry().await.map(drop).map_err(refused);
+    }
+    let service = super::queue::worktree_service_from_gcx(app.clone(), Some(source)).await;
+    let service = service.map_err(refused)?;
+    if matches!(tokio::fs::try_exists(&worktree.root).await, Ok(false)) {
+        return Err(format!(
+            "The folder of this chat's worktree is gone: {}. Refact did not create it, so it does not restore it either. Bring it back, or start a new chat.",
+            worktree.root.display()
+        ));
+    }
+    let current = service.confirm_adopted(worktree).await.map_err(refused)?;
+    if current != *worktree {
+        let mut session = session.lock().await;
+        session.emit(super::types::ChatEvent::ThreadUpdated {
+            params: serde_json::json!({"worktree": current}),
+        });
+        session.thread.worktree = Some(current);
+        session.increment_version();
+    }
+    Ok(())
+}
+
 pub(crate) fn changes_scope_identity(thread: &ThreadParams, patch: &serde_json::Value) -> bool {
     patch
         .get("task_meta")

@@ -2,6 +2,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::types::WorktreeMeta;
 
+use refact_core::worktree_meta::moved;
 pub use refact_core::worktree_meta::WorktreeThread;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +21,8 @@ pub struct ExecutionScope {
     root: PathBuf,
     source_workspace_root: PathBuf,
     repo_root: PathBuf,
+    /// Of the worktree and of the main checkout.
+    tops: (PathBuf, PathBuf),
 }
 
 struct PathCandidate {
@@ -31,11 +34,21 @@ struct PathCandidate {
 
 impl ExecutionScope {
     pub fn from_worktree(worktree: &WorktreeMeta) -> Self {
+        let mut real = worktree.clone();
+        for path in [
+            &mut real.root,
+            &mut real.source_workspace_root,
+            &mut real.repo_root,
+        ] {
+            *path = normalize_existing_or_lexical(path);
+        }
+        let (top, main) = real.tops();
         Self {
             worktree: worktree.clone(),
-            root: normalize_existing_or_lexical(&worktree.root),
-            source_workspace_root: normalize_existing_or_lexical(&worktree.source_workspace_root),
-            repo_root: normalize_existing_or_lexical(&worktree.repo_root),
+            tops: (top.to_path_buf(), main.to_path_buf()),
+            root: real.root,
+            source_workspace_root: real.source_workspace_root,
+            repo_root: real.repo_root,
         }
     }
 
@@ -59,6 +72,40 @@ impl ExecutionScope {
         vec![self.root.clone()]
     }
 
+    /// The top of the checkout. For an editor's worktree and a project in a subfolder, it is above the root.
+    pub fn checkout_root(&self) -> &Path {
+        &self.tops.0
+    }
+
+    /// Where the worktree has the project, with its settings and skills.
+    pub fn project_dir(&self) -> PathBuf {
+        let (top, main) = &self.tops;
+        moved(&self.source_workspace_root, main, top).unwrap_or_else(|| self.root.clone())
+    }
+
+    /// The project's folder below the root. The root of a worktree that Refact made is the top of the
+    /// repository, and the project may be in a subfolder.
+    fn project_folder(&self) -> &Path {
+        let folder = self.source_workspace_root.strip_prefix(&self.repo_root);
+        let folder = folder.ok().filter(|_| !self.worktree.is_adopted());
+        folder.unwrap_or(Path::new(""))
+    }
+
+    /// The place in the worktree of what the main checkout has at `path`. Paths are normalized.
+    pub fn in_worktree(&self, path: &Path) -> Option<PathBuf> {
+        let (top, main) = &self.tops;
+        // The worktree may lie in the main checkout.
+        match path.starts_with(top) {
+            true => Some(path.to_path_buf()),
+            false => moved(path, main, top),
+        }
+    }
+
+    /// The place in the main checkout of a path in the worktree.
+    pub fn in_main_checkout(&self, path: &Path) -> Option<PathBuf> {
+        moved(path, &self.tops.0, &self.tops.1)
+    }
+
     pub fn repo_root(&self) -> &Path {
         self.repo_root.as_path()
     }
@@ -76,9 +123,14 @@ impl ExecutionScope {
     }
 
     fn active_root_missing_error(&self) -> String {
+        let root = self.root.display();
+        if self.worktree.is_adopted() {
+            return format!(
+                "This chat's worktree '{root}' no longer exists. Refact did not create it and does not restore it: whoever removed it can bring it back. Do not continue editing; tell the user."
+            );
+        }
         format!(
-            "This chat's worktree '{}' no longer exists; it was merged or removed. Do not continue editing; report back or ask your parent to resume you.",
-            self.root.display()
+            "This chat's worktree '{root}' no longer exists; it was merged or removed. Do not continue editing; report back or ask your parent to resume you."
         )
     }
 
@@ -105,6 +157,20 @@ impl ExecutionScope {
         let raw_path = raw.map(PathBuf::from).unwrap_or_else(|| self.root.clone());
         let candidate = self.candidate_for_raw_path(&raw_path)?;
         self.finalize_candidate(&raw_path, candidate, true, true, false)
+    }
+
+    /// Where a command of the project runs: in the folder that is configured, or in the project's. One
+    /// of the main checkout stands for the same one in the worktree.
+    pub fn resolve_command_folder(&self, configured: Option<&str>) -> Result<ScopedPath, String> {
+        let mut folder = self.project_folder().join(configured.unwrap_or_default());
+        if folder.is_absolute() {
+            folder = normalize_existing_or_lexical(&folder);
+            if !self.is_engine_state_path(&folder) {
+                folder = self.in_worktree(&folder).unwrap_or(folder);
+            }
+        }
+        let candidate = self.candidate_for_raw_path(&folder)?;
+        self.finalize_candidate(&folder, candidate, true, true, false)
     }
 
     fn candidate_for_raw_path(&self, raw: &Path) -> Result<PathCandidate, String> {
@@ -138,19 +204,12 @@ impl ExecutionScope {
             });
         }
 
-        if normalized_raw.starts_with(&self.source_workspace_root) {
-            let relative = normalized_raw
-                .strip_prefix(&self.source_workspace_root)
-                .map_err(|e| {
-                    format!(
-                        "Failed to map source path '{}' into worktree '{}': {}",
-                        normalized_raw.display(),
-                        self.root.display(),
-                        e
-                    )
-                })?;
+        // An editor may keep its worktrees in the project's folder.
+        let is_of_project = normalized_raw.starts_with(&self.source_workspace_root)
+            && !normalized_raw.starts_with(self.checkout_root());
+        if let Some(path) = self.in_worktree(&normalized_raw).filter(|_| is_of_project) {
             return Ok(PathCandidate {
-                path: self.root.join(relative),
+                path,
                 used_absolute_path,
                 remapped_from: Some(normalized_raw),
                 outside_absolute_path: false,
@@ -352,6 +411,19 @@ mod tests {
         let outside = simplify_path(&fs::canonicalize(outside).unwrap());
         let repo = source.clone();
         (temp, root, source, repo, outside)
+    }
+
+    #[test]
+    fn a_missing_folder_is_explained_by_who_created_it() {
+        let (_temp, root, source, repo, _outside) = setup_dirs();
+        let mut scope = make_scope(&root, &source, &repo);
+        fs::remove_dir_all(&root).unwrap();
+        let own = scope.ensure_active_root().unwrap_err();
+        assert!(own.contains("merged or removed"), "{own}");
+        scope.worktree.kind = refact_core::worktree_meta::ADOPTED_WORKTREE_KIND.into();
+        let adopted = scope.ensure_active_root().unwrap_err();
+        assert!(adopted.contains("Refact did not create it"), "{adopted}");
+        assert!(!adopted.contains("merged"), "{adopted}");
     }
 
     #[test]

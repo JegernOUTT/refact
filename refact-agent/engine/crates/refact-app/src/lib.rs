@@ -1,3 +1,4 @@
+pub mod acp;
 pub mod cli_dispatch;
 pub mod daemon;
 #[cfg(all(feature = "desktop-spike", target_os = "linux", target_env = "gnu"))]

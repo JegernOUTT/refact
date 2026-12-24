@@ -787,7 +787,9 @@ fn requires_worker_authorization(method: &reqwest::Method, path: &str) -> bool {
                     .strip_prefix("/v1/chats/")
                     .and_then(|tail| tail.split_once('/'))
                     .is_some_and(|(id, action)| {
-                        !id.is_empty() && matches!(action, "commands" | "trajectory/continue")
+                        !id.is_empty()
+                            && (matches!(action, "commands" | "trajectory/continue" | "mcp-leases")
+                                || action.starts_with("mcp-leases/"))
                     })
         }
         _ => false,
@@ -1659,6 +1661,16 @@ mod tests {
                 (Method::POST, "/v1/chats/chat/commands", true),
                 (Method::GET, "/v1/chats/chat/commands", false),
                 (Method::POST, "/v1/chats/chat/commands/extra", false),
+                (Method::POST, "/v1/chats/chat/mcp-leases", true),
+                (Method::POST, "/v1/chats/chat/mcp-leases/lease/renew", true),
+                (
+                    Method::POST,
+                    "/v1/chats/chat/mcp-leases/lease/release",
+                    true,
+                ),
+                (Method::GET, "/v1/chats/chat/mcp-leases", false),
+                (Method::POST, "/v1/chats/chat/mcp-leases-extra", false),
+                (Method::POST, "/v1/chats//mcp-leases", false),
                 (Method::POST, "/v1/chats/chat/trajectory/continue", true),
                 (Method::GET, "/v1/chats/chat/trajectory/continue", false),
                 (Method::PUT, "/v1/chats/chat/trajectory/continue", false),

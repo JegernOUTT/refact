@@ -14,6 +14,9 @@ use crate::files_correction::get_project_dirs;
 use crate::yaml_configs::customization_registry::get_mode_config;
 use crate::yaml_configs::customization_types::ModeConfig;
 
+use refact_chat_api::{PromptOutcome, PromptOutcomeKind};
+use refact_core::chat_types::{AT_COMMAND_RESULT_EXTRA_KEY, REBUILT_SUMMARY_EXTRA_KEY};
+
 use super::content::parse_content_with_attachments;
 use super::generation::start_generation;
 use super::goal_verifier::{
@@ -46,10 +49,15 @@ pub(crate) async fn run_command_for_test(
 pub fn worktree_activation_message(worktree: &WorktreeMeta) -> ChatMessage {
     let branch = worktree.branch.as_deref().unwrap_or("unknown");
     let base = worktree.base_branch.as_deref().unwrap_or("unknown");
+    let landing = if worktree.is_adopted() {
+        "Refact did not create this worktree. Whoever did reviews and merges the changes, so leave them here."
+    } else {
+        "To merge completed work, call `worktree_merge` or use the Worktrees UI merge action."
+    };
     ChatMessage {
         role: "cd_instruction".to_string(),
         content: ChatContent::SimpleText(format!(
-            "💿 WORKTREE_ENABLED\n\nActive worktree scope is now ON for this chat.\n\n- Worktree id: `{}`\n- Branch: `{}`\n- Base/target branch: `{}`\n- Worktree root: `{}`\n- Source workspace root: `{}`\n\nEffects for this thread:\n- File reads, edits, shell commands, searches, and @file resolution should operate inside the worktree root unless a tool explicitly says otherwise.\n- Treat the main workspace as the merge target and do not edit it directly for this chat.\n- Use relative paths as usual; absolute paths outside the worktree may be rejected or remapped.\n- To merge completed work, call `worktree_merge` or use the Worktrees UI merge action.\n- If you need to leave the isolated scope, ask the user to detach the worktree first.",
+            "💿 WORKTREE_ENABLED\n\nActive worktree scope is now ON for this chat.\n\n- Worktree id: `{}`\n- Branch: `{}`\n- Base/target branch: `{}`\n- Worktree root: `{}`\n- Source workspace root: `{}`\n\nEffects for this thread:\n- File reads, edits, shell commands, searches, and @file resolution should operate inside the worktree root unless a tool explicitly says otherwise.\n- Treat the main workspace as the merge target and do not edit it directly for this chat.\n- Use relative paths as usual; absolute paths outside the worktree may be rejected or remapped.\n- {landing}\n- If you need to leave the isolated scope, ask the user to detach the worktree first.",
             worktree.id,
             branch,
             base,
@@ -122,7 +130,7 @@ async fn aborted_before_start_generation(
     session_arc: &Arc<AMutex<super::types::ChatSession>>,
 ) -> bool {
     let mut session = session_arc.lock().await;
-    if session.yield_to_queued_commands_at_boundary() {
+    if session.yield_next_step() {
         return true;
     }
     if !session.user_interrupt_flag.load(Ordering::SeqCst) {
@@ -1426,6 +1434,20 @@ pub fn validate_goal_control(session: &ChatSession, action: &str) -> Result<(), 
     };
     match action.trim().to_ascii_lowercase().as_str() {
         "pause" | "stop" => Ok(()),
+        "clear"
+            if session.project_goal_custody.is_some()
+                || session.task_goal_messages.is_some()
+                || matches!(goal.owner, Some(refact_chat_api::GoalOwner::Task { .. })) =>
+        {
+            Err(
+                "this goal belongs to a task and can't be cleared from the chat; stop it instead"
+                    .into(),
+            )
+        }
+        "clear" if goal_queued_for_install(session) => {
+            Err("a goal is being installed; try again when the turn ends".into())
+        }
+        "clear" => Ok(()),
         "resume" if !goal.active => Err(unowned_goal_error(session, "resume")),
         "resume"
             if matches!(
@@ -1436,8 +1458,45 @@ pub fn validate_goal_control(session: &ChatSession, action: &str) -> Result<(), 
             Ok(())
         }
         "resume" => Err("goal_control resume requires a paused or stopped goal".into()),
-        _ => Err("goal_control action must be pause, resume, or stop".into()),
+        _ => Err("goal_control action must be pause, resume, stop, or clear".into()),
     }
+}
+
+/// Removes the chat's own goal. Its row stays in the history, marked as cleared, and a note tells
+/// the model that the goal no longer applies.
+fn clear_goal(session: &mut ChatSession) -> Result<(), String> {
+    use crate::chat::goal_role::{goal_version, mark_cleared};
+    let view = refact_core::active_context::active_context(&session.messages)
+        .map_err(|error| error.to_string())?;
+    let mut messages = view.messages.clone();
+    let marked = messages
+        .iter_mut()
+        .enumerate()
+        .filter_map(|(index, message)| goal_version(message).map(|v| ((v, index), message)))
+        .max_by_key(|(latest, _)| *latest)
+        .is_some_and(|(_, message)| mark_cleared(message));
+    if !marked {
+        return Err(
+            "this goal was made from a plan of an older Refact version; stop it instead".into(),
+        );
+    }
+    session.messages =
+        refact_core::active_context::writeback_active_context(&session.messages, &view, &messages)
+            .map_err(|error| error.to_string())?;
+    session.refresh_persistence_history();
+    session.purge_goal_generated_wakes();
+    session.set_goal_projection(None);
+    session.set_goal_ledger(Vec::new());
+    session.goal_verification_blocked_until_ms = None;
+    session.add_message(internal_roles::event(
+        EventSubkind::GoalPursuit,
+        "chat.command.goal_control",
+        serde_json::json!({"kind": "cleared", "at_ms": epoch_ms_now()}),
+        "The user removed this chat's goal. It no longer applies.".to_string(),
+    ));
+    session.mark_persisted_runtime_changed();
+    session.emit_goal_status();
+    Ok(())
 }
 
 fn handle_goal_control_command(
@@ -1446,11 +1505,16 @@ fn handle_goal_control_command(
 ) -> Result<serde_json::Value, String> {
     validate_goal_control(session, &action)?;
     let normalized = action.trim().to_ascii_lowercase();
+    if normalized == "clear" {
+        session.clear_goal_stopped_by_abort_marker();
+        clear_goal(session)?;
+        return Ok(serde_json::json!({"action": normalized}));
+    }
     let status = match normalized.as_str() {
         "pause" => GoalStatus::Paused,
         "resume" => GoalStatus::Active,
         "stop" => GoalStatus::Stopped,
-        _ => return Err("goal_control action must be pause, resume, or stop".to_string()),
+        _ => return Err("goal_control action must be pause, resume, stop, or clear".to_string()),
     };
     if normalized == "resume"
         && !matches!(
@@ -1479,7 +1543,13 @@ fn handle_goal_control_command(
     }))
 }
 
-fn emit_goal_command_error(session: &mut ChatSession, error: String) {
+/// The command was accepted and then failed: its sender has to learn that too.
+fn emit_goal_command_error(session: &mut ChatSession, request_id: &str, error: String) {
+    session.emit(ChatEvent::Ack {
+        client_request_id: request_id.to_owned(),
+        accepted: false,
+        result: Some(serde_json::json!({"error": error})),
+    });
     session.append_error_message_deduped(&error);
     let event = session.runtime_update_event(
         SessionState::Error,
@@ -1514,7 +1584,7 @@ fn reference_for_thread(
     }
 }
 
-async fn worktree_service_from_gcx(
+pub(super) async fn worktree_service_from_gcx(
     app: AppState,
     requested_source_root: Option<&std::path::Path>,
 ) -> Result<WorktreeService, String> {
@@ -1595,8 +1665,12 @@ async fn add_thread_worktree_reference(
         }
     };
     let reference = reference_for_thread(chat_id, thread, &worktree.kind);
+    // The branch of an adopted worktree may have been switched meanwhile.
+    let is_same = |current: &WorktreeMeta| {
+        current == worktree || (worktree.is_adopted() && current.id == worktree.id)
+    };
     match service.validate_worktree_meta_strict(worktree).await {
-        Ok(validated) if &validated == worktree => {}
+        Ok(validated) if is_same(&validated) => {}
         _ => {
             warn!(
                 "Branch checkout identity changed for chat '{}'; retain current scope",
@@ -1606,7 +1680,7 @@ async fn add_thread_worktree_reference(
         }
     }
     match service.add_reference(&worktree.id, reference).await {
-        Ok(view) if &view.meta == worktree => Some(view.meta),
+        Ok(view) if is_same(&view.meta) => Some(view.meta),
         Ok(_) => {
             warn!("Branch checkout identity changed while adding reference; retain current scope");
             None
@@ -1998,6 +2072,8 @@ impl GoalWakePin {
 
 pub struct SelectedCommand {
     pub command: Option<CommandRequest>,
+    /// A prompt ended before this selection; the chat has to be saved with its outcome.
+    prompt_ended: bool,
     goal_wake: Option<GoalWakePin>,
     waiter: Option<Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
 }
@@ -2065,6 +2141,7 @@ pub async fn select_next_command(
         session.queue_notify.notify_one();
         return Some(SelectedCommand {
             command: None,
+            prompt_ended: false,
             goal_wake: None,
             waiter: Some(waiter),
         });
@@ -2077,6 +2154,7 @@ pub async fn select_next_command(
         || http_transition_reserved(&session)
         || crate::chat::context_rebuild::compression_attempt_active(&session);
 
+    let prompt_ended = !is_busy && session.settle_prompts();
     if !is_busy && session.command_queue.is_empty() {
         session.discard_superseded_goal_wake();
     }
@@ -2197,7 +2275,14 @@ pub async fn select_next_command(
                 }
             }
             reset_stale_abort_for_selected_turn(&mut session, &req.command);
-            if command_triggers_generation(&req.command) && !is_guarded_retry(&req.command) {
+            // A message ends the wait for agents or a timer once it is part of the turn: it may
+            // still be refused or stopped.
+            let keeps_wait =
+                matches!(req.command, ChatCommand::UserMessage { .. }) && session.waits_for_work();
+            if command_triggers_generation(&req.command)
+                && !is_guarded_retry(&req.command)
+                && !keeps_wait
+            {
                 session.set_runtime_state(SessionState::Idle, None);
             }
         }
@@ -2225,11 +2310,15 @@ pub async fn select_next_command(
             .get_mut()
             .unwrap()
             .claim_queued(&request.client_request_id);
+        if matches!(request.command, ChatCommand::UserMessage { .. }) {
+            session.claim_prompt(&request.client_request_id);
+        }
         session.commands_taken += 1;
         session.goal_wake_awaiting_preparation = goal_wake.is_some();
     }
     Some(SelectedCommand {
         command,
+        prompt_ended,
         goal_wake,
         waiter,
     })
@@ -2309,6 +2398,7 @@ async fn process_command_queue_inner(
                         release_settings_preparation(&mut session, &request_id);
                     }
                     session.commands_taken = 0;
+                    session.finish_early_stop();
                     session.goal_wake_awaiting_preparation = false;
                     session.queue_notify.notify_waiters();
                     session
@@ -2317,7 +2407,8 @@ async fn process_command_queue_inner(
                         .fetch_add(1, Ordering::Relaxed);
                     processor_running.store(false, Ordering::SeqCst);
                     session.state_changed.notify_waiters();
-                    !session.closed && !session.command_queue.is_empty()
+                    !session.closed
+                        && (!session.command_queue.is_empty() || session.has_open_prompts())
                 };
                 if restart {
                     if !processor_running.swap(true, Ordering::SeqCst) {
@@ -2342,7 +2433,7 @@ async fn process_command_queue_inner(
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    'commands: loop {
+    loop {
         super::refusal_followup::schedule(app.clone(), session_arc.clone());
         // Internal readiness resumes are not Regenerate commands: retain the
         // original command restrictions and consume the parked nonce exactly once.
@@ -2356,12 +2447,16 @@ async fn process_command_queue_inner(
         }
         let Some(SelectedCommand {
             command,
+            prompt_ended,
             goal_wake,
             waiter,
         }) = select_next_command(&session_arc).await
         else {
             return;
         };
+        if prompt_ended {
+            maybe_save_trajectory_background(app.clone(), session_arc.clone());
+        }
 
         if let Some(waiter) = waiter {
             waiter.await;
@@ -2382,7 +2477,9 @@ async fn process_command_queue_inner(
             command_taken_gate(&session_arc).await;
         }
 
-        let (turn_id, timing) = loop {
+        // A command that may not run ends like any other, below: what was meant for it, above all
+        // a Stop that came before its turn, must not reach the next one.
+        let (turn_id, timing, admitted) = loop {
             let wake_custody = match goal_wake.as_ref() {
                 Some(pin) => pin.check_custody(&app, &session_arc).await.ok(),
                 None => None,
@@ -2443,11 +2540,7 @@ async fn process_command_queue_inner(
                         .get(&session.chat_id)
                         .is_some_and(|owner| Arc::ptr_eq(owner, &session_arc))
                 }) {
-                    session.commands_taken = session.commands_taken.saturating_sub(1);
-                    release_settings_preparation(&mut session, &request.client_request_id);
-                    guard.active_request_id = None;
-                    session.queue_notify.notify_waiters();
-                    continue 'commands;
+                    break (None, None, false);
                 }
                 session.set_runtime_state(SessionState::Idle, None);
                 registry
@@ -2461,16 +2554,8 @@ async fn process_command_queue_inner(
                 .preparing_pin(&request.client_request_id)
                 .and_then(|pin| pin.timing.clone());
             if let Err(error) = prepare_guarded_command(&mut session, &request) {
-                session.commands_taken = session.commands_taken.saturating_sub(1);
-                session.queue_notify.notify_waiters();
-                release_settings_preparation(&mut session, &request.client_request_id);
-                guard.active_request_id = None;
                 reject_queued_command(&mut session, &request, error);
-                drop(session);
-                if let Some(timing) = timing {
-                    timing.finish();
-                }
-                continue 'commands;
+                break (None, timing, false);
             }
             let turn_id = if command_triggers_generation(&request.command) {
                 session.begin_turn_progress().inspect(|id| {
@@ -2480,7 +2565,7 @@ async fn process_command_queue_inner(
             } else {
                 None
             };
-            break (turn_id, timing);
+            break (turn_id, timing, true);
         };
         if turn_id.is_some() {
             let mut session = session_arc.lock().await;
@@ -2493,17 +2578,21 @@ async fn process_command_queue_inner(
         }
         let request_id = request.client_request_id.clone();
         let error_artifacts = session_arc.lock().await.error_artifact_fingerprint();
-        let outcome = super::request_timing::ACTIVE
-            .scope(
-                timing.clone(),
-                Box::pin(command_handlers::handle_selected_command(
-                    app.clone(),
-                    session_arc.clone(),
-                    request,
-                    goal_wake,
-                )),
-            )
-            .await;
+        let outcome = if admitted {
+            super::request_timing::ACTIVE
+                .scope(
+                    timing.clone(),
+                    Box::pin(command_handlers::handle_selected_command(
+                        app.clone(),
+                        session_arc.clone(),
+                        request,
+                        goal_wake,
+                    )),
+                )
+                .await
+        } else {
+            command_handlers::QueueCommandOutcome::Continue
+        };
         checkpoint_changed_error_artifacts(&app, &session_arc, error_artifacts).await;
         let parked = {
             let mut session = session_arc.lock().await;
@@ -2527,7 +2616,7 @@ async fn process_command_queue_inner(
                 refact_chat_history::trajectory_snapshot::SendReceiptDisposition::Completed
             };
             if !pinned && settings.sends.finish(&request_id, disposition) {
-                super::generation::record_send_receipt_completion(&mut session);
+                super::generation::keep_review_ticket(&mut session, ChatSession::increment_version);
             }
             session.state_changed.notify_waiters();
             if let Some(turn_id) = turn_id {
@@ -2550,6 +2639,7 @@ async fn process_command_queue_inner(
                 };
                 session.advance_turn_progress(turn_id, stage);
             }
+            session.finish_early_stop();
             parked
         };
         if !parked {
@@ -2651,6 +2741,12 @@ fn hidden_role_extra(msg: &ChatMessage) -> serde_json::Map<String, serde_json::V
         if msg.role == "user" {
             if let Some(stamp) = msg.extra.get(refact_chat_api::DELIVERY_EXTRA_KEY) {
                 extra.insert(refact_chat_api::DELIVERY_EXTRA_KEY.into(), stamp.clone());
+            }
+        }
+        // Without them the @-commands of earlier messages would run again.
+        for key in [AT_COMMAND_RESULT_EXTRA_KEY, REBUILT_SUMMARY_EXTRA_KEY] {
+            if let Some(mark) = msg.extra.get(key) {
+                extra.insert(key.into(), mark.clone());
             }
         }
         extra
@@ -2889,6 +2985,7 @@ async fn handle_cache_guard_tool_decisions(
         } else {
             session.set_runtime_state(SessionState::Idle, None);
             session.release_turn_only_state();
+            session.note_prompt_failure(PromptOutcome::new(PromptOutcomeKind::Declined));
         }
     }
 
@@ -3105,31 +3202,13 @@ async fn handle_regular_tool_decisions(
             matches
         });
         for call in &tool_calls {
-            if remaining
-                || !session.runtime.accepted_tool_ids.contains(&call.id)
-                || call.function.name != "agent_approval"
-            {
-                continue;
-            }
-            let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.function.arguments)
-            else {
-                continue;
-            };
-            if args.get("action").and_then(serde_json::Value::as_str) != Some("approve") {
-                continue;
-            }
-            let Some(request_id) = args.get("request_id").and_then(serde_json::Value::as_str)
-            else {
-                continue;
-            };
-            let now = crate::agents::approval::now_ms();
-            if let Ok(request) = app.agent_approvals.get(&session.thread.id, request_id, now) {
-                let _ = app.agent_approvals.grant_user_once(
+            if !remaining && session.runtime.accepted_tool_ids.contains(&call.id) {
+                crate::agents::approval::grant_by_user(
+                    &app,
                     &session.thread.id,
-                    request_id,
-                    request.run_generation,
                     &call.id,
-                    now,
+                    &call.function.name,
+                    &call.function.arguments,
                 );
             }
         }
@@ -3200,6 +3279,19 @@ async fn handle_regular_tool_decisions(
     .await;
 }
 
+/// The stop has closed the run's calls and set the chat's state. What the run still left behind must not
+/// reach the next one.
+fn leave_stopped_run(
+    app: &AppState,
+    session_arc: &Arc<AMutex<ChatSession>>,
+    mut session: tokio::sync::MutexGuard<'_, ChatSession>,
+) {
+    session.drain_post_tool_side_effects();
+    session.release_turn_only_state();
+    drop(session);
+    maybe_save_trajectory_background(app.clone(), session_arc.clone());
+}
+
 async fn execute_regular_tool_calls(
     app: AppState,
     session_arc: Arc<AMutex<ChatSession>>,
@@ -3238,6 +3330,9 @@ async fn execute_regular_tool_calls(
 
         {
             let mut session = session_arc.lock().await;
+            if session.is_run_stopped() {
+                return leave_stopped_run(&app, &session_arc, session);
+            }
             session.set_runtime_state(SessionState::ExecutingTools, None);
         }
 
@@ -3262,6 +3357,9 @@ async fn execute_regular_tool_calls(
 
         if super::session_runtime::board_execution_interrupted(&*session_arc.lock().await) {
             let mut session = session_arc.lock().await;
+            if session.is_run_stopped() {
+                return leave_stopped_run(&app, &session_arc, session);
+            }
             for message in tool_results {
                 session.add_message(message);
             }
@@ -3290,6 +3388,9 @@ async fn execute_regular_tool_calls(
         let mut verify_completion = false;
         {
             let mut session = session_arc.lock().await;
+            if session.is_run_stopped() {
+                return leave_stopped_run(&app, &session_arc, session);
+            }
             for result_msg in tool_results {
                 session.add_message(result_msg);
             }
@@ -3350,6 +3451,7 @@ async fn execute_regular_tool_calls(
                 GoalCompletionGateOutcome::Passthrough
                     | GoalCompletionGateOutcome::VerificationUnavailable
             ) {
+                session_arc.lock().await.note_prompt_ended_by_tool();
                 maybe_save_trajectory_background(app.clone(), session_arc.clone());
                 return;
             }
@@ -3364,6 +3466,7 @@ async fn execute_regular_tool_calls(
                 }
                 GoalCompletionGateOutcome::Finalized => {}
                 GoalCompletionGateOutcome::Rearmed | GoalCompletionGateOutcome::Waiting => {
+                    session_arc.lock().await.note_prompt_ended_by_tool();
                     maybe_save_trajectory_background(app.clone(), session_arc.clone());
                     return;
                 }
@@ -3387,6 +3490,7 @@ async fn execute_regular_tool_calls(
         }
 
         if was_aborted || tool_initiated_stop {
+            session_arc.lock().await.note_prompt_ended_by_tool();
             return;
         }
     } else {
@@ -3398,6 +3502,7 @@ async fn execute_regular_tool_calls(
             let mut session = session_arc.lock().await;
             session.set_runtime_state(SessionState::Idle, None);
             session.release_turn_only_state();
+            session.note_prompt_failure(PromptOutcome::new(PromptOutcomeKind::Declined));
         }
         maybe_save_trajectory_background(app.clone(), session_arc.clone());
         super::refusal_followup::schedule(app, session_arc);
@@ -3543,6 +3648,26 @@ mod tests {
     }
 
     #[test]
+    fn copies_keep_what_decides_whether_at_commands_run() {
+        let mut result = ChatMessage::new("context_file".into(), "text".into());
+        let mut summary = ChatMessage::new("user".into(), "It said @file a.md".into());
+        result
+            .extra
+            .insert(AT_COMMAND_RESULT_EXTRA_KEY.into(), json!(true));
+        summary
+            .extra
+            .insert(REBUILT_SUMMARY_EXTRA_KEY.into(), json!({}));
+        for message in [result, summary] {
+            for copy in [
+                sanitize_message_for_branch(&message),
+                sanitize_message_for_restore(&message),
+            ] {
+                assert_eq!(copy.extra, message.extra);
+            }
+        }
+    }
+
+    #[test]
     fn author_stamp_survives_trusted_branch_and_model_switch_but_not_client_restore() {
         let stamp = refact_chat_api::MessageAuthor {
             id: "a".into(),
@@ -3569,7 +3694,7 @@ mod tests {
     fn goal_command_error_is_persisted_without_recovery() {
         let mut session = ChatSession::new("goal-error".into());
         let mut rx = session.subscribe();
-        emit_goal_command_error(&mut session, "goal cannot resume".into());
+        emit_goal_command_error(&mut session, "resume", "goal cannot resume".into());
         assert_eq!(session.runtime.state, SessionState::Idle);
         assert!(session.runtime.recovery.is_none());
         assert_eq!(session.messages.len(), 1);
@@ -8463,6 +8588,7 @@ mod tests {
         let response = super::super::handlers::handle_v1_chat_cancel_queued(
             axum::extract::State(app),
             axum::extract::Path(("queued-cancel".into(), "cancelled".into())),
+            Default::default(),
         )
         .await
         .unwrap();
@@ -9664,6 +9790,119 @@ mod tests {
         let error = handle_set_goal_command(&mut session, "Again".to_string(), None, None, None)
             .unwrap_err();
         assert_eq!(error, "goal already exists; use update_goal");
+    }
+
+    #[test]
+    fn a_cleared_goal_stays_gone_after_a_reload_and_leaves_nothing_to_the_next_one() {
+        use refact_chat_api::GoalOwner;
+        let mut session = ChatSession::new("goal-clear".to_string());
+        assert!(validate_goal_control(&session, "clear").is_err());
+        let budget = GoalBudget {
+            supervised: true,
+            max_turns: Some(7),
+            ..Default::default()
+        };
+        handle_set_goal_command(&mut session, "Old".to_string(), Some(budget), None, None).unwrap();
+        session.goal.as_mut().unwrap().progress.turns_used = 5;
+        session.delivery_wake_sources.insert("goal");
+
+        let own = session.goal.as_ref().unwrap().owner.clone();
+        session.goal.as_mut().unwrap().owner = Some(GoalOwner::Task {
+            id: "task".into(),
+        });
+        assert!(handle_goal_control_command(&mut session, "clear".into()).is_err());
+        assert!(session.goal.is_some());
+        session.goal.as_mut().unwrap().owner = own;
+
+        let mut events = session.subscribe();
+        handle_goal_control_command(&mut session, "clear".into()).unwrap();
+        let projections: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .map(|raw| serde_json::from_str::<serde_json::Value>(&raw).unwrap())
+            .filter_map(|event| event.get("goal_projection").cloned())
+            .collect();
+        assert_eq!(projections.last(), Some(&json!({"goal": null})));
+        assert!(session.goal.is_none() && !session.goal_active);
+        assert!(session.goal_ledger.is_empty());
+        assert!(!session.delivery_wake_sources.contains("goal"));
+        assert!(super::super::goal_snapshot_from_messages(&session.messages, None).is_none());
+        assert!(handle_goal_control_command(&mut session, "resume".into()).is_err());
+
+        handle_set_goal_command(&mut session, "New".to_string(), None, None, None).unwrap();
+        let goal = session.goal.as_ref().unwrap();
+        assert_eq!((goal.active, goal.progress.turns_used), (true, 0));
+        assert_eq!(goal.budget.max_turns, None);
+        let reloaded = super::super::goal_snapshot_from_messages(&session.messages, None).unwrap();
+        assert_eq!(reloaded.version, goal.version);
+    }
+
+    #[tokio::test]
+    async fn a_goal_or_branch_command_that_fails_later_is_refused_to_its_sender() {
+        let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+        let open = |id: &str| {
+            let (app, id) = (app.clone(), id.to_owned());
+            async move {
+                let session = Arc::new(AMutex::new(ChatSession::new(id.clone())));
+                let mut sessions = app.chat.sessions.write().await;
+                sessions.insert(id, session.clone());
+                session
+            }
+        };
+        let session = open("refused-command").await;
+        open("branch-source").await;
+        handle_set_goal_command(
+            &mut *session.lock().await,
+            "Held".to_string(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        for (name, command) in [
+            (
+                "set_goal",
+                ChatCommand::SetGoal {
+                    content: "Again".into(),
+                    budget: None,
+                    criteria: None,
+                    plan: None,
+                },
+            ),
+            (
+                "goal_control",
+                ChatCommand::GoalControl {
+                    action: "resume".into(),
+                    work: None,
+                },
+            ),
+            (
+                "branch without a message",
+                ChatCommand::BranchFromChat {
+                    source_chat_id: "branch-source".into(),
+                    up_to_message_id: "missing".into(),
+                    member_owner: None,
+                },
+            ),
+            (
+                "branch without a chat",
+                ChatCommand::BranchFromChat {
+                    source_chat_id: "../elsewhere".into(),
+                    up_to_message_id: "missing".into(),
+                    member_owner: None,
+                },
+            ),
+        ] {
+            let mut events = session.lock().await.subscribe();
+            let mut request = make_request(command);
+            request.client_request_id = name.into();
+            run_command_for_test(app.clone(), session.clone(), request).await;
+            let refused: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+                .map(|raw| serde_json::from_str::<serde_json::Value>(&raw).unwrap())
+                .filter(|event| event["type"] == "ack" && event["client_request_id"] == name)
+                .collect();
+            assert_eq!(refused.len(), 1, "{name}");
+            assert_eq!(refused[0]["accepted"], false, "{name}");
+            assert!(refused[0]["result"]["error"].is_string(), "{name}");
+        }
     }
 
     #[test]

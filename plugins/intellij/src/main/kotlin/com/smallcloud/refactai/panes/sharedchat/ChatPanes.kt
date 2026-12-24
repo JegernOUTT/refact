@@ -16,7 +16,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 import javax.swing.JComponent
 import javax.swing.JPanel
 
-class ChatPanes(val project: Project) : Disposable {
+class ChatPanes internal constructor(
+    val project: Project,
+    private val createPane: (Project) -> SharedChatPane,
+) : Disposable {
+    constructor(project: Project) : this(project, ::SharedChatPane)
+
     private val logger = Logger.getInstance(ChatPanes::class.java)
     private var component: JComponent? = null
     private var pane: SharedChatPane? = null
@@ -25,13 +30,14 @@ class ChatPanes(val project: Project) : Disposable {
     }
     private val isRecreating = AtomicBoolean(false)
     private var pendingDaemonDiagnostics = false
+    private var pendingChatId: String? = null
     private var focusOnMount = false
 
     private fun setupPanes() {
         invokeLater {
             holder.removeAll()
             try {
-                pane = SharedChatPane(project).also { Disposer.register(this, it) }
+                pane = createPane(project).also { Disposer.register(this, it) }
                 pane?.let { mount(it) }
 
                 // Set up mode switch callback for dynamic crash recovery
@@ -42,6 +48,7 @@ class ChatPanes(val project: Project) : Disposable {
                     pendingDaemonDiagnostics = false
                     pane?.openDaemonDiagnostics()
                 }
+                pendingChatId?.let { switchToThread(it) }
 
                 holder.revalidate()
                 holder.repaint()
@@ -73,12 +80,13 @@ class ChatPanes(val project: Project) : Disposable {
                     )
                     ?.notify(project)
 
+                pendingChatId = pane?.unopenedChatId()
                 pane?.let { Disposer.dispose(it) }
                 pane = null
                 component = null
                 holder.removeAll()
 
-                pane = SharedChatPane(project).also { Disposer.register(this, it) }
+                pane = createPane(project).also { Disposer.register(this, it) }
                 pane?.let { mount(it) }
 
                 pane?.chatWebView?.setModeSwitchCallback {
@@ -89,6 +97,7 @@ class ChatPanes(val project: Project) : Disposable {
                         }
                     }
                 }
+                pendingChatId?.let { switchToThread(it) }
 
                 holder.revalidate()
                 holder.repaint()
@@ -174,7 +183,9 @@ class ChatPanes(val project: Project) : Disposable {
     }
 
     fun switchToThread(chatId: String) {
-        pane?.switchToThread(chatId)
+        val current = pane
+        pendingChatId = if (current == null) chatId else null
+        current?.switchToThread(chatId)
     }
 
     fun openDaemonDiagnostics() {

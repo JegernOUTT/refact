@@ -267,6 +267,41 @@ fn first_write_capture_respects_limits() {
 }
 #[cfg(unix)]
 #[test]
+fn a_link_that_moves_or_goes_is_recorded_without_its_target() {
+    let t = Temp::new();
+    let captures = Temp::new();
+    std::fs::write(t.0.join("target"), "secret").unwrap();
+    for link in ["removed", "moved"] {
+        std::os::unix::fs::symlink(t.0.join("target"), t.0.join(link)).unwrap();
+    }
+    let mut f = HostFs::new(HostFsConfig {
+        project_root: t.0.clone(),
+        capture_dir: Some(captures.0.clone()),
+        ..Default::default()
+    });
+    f.handle(OsFunctionCall::Unlink("removed".into())).unwrap();
+    f.handle(rename_call(&t.0.join("moved"), &t.0.join("new")))
+        .unwrap();
+    let recorded: BTreeMap<_, _> = f
+        .take_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            KernelEvent::WriteCapture {
+                path,
+                original,
+                ..
+            } => Some((path, original)),
+            _ => None,
+        })
+        .collect();
+    let of = |name: &str| recorded.get(&*t.0.join(name).to_string_lossy());
+    assert!(matches!(of("removed"), Some(WriteOriginal::Link)));
+    assert!(matches!(of("moved"), Some(WriteOriginal::Link)));
+    assert!(matches!(of("new"), Some(WriteOriginal::Missing)));
+    assert_eq!(std::fs::read_dir(&captures.0).unwrap().count(), 0);
+}
+#[cfg(unix)]
+#[test]
 fn follows_symlinks_outside_project() {
     let t = Temp::new();
     let outside = Temp::new();
@@ -2437,6 +2472,60 @@ fn captures(events: &[KernelEvent]) -> Vec<(PathBuf, WriteOriginal)> {
             _ => None,
         })
         .collect()
+}
+
+#[test]
+fn a_new_folder_is_recorded_as_new_with_those_above_it() {
+    let t = Temp::new();
+    std::fs::create_dir(t.0.join("old")).unwrap();
+    let mut f = t.fs();
+    for path in ["old", "old/a/b"] {
+        f.handle(mkdir_call(&t.0.join(path), true, true)).unwrap();
+    }
+    f.handle(mkdir_call(&t.0.join("c"), false, false)).unwrap();
+    let recorded = captures(&f.take_events());
+    let is_new = |(_, original): &(_, WriteOriginal)| matches!(original, WriteOriginal::Missing);
+    assert!(recorded.iter().all(is_new), "{recorded:?}");
+    let mut folders: Vec<_> = recorded.into_iter().map(|(path, _)| path).collect();
+    folders.sort();
+    assert_eq!(
+        folders,
+        ["c", "old/a", "old/a/b"].map(|name| t.0.join(name))
+    );
+}
+
+#[test]
+fn what_is_in_a_folder_that_moved_is_looked_at_anew() {
+    let t = Temp::new();
+    let captures_dir = Temp::new();
+    for folder in ["d", "e"] {
+        std::fs::create_dir(t.0.join(folder)).unwrap();
+        std::fs::write(t.0.join(folder).join("x"), folder).unwrap();
+    }
+    let mut f = HostFs::new(HostFsConfig {
+        project_root: t.0.clone(),
+        capture_dir: Some(captures_dir.0.clone()),
+        ..Default::default()
+    });
+    write(&mut f, "d/x", "1");
+    for (from, to) in [("d", "old"), ("e", "d")] {
+        f.handle(rename_call(&t.0.join(from), &t.0.join(to)))
+            .unwrap();
+    }
+    write(&mut f, "d/x", "2");
+    write(&mut f, "d/x", "3");
+    let x = t.0.join("d/x");
+    let recorded = captures(&f.take_events()).into_iter();
+    let texts: Vec<_> = recorded
+        .filter(|(path, _)| *path == x)
+        .map(|(_, original)| match original {
+            WriteOriginal::File {
+                capture_path,
+            } => std::fs::read_to_string(capture_path).unwrap(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(texts, ["d", "e"]);
 }
 
 #[test]

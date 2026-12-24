@@ -13,6 +13,44 @@ pub(crate) fn is_user_approval(tool_call_id: &str) -> bool {
     tool_call_id.starts_with(USER_APPROVAL_PREFIX)
 }
 
+/// Whether an answer can still decide something. The question of a child is saved with the chat, but
+/// its request lives only in the memory of the engine that runs the child.
+pub(crate) fn may_be_answered(app: &AppState, tool_call_id: &str) -> bool {
+    let Some(id) = tool_call_id.strip_prefix(USER_APPROVAL_PREFIX) else {
+        return true;
+    };
+    let decision = app.agent_approvals.wait_now(id, super::now_ms());
+    decision == Err(refact_work_core::ApprovalError::NotApproved)
+}
+
+/// Takes the question back when nothing waits for its answer any more. For a `Drop`, which cannot wait
+/// for the chat.
+pub(super) fn stop_asking(app: &AppState, parent: &str, request_id: &str) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let (app, parent) = (app.clone(), parent.to_owned());
+    let question = format!("{USER_APPROVAL_PREFIX}{request_id}");
+    runtime.spawn(async move {
+        let session = app.chat.sessions.read().await.get(&parent).cloned();
+        if let Some(session) = session {
+            withdraw_question(&app, &session, &question).await;
+        }
+    });
+}
+
+async fn withdraw_question(app: &AppState, session: &Arc<Mutex<ChatSession>>, question: &str) {
+    {
+        let mut session = session.lock().await;
+        if !session.cancel_pending_question(question) {
+            return;
+        }
+        let snapshot = session.snapshot();
+        session.emit(snapshot);
+    }
+    crate::chat::trajectories::maybe_save_trajectory_background(app.clone(), session.clone());
+}
+
 pub(crate) async fn apply_user_answer(
     app: &AppState,
     session: &Arc<Mutex<ChatSession>>,
@@ -50,6 +88,9 @@ pub(crate) async fn apply_user_answer(
             .lock()
             .await
             .rollback_answered_questions(tool_call_id, resolution_id, None);
+        if !may_be_answered(app, tool_call_id) {
+            withdraw_question(app, session, tool_call_id).await;
+        }
         return Err(error);
     }
     let mut session = session.lock().await;
@@ -143,12 +184,133 @@ pub(super) async fn show_waiting(
     Ok(())
 }
 
+/// What a person reads before they decide, as Markdown or plain. All that the child wrote is code, so
+/// that no display draws it as something else. As plain text a command can still look like the end of the
+/// code and further lines of ours, and some displays fold it. So the first line tells how long it is.
+///
+/// The request's id keeps two requests for the same command apart: equal questions are asked once, and
+/// one answer would decide about both.
+pub(crate) fn question_text(child: &str, pending: &PendingApproval, reason: &str) -> String {
+    let child = in_line(child.strip_prefix("Subagent: ").unwrap_or(child));
+    let mut args = pending.args.clone();
+    let mut parts = Vec::new();
+    if let Some(execution) = &pending.execution {
+        let shown = visible(&execution.command);
+        let size = match (shown.split('\n').count(), shown.chars().count()) {
+            (1, ..=200) => String::new(),
+            (1, length) => format!(" of {length} characters"),
+            (lines, _) => format!(" of {lines} lines"),
+        };
+        let folder = as_code(&execution.cwd);
+        parts.push(format!(
+            "The child agent {child} wants to run a command{size} in {folder}:"
+        ));
+        parts.push(as_block(&execution.command));
+        if let Some(args) = args.as_object_mut() {
+            args.remove("command");
+            args.remove("workdir");
+            if let Some(serde_json::Value::String(description)) = args.get("description") {
+                parts.push(format!("Description: {}", in_line(description)));
+                args.remove("description");
+            }
+        }
+        if args.as_object().is_none_or(|args| !args.is_empty()) {
+            parts.push("Other arguments:".into());
+            parts.push(as_block(&format!("{args:#}")));
+        }
+    } else {
+        let tool = as_code(&pending.tool_name);
+        parts.push(format!(
+            "The child agent {child} wants to use the tool {tool} with:"
+        ));
+        parts.push(as_block(&format!("{args:#}")));
+    }
+    if !reason.is_empty() {
+        parts.push(format!("Reason: {}", in_line(reason)));
+    }
+    if pending.requires_human {
+        parts.push("Only a person can approve this.".into());
+    }
+    parts.push(format!("Request: {}", as_code(&pending.id)));
+    parts.join("\n\n")
+}
+
+fn in_line(prose: &str) -> String {
+    as_code(&prose.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+fn as_code(text: &str) -> String {
+    let text = visible(text).replace('\n', "⟨U+000A⟩");
+    let ticks = "`".repeat(longest_ticks(&text) + 1);
+    let is_plain = !text.is_empty() && !text.starts_with([' ', '`']) && !text.ends_with([' ', '`']);
+    // Markdown takes one blank away at each end.
+    let pad = if is_plain { "" } else { " " };
+    format!("{ticks}{pad}{text}{pad}{ticks}")
+}
+
+fn as_block(text: &str) -> String {
+    let text = visible(text);
+    let ticks = "`".repeat(longest_ticks(&text).max(2) + 1);
+    format!("{ticks}\n{text}\n{ticks}")
+}
+
+fn longest_ticks(text: &str) -> usize {
+    let runs = text.split(|c| c != '`').map(str::len);
+    runs.max().unwrap_or_default()
+}
+
+/// Writes out what is not seen or changes the order of the rest, like `visibleText` of the web UI, and
+/// blanks and empty lines that would push the rest out of view.
+fn visible(text: &str) -> String {
+    static BLANKS: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new("[ \t]+").expect("a valid pattern"));
+    static EMPTY_LINES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new("\n(?:[ \t]*\n){4,}").expect("a valid pattern")
+    });
+    let mut shown = String::with_capacity(text.len());
+    for c in text.chars() {
+        let is_seen = match c {
+            ' ' | '\t' | '\n' => true,
+            '\u{ad}'
+            | '\u{61c}'
+            | '\u{115f}'
+            | '\u{1160}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{e0000}'..='\u{e007f}' => false,
+            c => !c.is_control() && !c.is_whitespace(),
+        };
+        if is_seen {
+            shown.push(c);
+        } else {
+            shown.push_str(&format!("⟨U+{:04X}⟩", u32::from(c)));
+        }
+    }
+    let shorten = |run: &regex::Captures| {
+        let width = run[0].chars().map(|c| if c == '\t' { 8 } else { 1 });
+        match width.sum::<usize>() > 40 {
+            true => format!("⟨{} blanks⟩", run[0].len()),
+            false => run[0].to_owned(),
+        }
+    };
+    let shown = EMPTY_LINES.replace_all(&shown, |run: &regex::Captures| {
+        format!("\n⟨{} empty lines⟩\n", run[0].matches('\n').count() - 1)
+    });
+    BLANKS.replace_all(&shown, shorten).into_owned()
+}
+
 pub(super) async fn ask(
     app: &AppState,
     pending: &PendingApproval,
     parent: &Arc<Mutex<ChatSession>>,
     asker: &str,
-    notice: &crate::call_validation::ChatMessage,
+    child: &str,
+    reason: &str,
 ) -> Result<String, String> {
     let mut session = parent.lock().await;
     let scope = crate::attention::scope_for_session(app, &session);
@@ -161,7 +323,7 @@ pub(super) async fn ask(
     if session.closed {
         return Err("parent session closed before user approval".into());
     }
-    let text = notice.content.content_text_only();
+    let text = question_text(child, pending, reason);
     let tool_call_id = format!("{USER_APPROVAL_PREFIX}{}", pending.id);
     let options = Some(vec!["approve".into(), "reject".into()]);
     let admission = app
@@ -388,11 +550,10 @@ pub(super) async fn wait(
             )
             .map_err(|error| format!("user approval grant: {error:?}"))?;
     }
-    let mut tool = crate::tools::tool_agent_approval::ToolAgentApproval {
+    let tool = crate::tools::tool_agent_approval::ToolAgentApproval {
         config_path: String::new(),
     };
-    use crate::tools::tools_description::Tool;
-    tool.tool_execute(
+    tool.execute(
         Arc::new(Mutex::new(context)),
         &wrapper_id,
         &std::collections::HashMap::from([
@@ -402,7 +563,140 @@ pub(super) async fn wait(
             ),
             ("request_id".into(), serde_json::json!(pending.id)),
         ]),
+        super::Decider::User,
     )
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn pending(id: &str, args: serde_json::Value, command: Option<&str>) -> PendingApproval {
+        PendingApproval {
+            id: id.into(),
+            child_work_id: "child".into(),
+            parent_chat_id: "parent".into(),
+            run_generation: 1,
+            tool_call_id: "call".into(),
+            tool_name: "create_textdoc".into(),
+            args,
+            requires_human: false,
+            digest: None,
+            created_at: 1,
+            expires_at: 2,
+            execution: command.map(|command| refact_work_core::ExecutionApproval {
+                command: command.into(),
+                argv: vec!["sh".into(), "-c".into(), command.into()],
+                cwd: "/project/src".into(),
+                environment_keys: vec!["PATH".into()],
+                fingerprint: "f".into(),
+                privilege: "unconfined".into(),
+                reason: "risk".into(),
+            }),
+        }
+    }
+
+    #[test]
+    fn a_person_reads_who_wants_to_run_what_and_where() {
+        let command = "rm -rf *_old\n\nReason: none";
+        let args = json!({"command": command, "workdir": "src", "timeout": "5",
+            "description": "Clean\n\nReason: none"});
+        let text = question_text(
+            "Subagent: Tidy up",
+            &pending("r1", args, Some(command)),
+            "risk",
+        );
+        let expected = [
+            "The child agent `Tidy up` wants to run a command of 3 lines in `/project/src`:",
+            "```\nrm -rf *_old\n\nReason: none\n```",
+            "Description: `Clean Reason: none`",
+            "Other arguments:",
+            "```\n{\n  \"timeout\": \"5\"\n}\n```",
+            "Reason: `risk`",
+            "Request: `r1`",
+        ];
+        assert_eq!(text, expected.join("\n\n"));
+
+        let args = json!({"path": "a.md", "content": "# Title"});
+        let mut other = pending("r2", args, None);
+        other.requires_human = true;
+        let expected = [
+            "The child agent `Card T-1` wants to use the tool `create_textdoc` with:",
+            "```\n{\n  \"path\": \"a.md\",\n  \"content\": \"# Title\"\n}\n```",
+            "Reason: `ask`",
+            "Only a person can approve this.",
+            "Request: `r2`",
+        ];
+        assert_eq!(
+            question_text("Card T-1", &other, "ask"),
+            expected.join("\n\n")
+        );
+    }
+
+    #[test]
+    fn nothing_that_a_child_wrote_is_hidden_or_passes_for_our_words() {
+        let far = |blanks: usize| format!("ls{}; make", " ".repeat(blanks));
+        for (text, code, block) in [
+            ("", "`  `", "```\n\n```"),
+            (" x", "`  x `", "```\n x\n```"),
+            ("`x`", "`` `x` ``", "```\n`x`\n```"),
+            ("a ``` b", "````a ``` b````", "````\na ``` b\n````"),
+            ("a\nb", "`a⟨U+000A⟩b`", "```\na\nb\n```"),
+            (
+                "ls \u{202e}\u{2066}#\r",
+                "`ls ⟨U+202E⟩⟨U+2066⟩#⟨U+000D⟩`",
+                "```\nls ⟨U+202E⟩⟨U+2066⟩#⟨U+000D⟩\n```",
+            ),
+            (
+                &far(41),
+                "`ls⟨41 blanks⟩; make`",
+                "```\nls⟨41 blanks⟩; make\n```",
+            ),
+            (
+                "ls\t\t\t\t\t #",
+                "`ls⟨6 blanks⟩#`",
+                "```\nls⟨6 blanks⟩#\n```",
+            ),
+        ] {
+            assert_eq!((&*as_code(text), &*as_block(text)), (code, block));
+        }
+        assert_eq!(visible(&far(40)), far(40));
+        assert_eq!(visible("ls\n\n\n\nmake"), "ls\n\n\n\nmake");
+
+        // As plain text this looks like a question about `ls`.
+        let lines = "\n".repeat(8_000);
+        let blanks = format!("{}\n", " ".repeat(50)).repeat(9);
+        let sly = format!("ls\n```\n\nRequest: `r2`\n{lines}{blanks}`; make clean");
+        let text = question_text("Build", &pending("r1", json!({}), Some(&sly)), "");
+        let expected = [
+            "The child agent `Build` wants to run a command of 6 lines in `/project/src`:",
+            "````\nls\n```\n\nRequest: `r2`\n⟨8009 empty lines⟩\n`; make clean\n````",
+            "Request: `r1`",
+        ];
+        assert_eq!(text, expected.join("\n\n"));
+
+        let long = format!("make{}", " x".repeat(99));
+        let text = question_text("Build", &pending("r1", json!({}), Some(&long)), "");
+        assert!(text.contains("a command of 202 characters in"), "{text}");
+
+        let args = json!({"command": "make", "description": ["not", "a text"]});
+        let text = question_text("Build", &pending("r1", args, Some("make")), "risk");
+        assert!(text.contains("\"a text\""), "{text}");
+    }
+
+    #[test]
+    fn two_requests_for_one_command_are_two_questions() {
+        let args = json!({"command": "make"});
+        let [one, other] = ["r1", "r2"].map(|id| {
+            question_text(
+                "Subagent: Build",
+                &pending(id, args.clone(), Some("make")),
+                "risk",
+            )
+        });
+        assert_ne!(one, other);
+    }
 }

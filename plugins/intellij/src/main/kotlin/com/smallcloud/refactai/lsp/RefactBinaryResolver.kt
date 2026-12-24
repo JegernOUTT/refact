@@ -126,6 +126,12 @@ internal fun sharedRefactBinaryPath(homeDir: Path, osName: String = System.getPr
     return homeDir.resolve(".refact").resolve("bin").resolve(refactBinaryName(osName)).toAbsolutePath().normalize()
 }
 
+internal fun preferSharedBinary(resolved: Path, pluginDir: Path?, shared: () -> Path?): Path {
+    val insidePlugin = pluginDir != null &&
+        resolved.toAbsolutePath().normalize().startsWith(pluginDir.toAbsolutePath().normalize())
+    return if (insidePlugin) shared() ?: resolved else resolved
+}
+
 internal fun refactReleaseTarget(osName: String = System.getProperty("os.name"), arch: String = System.getProperty("os.arch")): String {
     val os = osName.lowercase()
     val normalizedArch = when (arch.lowercase()) {

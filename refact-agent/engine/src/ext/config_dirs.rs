@@ -53,6 +53,26 @@ pub async fn get_skill_roots(
     get_skill_roots_for_projects(&app, projects).await
 }
 
+/// `get_skill_roots` for the chat itself: with the folders an editor lends to it.
+pub async fn get_chat_skill_roots(
+    app: AppState,
+    scope: Option<&crate::worktrees::scope::ExecutionScope>,
+    chat_id: &str,
+) -> crate::ext::skills::SkillRoots {
+    let projects = skill_project_dirs(&app, scope).await;
+    get_chat_skill_roots_for_projects(&app, projects, chat_id).await
+}
+
+pub(crate) async fn get_chat_skill_roots_for_projects(
+    app: &AppState,
+    projects: Vec<std::path::PathBuf>,
+    chat_id: &str,
+) -> crate::ext::skills::SkillRoots {
+    let mut roots = super::lent_skills::roots(app, chat_id);
+    roots.extend(get_skill_roots_for_projects(app, projects).await.0);
+    crate::ext::skills::SkillRoots(roots)
+}
+
 pub(crate) async fn get_skill_roots_for_projects(
     app: &AppState,
     projects: Vec<std::path::PathBuf>,
@@ -169,9 +189,10 @@ pub async fn skill_project_dirs(
     app: &AppState,
     scope: Option<&crate::worktrees::scope::ExecutionScope>,
 ) -> Vec<std::path::PathBuf> {
-    let mut dirs =
-        crate::files_correction::get_project_dirs_with_execution_scope(app.gcx.clone(), scope)
-            .await;
+    let mut dirs = match scope.filter(|scope| scope.is_enforced()) {
+        Some(scope) => vec![scope.project_dir()],
+        None => crate::files_correction::get_unscoped_project_dirs(app.gcx.clone()).await,
+    };
     dirs.sort();
     dirs.dedup();
     dirs

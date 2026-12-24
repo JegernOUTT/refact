@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use refact_core::chat_types::{AgentEndpoint, AgentRoute};
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const WORDS: &[&str] = &[
@@ -52,28 +52,41 @@ fn candidates(chat_id: &str) -> impl Iterator<Item = String> {
     })
 }
 
-async fn read(path: &Path) -> Result<Registry, String> {
+/// One of the project's small files about its chats; a missing one is empty.
+pub(super) trait ChatRegistry: Default + Serialize + DeserializeOwned {
+    /// What errors call it.
+    const NAME: &'static str;
+}
+
+impl ChatRegistry for Registry {
+    const NAME: &'static str = "chat alias registry";
+}
+
+pub(super) async fn read<T: ChatRegistry>(path: &Path) -> Result<T, String> {
     match tokio::fs::read(path).await {
         Ok(bytes) => serde_json::from_slice(&bytes)
-            .map_err(|error| format!("chat alias registry is unreadable: {error}")),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Registry::default()),
-        Err(error) => Err(format!("chat alias registry is unavailable: {error}")),
+            .map_err(|error| format!("{} is unreadable: {error}", T::NAME)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(error) => Err(format!("{} is unavailable: {error}", T::NAME)),
     }
 }
 
-async fn write(path: &Path, registry: &Registry) -> Result<(), String> {
-    let parent = path.parent().ok_or("chat alias registry has no folder")?;
+pub(super) async fn write<T: ChatRegistry>(path: &Path, registry: &T) -> Result<(), String> {
+    let name = T::NAME;
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("{name} has no folder"))?;
     tokio::fs::create_dir_all(parent)
         .await
-        .map_err(|error| format!("chat alias registry folder is unavailable: {error}"))?;
+        .map_err(|error| format!("{name} folder is unavailable: {error}"))?;
     let bytes = serde_json::to_vec_pretty(registry).map_err(|error| error.to_string())?;
     let staged = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
     tokio::fs::write(&staged, bytes)
         .await
-        .map_err(|error| format!("chat alias registry could not be written: {error}"))?;
+        .map_err(|error| format!("{name} could not be written: {error}"))?;
     tokio::fs::rename(&staged, path).await.map_err(|error| {
         let _ = std::fs::remove_file(&staged);
-        format!("chat alias registry could not be written: {error}")
+        format!("{name} could not be written: {error}")
     })
 }
 
@@ -83,30 +96,31 @@ fn registry_lock() -> &'static tokio::sync::Mutex<()> {
 }
 
 /// Engines sharing a project serialize alias assignment on a lock file next to the registry.
-async fn lock_registry(path: &Path) -> Result<super::persistence::SourceLock, String> {
-    let parent = path.parent().ok_or("chat alias registry has no folder")?;
+pub(super) async fn lock_registry<T: ChatRegistry>(
+    path: &Path,
+) -> Result<super::persistence::SourceLock, String> {
+    let name = T::NAME;
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("{name} has no folder"))?;
     tokio::fs::create_dir_all(parent)
         .await
-        .map_err(|error| format!("chat alias registry folder is unavailable: {error}"))?;
+        .map_err(|error| format!("{name} folder is unavailable: {error}"))?;
     let lock = path.with_extension("lock");
     for delay_ms in [5, 10, 20, 40, 80, 160, 320, 640] {
         let attempt = lock.clone();
         match tokio::task::spawn_blocking(move || super::persistence::source_lock(&attempt))
             .await
-            .map_err(|_| "chat alias registry lock is unavailable")?
+            .map_err(|_| format!("{name} lock is unavailable"))?
         {
             Ok(guard) => return Ok(guard),
             Err(refact_runtime_api::event_bus::payload::ChatPersistenceFailure::SourceBusy) => {
                 tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
             }
-            Err(reason) => {
-                return Err(format!(
-                    "chat alias registry lock is unavailable: {reason:?}"
-                ))
-            }
+            Err(reason) => return Err(format!("{name} lock is unavailable: {reason:?}")),
         }
     }
-    Err("chat alias registry is busy; retry".into())
+    Err(format!("{name} is busy; retry"))
 }
 
 /// Aliases for chats of the project at `root`, assigning and recording any missing ones.
@@ -116,8 +130,8 @@ pub async fn aliases_for(
 ) -> Result<HashMap<String, String>, String> {
     let _serialized = registry_lock().lock().await;
     let path = registry_path(root);
-    let _locked = lock_registry(&path).await?;
-    let mut registry = read(&path).await?;
+    let _locked = lock_registry::<Registry>(&path).await?;
+    let mut registry: Registry = read(&path).await?;
     let mut by_chat: HashMap<String, String> = registry
         .aliases
         .iter()
@@ -302,7 +316,7 @@ pub async fn alias_for(root: &Path, chat_id: &str) -> Result<String, String> {
 
 /// The chat ID an alias names in the project at `root`, if it was ever assigned.
 pub async fn resolve(root: &Path, alias: &str) -> Option<String> {
-    read(&registry_path(root))
+    read::<Registry>(&registry_path(root))
         .await
         .ok()?
         .aliases

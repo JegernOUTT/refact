@@ -42,6 +42,7 @@ impl WorktreeService {
             .into_iter()
             .find(|r| r.meta.id == id)
             .ok_or_else(|| "Registered worktree disappeared".to_string())?;
+        record.meta.ensure_owned()?;
         if !record.references.is_empty()
             || record.meta.task_id.is_some()
             || record.meta.card_id.is_some()

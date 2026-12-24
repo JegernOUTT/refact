@@ -1,18 +1,27 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
+use tokio::sync::Mutex as AMutex;
 
 use crate::app_state::AppState;
 use crate::call_validation::{ChatContent, ChatMessage};
 use crate::chat::internal_roles::{event, EventSubkind};
-use crate::exec::command_policy::{build_exec_request, CommandKind, CommandPolicyInput, ExecSource};
+use crate::chat::session_runtime::{restore_session_if_trajectory_exists, SessionRestore};
+use crate::chat::types::ChatSession;
+use crate::chat::worktree_lifecycle::check_attachment;
+use crate::exec::command_policy::{
+    bind_to_worktree, build_exec_request, CommandKind, CommandPolicyInput, ExecSource,
+};
 use crate::exec::{
     sanitize_short_description, ExecOutputStream, ExecOwnerMeta, ExecReadResult, ExecStatus,
 };
 use crate::files_correction::get_active_project_path;
-use crate::scheduler::types::{CommandSpec, Job};
+use crate::scheduler::types::{CommandSpec, Delivery, Job};
+use crate::worktrees::scope::ExecutionScope;
+use crate::worktrees::types::WorktreeMeta;
 
 const COMMAND_TRANSCRIPT_MAX_BYTES: usize = 2 * 1024 * 1024;
 
@@ -23,26 +32,74 @@ pub struct CommandRunResult {
     pub exit_code: Option<i32>,
 }
 
+/// Runs a command in the project.
 pub async fn run_command(app: &AppState, job: &Job, cmd: &CommandSpec) -> CommandRunResult {
-    match run_command_inner(app, job, cmd).await {
-        Ok(result) => result,
-        Err(message) => CommandRunResult {
-            status: "error".to_string(),
-            stdout: String::new(),
-            stderr: message,
-            exit_code: None,
-        },
+    run_command_inner(app, job, cmd, None)
+        .await
+        .unwrap_or_else(not_started)
+}
+
+/// Runs a command where its chat works, as a scheduled prompt would.
+pub async fn run_chat_command(app: &AppState, job: &Job, cmd: &CommandSpec) -> CommandRunResult {
+    let run = async {
+        let scope = scope_of_chat(app, job).await?;
+        run_command_inner(app, job, cmd, scope.as_ref()).await
+    };
+    run.await.unwrap_or_else(not_started)
+}
+
+fn not_started(reason: String) -> CommandRunResult {
+    CommandRunResult {
+        status: "error".to_string(),
+        stdout: String::new(),
+        stderr: reason,
+        exit_code: None,
     }
+}
+
+/// The chat, loaded if it was not. `None` if there is no such chat any more.
+pub(crate) async fn open_chat(
+    app: &AppState,
+    chat_id: &str,
+) -> Result<Option<Arc<AMutex<ChatSession>>>, String> {
+    let sessions = &app.chat.sessions;
+    match restore_session_if_trajectory_exists(app.clone(), sessions, chat_id).await {
+        SessionRestore::Open => Ok(sessions.read().await.get(chat_id).cloned()),
+        SessionRestore::NoTrajectory => Ok(None),
+        SessionRestore::Refused(error) => Err(format!("chat temporarily unavailable: {error}")),
+    }
+}
+
+async fn scope_of_chat(app: &AppState, job: &Job) -> Result<Option<ExecutionScope>, String> {
+    let Some(chat_id) = job.chat_id() else {
+        return Ok(None);
+    };
+    let Some(session) = open_chat(app, chat_id).await? else {
+        return Ok(None);
+    };
+    let thread = session.lock().await.thread.clone();
+    check_attachment(app, &session, chat_id, &thread).await?;
+    Ok(ExecutionScope::from_thread(&thread).filter(ExecutionScope::is_enforced))
 }
 
 async fn run_command_inner(
     app: &AppState,
     job: &Job,
     cmd: &CommandSpec,
+    scope: Option<&ExecutionScope>,
 ) -> Result<CommandRunResult, String> {
     validate_argv(&cmd.argv)?;
-    let project_root = get_active_project_path(app.gcx.clone()).await;
-    let cwd = resolve_cwd(project_root.as_deref(), cmd.cwd.as_deref())?;
+    let (project_root, cwd) = match scope {
+        Some(scope) => (
+            Some(scope.effective_root().to_path_buf()),
+            Some(resolve_cwd_in_worktree(scope, cmd.cwd.as_deref())?),
+        ),
+        None => {
+            let project_root = get_active_project_path(app.gcx.clone()).await;
+            let cwd = resolve_cwd(project_root.as_deref(), cmd.cwd.as_deref())?;
+            (project_root, cwd)
+        }
+    };
     let owner = ExecOwnerMeta {
         chat_id: job.chat_id().map(str::to_string),
         tool_call_id: Some(format!("cron:{}", job.id)),
@@ -66,6 +123,7 @@ async fn run_command_inner(
     .with_transcript_limit(COMMAND_TRANSCRIPT_MAX_BYTES)
     .with_short_description(sanitize_short_description(&job.description))
     .with_tty(false);
+    let request = bind_to_worktree(request, scope);
     let request = if let Some(seconds) = timeout_secs {
         request.with_timeout(Duration::from_secs(seconds))
     } else {
@@ -168,9 +226,44 @@ fn resolve_cwd(project_root: Option<&Path>, cwd: Option<&str>) -> Result<Option<
     let normalized_root = normalize_existing_or_lexical(root);
     let normalized_joined = normalize_existing_or_lexical(&joined);
     if !normalized_joined.starts_with(&normalized_root) {
-        return Err("cwd must stay within the active project".to_string());
+        return Err(outside_project(&normalized_joined));
+    }
+    if !normalized_joined.is_dir() {
+        return Err(format!(
+            "cwd is not a folder: {}",
+            normalized_joined.display()
+        ));
     }
     Ok(Some(normalized_joined))
+}
+
+fn outside_project(cwd: &Path) -> String {
+    format!("cwd must stay within the active project: {}", cwd.display())
+}
+
+/// A folder of the project stands for the same one in the worktree.
+fn resolve_cwd_in_worktree(scope: &ExecutionScope, cwd: Option<&str>) -> Result<PathBuf, String> {
+    let cwd = cwd.map(str::trim).filter(|cwd| !cwd.is_empty());
+    let resolved = scope.resolve_command_folder(cwd)?;
+    if resolved.outside_absolute_path {
+        return Err(outside_project(&resolved.path));
+    }
+    Ok(resolved.path)
+}
+
+/// The `cwd` that a new command saves. One that does not report to its chat can outlive it, and
+/// then nothing else tells that it belongs in the worktree.
+pub(crate) fn cwd_to_save(
+    worktree: Option<&WorktreeMeta>,
+    delivery: &Delivery,
+    cwd: Option<String>,
+) -> Result<Option<String>, String> {
+    let Some(worktree) = worktree.filter(|_| !matches!(delivery, Delivery::Chat)) else {
+        return Ok(cwd);
+    };
+    let scope = ExecutionScope::from_worktree(worktree);
+    let folder = resolve_cwd_in_worktree(&scope, cwd.as_deref())?;
+    Ok(Some(folder.to_string_lossy().into_owned()))
 }
 
 fn normalize_existing_or_lexical(path: &Path) -> PathBuf {
@@ -293,6 +386,9 @@ mod tests {
 
         let error = resolve_cwd(Some(&root), Some("../outside")).unwrap_err();
 
-        assert_eq!(error, "cwd must stay within the active project");
+        assert_eq!(
+            error,
+            "cwd must stay within the active project: /tmp/outside"
+        );
     }
 }

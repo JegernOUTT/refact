@@ -71,6 +71,9 @@ pub enum ViewOrigin {
     Read,
     /// The bytes the actor's own committed write left behind.
     Write,
+    /// The actor wrote the file through an editor and has not seen the result:
+    /// the editor changed the text, or never confirmed the write.
+    Unconfirmed,
 }
 
 /// The newest revision of one file that one actor is known to have seen.
@@ -78,7 +81,8 @@ pub enum ViewOrigin {
 /// This is the basis of the shared-workspace freshness rule: a tracked actor
 /// that has seen a file may not overwrite, edit, delete or move it once the
 /// bytes on disk differ from `digest`, until it reads the file again.
-/// `digest` is `None` when the actor's own write deleted the file.
+/// `digest` is `None` when the actor's own write deleted the file or its
+/// result is unconfirmed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ActorView {
     pub actor: String,
@@ -767,6 +771,17 @@ async fn hold(
     })
 }
 
+/// The cooperative locks of one file transaction.
+pub struct PathLocks(Arc<Vec<HeldLock>>);
+
+/// What a linked editor shows for a file. It takes the place of the bytes on
+/// disk in the freshness rule, because it is what the chat reads and edits.
+pub struct EditorView<'a> {
+    pub link: &'a crate::editor_link::EditorLink,
+    pub text: &'a str,
+    pub unsaved: bool,
+}
+
 pub struct WriteGuard {
     actor: Option<String>,
     key: String,
@@ -777,6 +792,8 @@ pub struct WriteGuard {
     digest_before: Option<String>,
     committed: bool,
     overlap: Option<String>,
+    /// The actor's view before [`WriteGuard::leave_unconfirmed`].
+    earlier_view: Option<Option<ActorView>>,
     _locks: Arc<Vec<HeldLock>>,
 }
 
@@ -800,7 +817,62 @@ impl WriteGuard {
     }
 
     pub fn record_bytes(&mut self, kind: WriteKind, after: Option<&[u8]>) {
+        self.record(kind, after, true);
+    }
+
+    /// Records a write whose result the actor has not seen, so it has to read
+    /// the file before it may change it again.
+    pub fn record_unseen(&mut self, kind: WriteKind, after: &[u8]) {
+        self.record(kind, Some(after), false);
+    }
+
+    /// Call before handing the write to someone whose answer may never come.
+    /// Until the write is recorded or withdrawn the actor counts as not
+    /// knowing the file, also when this guard is dropped in between.
+    pub fn leave_unconfirmed(&mut self) {
+        let Some(actor) = self.actor.clone() else {
+            return;
+        };
+        let slot = (actor, self.key.clone());
+        let view = self.unconfirmed_view(slot.0.clone(), now_ms());
+        let view_cap = view_capacity(&settings());
+        self.earlier_view = Some(write_registry(|reg| {
+            let earlier = reg.views.get(&slot).map(|(_, view)| view.clone());
+            remember_view(reg, view_cap, view);
+            earlier
+        }));
+    }
+
+    /// The write certainly did not happen: the actor knows what it knew before.
+    pub fn withdraw(&mut self) {
+        let (Some(actor), Some(earlier)) = (self.actor.clone(), self.earlier_view.take()) else {
+            return;
+        };
+        let slot = (actor, self.key.clone());
+        let view_cap = view_capacity(&settings());
+        write_registry(|reg| match earlier {
+            Some(view) => remember_view(reg, view_cap, view),
+            None => {
+                reg.views.remove(&slot);
+            }
+        });
+    }
+
+    fn unconfirmed_view(&self, actor: String, at_ms: u64) -> ActorView {
+        ActorView {
+            actor,
+            key: self.key.clone(),
+            path: self.path.to_string_lossy().to_string(),
+            digest: None,
+            origin: ViewOrigin::Unconfirmed,
+            tool: self.tool.clone(),
+            at_ms,
+        }
+    }
+
+    fn record(&mut self, kind: WriteKind, after: Option<&[u8]>, seen: bool) {
         self.committed = true;
+        self.earlier_view = None;
         let at_ms = now_ms();
         let digest_after = after.map(digest_bytes);
         let bytes_after = after.map(|c| c.len() as u64);
@@ -832,6 +904,10 @@ impl WriteGuard {
             },
         );
         let actor = self.actor.clone().filter(|actor| !actor.is_empty());
+        let unseen = actor
+            .clone()
+            .filter(|_| !seen)
+            .map(|actor| self.unconfirmed_view(actor, at_ms));
         let tree = matches!(self.intent, WriteIntent::Tree);
         // A write that leaves the bytes exactly as they were cannot make
         // anybody's copy stale, so it is not reported as an overlap.
@@ -858,7 +934,9 @@ impl WriteGuard {
             } else {
                 None
             };
-            if let Some(actor) = actor.filter(|_| !tree) {
+            if let Some(view) = unseen {
+                remember_view(reg, view_cap, view);
+            } else if let Some(actor) = actor.filter(|_| !tree) {
                 // What this actor's own write left is what it has now seen, so
                 // its next edit of the same file needs no reread. Bytes the
                 // write did not report are not knowledge: drop the basis
@@ -931,6 +1009,13 @@ pub async fn begin_writes(
     paths: &[(PathBuf, WriteIntent)],
     tool: &str,
 ) -> Result<Vec<WriteGuard>, String> {
+    let locks = lock_paths(paths).await?;
+    begin_locked_writes(actor, paths, tool, locks, &HashMap::new()).await
+}
+
+/// The first half of [`begin_writes`], for a caller that has to look at the
+/// files under the locks before its write is validated.
+pub async fn lock_paths(paths: &[(PathBuf, WriteIntent)]) -> Result<PathLocks, String> {
     let cfg = settings();
     if paths.is_empty() || paths.len() > cfg.max_write_records {
         return Err("file transaction path count exceeds configured limit".into());
@@ -976,12 +1061,31 @@ pub async fn begin_writes(
             return Err("file identity changed while acquiring cooperative locks".into());
         }
     };
+    Ok(PathLocks(Arc::new(locks)))
+}
 
-    let locks = Arc::new(locks);
+/// The second half of [`begin_writes`]. A path in `shown` is written through
+/// the editor that shows it; every other path is written on disk.
+pub async fn begin_locked_writes(
+    actor: Option<&str>,
+    paths: &[(PathBuf, WriteIntent)],
+    tool: &str,
+    PathLocks(locks): PathLocks,
+    shown: &HashMap<PathBuf, EditorView<'_>>,
+) -> Result<Vec<WriteGuard>, String> {
+    let cfg = settings();
     let mut guards = Vec::with_capacity(paths.len());
     let mut refusal = None;
     for (path, intent) in paths {
-        match validate_write(actor, path, *intent, tool, locks.clone(), &cfg) {
+        let view = shown.get(path);
+        if actor.is_some_and(|actor| !actor.is_empty()) {
+            let tree = matches!(intent, WriteIntent::Tree);
+            if let Err(error) = crate::editor_link::refuse_known_unsaved(path, tree, view).await {
+                refusal = Some(Refusal::Message(error));
+                break;
+            }
+        }
+        match validate_write(actor, path, *intent, tool, locks.clone(), &cfg, view) {
             Ok(guard) => guards.push(guard),
             Err(error) => {
                 refusal = Some(error);
@@ -1037,7 +1141,7 @@ impl StaleWrite {
             (Some(digest), ViewOrigin::Read) => {
                 format!("read it (seen {})", short_digest(digest))
             }
-            (Some(digest), ViewOrigin::Write) => {
+            (Some(digest), ViewOrigin::Write | ViewOrigin::Unconfirmed) => {
                 format!("wrote it (left {})", short_digest(digest))
             }
         };
@@ -1111,11 +1215,13 @@ fn validate_write(
     tool: &str,
     locks: Arc<Vec<HeldLock>>,
     cfg: &refact_work_core::CoordinationSettings,
+    shown: Option<&EditorView<'_>>,
 ) -> Result<WriteGuard, Refusal> {
     let (key, alias) = resolve_key(path);
-    let before = match intent {
-        WriteIntent::Tree => None,
-        _ => current_state(path)?,
+    let before = match (intent, shown) {
+        (WriteIntent::Tree, _) => None,
+        (_, Some(view)) => Some((digest_of(view.text), view.text.len() as u64)),
+        (_, None) => current_state(path)?,
     };
     let actor = actor.filter(|actor| !actor.is_empty());
     let guard = WriteGuard {
@@ -1128,6 +1234,7 @@ fn validate_write(
         digest_before: before.as_ref().map(|(digest, _)| digest.clone()),
         committed: false,
         overlap: None,
+        earlier_view: None,
         _locks: locks,
     };
 
@@ -1135,7 +1242,8 @@ fn validate_write(
     // the coordination switch says: only the bookkeeping checks below it are
     // part of the optional coordination feature.
     if let Some(actor) = actor {
-        check_fresh(actor, path, &key, intent, before.as_ref(), tool)?;
+        let unsaved = shown.is_some_and(|view| view.unsaved);
+        check_fresh(actor, path, &key, intent, before.as_ref(), unsaved, tool)?;
     }
 
     if !cfg.enabled {
@@ -1176,6 +1284,9 @@ fn validate_write(
 /// over bytes identical to its view, and an explicitly authorized
 /// regeneration (`Overwrite { authorized: true }`) are never refused.
 ///
+/// Text that exists only in a linked editor (`unsaved`) is stricter: the actor
+/// must have read exactly that text, whatever the intent.
+///
 /// The bounded view table can forget a view. An actor that lost any view
 /// cannot prove what it saw, so it must read an existing file before
 /// mutating it; a directory it removes or moves is allowed with a warning,
@@ -1193,16 +1304,18 @@ fn check_fresh(
     key: &str,
     intent: WriteIntent,
     current: Option<&(String, u64)>,
+    unsaved: bool,
     tool: &str,
 ) -> Result<(), Refusal> {
     match intent {
         WriteIntent::Create
         | WriteIntent::Overwrite {
             authorized: true,
-        } => Ok(()),
+        } if !unsaved => Ok(()),
         WriteIntent::Tree => check_fresh_tree(actor, path, tool),
-        WriteIntent::Overwrite {
-            authorized: false,
+        WriteIntent::Create
+        | WriteIntent::Overwrite {
+            ..
         }
         | WriteIntent::Contextual
         | WriteIntent::Delete
@@ -1220,6 +1333,9 @@ fn check_fresh(
                 )
             });
             match view {
+                Some(view) if view.origin == ViewOrigin::Unconfirmed => {
+                    Err(Refusal::Message(unconfirmed_message(path, tool)))
+                }
                 Some(view) if view.digest.as_deref() == Some(current.as_str()) => Ok(()),
                 Some(view) => Err(Refusal::Stale(StaleWrite {
                     tool: tool.to_string(),
@@ -1235,10 +1351,23 @@ fn check_fresh(
                      change against its current content.",
                     path, path
                 ))),
+                None if unsaved => Err(Refusal::Message(format!(
+                    "⚠️ {path:?} has unsaved changes in the editor that this chat has not read, so \
+                     the {tool} write was refused. 💡 cat() {path:?} and redo the change against \
+                     its current content.",
+                ))),
                 None => Ok(()),
             }
         }
     }
+}
+
+fn unconfirmed_message(path: &Path, tool: &str) -> String {
+    format!(
+        "⚠️ This chat has not seen what its last write left in {path:?}: the editor changed the \
+         text or did not confirm the write. The {tool} write was refused. 💡 cat() {path:?} and \
+         redo the change against its current content."
+    )
 }
 
 fn check_fresh_tree(actor: &str, directory: &Path, tool: &str) -> Result<(), Refusal> {
@@ -1259,6 +1388,9 @@ fn check_fresh_tree(actor: &str, directory: &Path, tool: &str) -> Result<(), Ref
         let Some((current, _)) = current_state(&path)? else {
             continue;
         };
+        if view.origin == ViewOrigin::Unconfirmed {
+            return Err(Refusal::Message(unconfirmed_message(&path, tool)));
+        }
         if view.digest.as_deref() != Some(current.as_str()) {
             return Err(Refusal::Stale(StaleWrite {
                 tool: tool.to_string(),
@@ -1390,7 +1522,7 @@ fn overlap_notice(reg: &Registry, query: &OverlapQuery<'_>) -> Option<String> {
                 view.actor,
                 match view.origin {
                     ViewOrigin::Read => "read it",
-                    ViewOrigin::Write => "wrote it",
+                    ViewOrigin::Write | ViewOrigin::Unconfirmed => "wrote it",
                 },
                 age(now.saturating_sub(view.at_ms))
             )
@@ -1425,8 +1557,8 @@ tokio::task_local! {
     static WRITE_NOTICES: Arc<std::sync::Mutex<Vec<String>>>;
 }
 
-/// Runs `future` and returns, next to its output, every overlap or
-/// freshness warning the managed writes inside it produced, in order and
+/// Runs `future` and returns, next to its output, every overlap, freshness or
+/// editor warning the managed writes inside it produced, in order and
 /// without duplicates. Writes outside such a scope still enforce the
 /// freshness rule; only the warnings go uncollected.
 pub async fn collect_write_notices<F: std::future::Future>(future: F) -> (F::Output, Vec<String>) {
@@ -1437,7 +1569,7 @@ pub async fn collect_write_notices<F: std::future::Future>(future: F) -> (F::Out
     (output, notices)
 }
 
-fn push_write_notice(notice: &str) {
+pub(crate) fn push_write_notice(notice: &str) {
     let _ = WRITE_NOTICES.try_with(|sink| {
         let mut notices = sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if !notices.iter().any(|existing| existing == notice) {
@@ -1508,6 +1640,49 @@ pub(crate) fn visible_read(
     )
 }
 
+/// Why a read is not whole that comes from [`difference_read`].
+const DIFFERENCE_ONLY: &str = "only the lines that the text in the editor lacks";
+
+fn is_difference(read: &ReadObservation) -> bool {
+    read.partial_reason.as_deref() == Some(DIFFERENCE_ONLY)
+}
+
+/// What the running tool's actor has read once a message has told it that the
+/// file is empty. To be published with that message.
+pub(crate) fn empty_read(path: &Path) -> Option<ReadObservation> {
+    current_actor().map(|actor| make_read(Some(&actor), path, "", 0, 0, 0, None))
+}
+
+/// The same for a message with all lines of `disk` that the text in the
+/// actor's editor lacks. `told` is what it says from the name of the file to
+/// the last of them. The read counts only if the model gets that word for word:
+/// nothing less shows that no line was cut, filtered or masked. The actor goes
+/// on working with the editor's text, so this does not become its view of the
+/// file; see [`knows_difference`].
+pub(crate) fn difference_read(path: &Path, disk: &str, told: &str) -> Option<ReadObservation> {
+    let (actor, total) = (current_actor()?, disk.lines().count());
+    let reason = Some(DIFFERENCE_ONLY.into());
+    let read = make_read(Some(&actor), path, disk, 0, 0, total, reason);
+    Some(ReadObservation {
+        required_text: Some(told.to_owned()),
+        ..read
+    })
+}
+
+/// Whether a [`difference_read`] of this version has reached the running
+/// tool's actor.
+pub(crate) fn knows_difference(path: &Path, disk: &str) -> bool {
+    let Some(actor) = current_actor() else {
+        return false;
+    };
+    let ((key, _), digest) = (resolve_key(path), digest_of(disk));
+    read_registry(|reg| {
+        reg.reads.iter().rev().any(|read| {
+            is_difference(read) && read.digest == digest && read.key == key && read.actor == actor
+        })
+    })
+}
+
 /// Records what a chat actually saw. `content` must be the full authoritative
 /// text that was loaded, even when only part of it was rendered.
 pub fn record_read(
@@ -1558,18 +1733,28 @@ fn make_read(
         bytes: content.len() as u64,
         digest,
         at_ms,
+        required_text: None,
     }
 }
 
 pub fn publish_visible_reads(messages: &mut [refact_core::chat_types::ChatMessage]) {
     for message in messages {
-        let reads = std::mem::take(&mut message.pending_reads);
-        if reads.is_empty()
-            || !matches!(
+        let mut reads = std::mem::take(&mut message.pending_reads);
+        // A file, or a note about one. See `withdraw_reads` for a text that is replaced.
+        let shows_files = message.role == "tool"
+            || matches!(
                 message.content,
                 refact_core::chat_types::ChatContent::ContextFiles(_)
-            )
-        {
+            );
+        if reads.iter().any(|read| read.required_text.is_some()) {
+            // The text may have been cut, or it is the output of a script that did not print this.
+            let text = message.content.content_text_only();
+            reads.retain_mut(|read| {
+                let required = read.required_text.take();
+                required.is_none_or(|required| text.contains(&required))
+            });
+        }
+        if reads.is_empty() || !shows_files {
             continue;
         }
         for read in &reads {
@@ -1581,14 +1766,39 @@ pub fn publish_visible_reads(messages: &mut [refact_core::chat_types::ChatMessag
     }
 }
 
-pub fn publish_read(observation: &ReadObservation) {
+/// For a message whose text is replaced before the model gets it. A difference
+/// that it told of counts as unread again, even if it was published already.
+pub(crate) fn withdraw_reads(message: &mut refact_core::chat_types::ChatMessage) {
+    message.pending_reads.clear();
+    let Some(serde_json::Value::Array(stamps)) = message.extra.remove("read_stamps") else {
+        return;
+    };
+    write_registry(|reg| {
+        let is_withdrawn = |read: &ReadObservation| {
+            is_difference(read) && stamps.contains(&serde_json::json!(read))
+        };
+        reg.reads.retain(|read| !is_withdrawn(read));
+        OBSERVATIONS_REVISION.fetch_add(1, Ordering::Release);
+    });
+}
+
+/// Publishes what a script has read. Returns the reads that belong to the
+/// script's own message, because they count only once the model has them.
+pub fn publish_script_reads(reads: Vec<ReadObservation>) -> Vec<ReadObservation> {
+    let (for_model, reads): (Vec<_>, Vec<_>) = reads.into_iter().partition(is_difference);
+    reads.iter().for_each(publish_read);
+    for_model
+}
+
+fn publish_read(observation: &ReadObservation) {
     let cfg = settings();
     let max_reads = cfg.max_read_stamps.max(1);
     let view_cap = view_capacity(&cfg);
     let stored = observation.clone();
     // Only a read actually delivered to an actor becomes its view: callers
     // publish exactly the reads whose content reached the model or script.
-    let view = (!observation.actor.is_empty()).then(|| ActorView {
+    let is_view = !observation.actor.is_empty() && !is_difference(observation);
+    let view = is_view.then(|| ActorView {
         actor: observation.actor.clone(),
         key: observation.key.clone(),
         path: observation.path.clone(),
@@ -2341,6 +2551,7 @@ mod tests {
             "edit",
             locks.clone(),
             &cfg,
+            None,
         );
         assert!(matches!(refused, Err(Refusal::Stale(_))));
         // Only the optional bookkeeping checks follow the switch.
@@ -2350,7 +2561,8 @@ mod tests {
             WriteIntent::Create,
             "create",
             locks,
-            &cfg
+            &cfg,
+            None,
         )
         .is_ok());
     }

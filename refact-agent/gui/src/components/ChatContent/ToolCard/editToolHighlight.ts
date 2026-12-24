@@ -1,9 +1,4 @@
-function stripShikiBackground(html: string): string {
-  return html
-    .replace(/style="[^"]*background-color:[^;"]*;?/gi, 'style="')
-    .replace(/style="[^"]*background:[^;"]*;?/gi, 'style="')
-    .replace(/style="\s*"/g, "");
-}
+import { stripShikiBackground } from "../../Markdown/renderUtils";
 
 export function extractCodeLines(html: string): string[] {
   const codeMatch = /<code[^>]*>([\s\S]*?)<\/code>/i.exec(html);

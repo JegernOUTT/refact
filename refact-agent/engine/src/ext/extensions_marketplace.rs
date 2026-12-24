@@ -1356,7 +1356,7 @@ pub async fn installed_skill_scopes(
                 CommandSource::ProjectClaude(_)
                 | CommandSource::ProjectRefact(_)
                 | CommandSource::ProjectAgents(_) => "local",
-                CommandSource::BuiltinRefact => return None,
+                CommandSource::BuiltinRefact | CommandSource::LentByEditor(_) => return None,
                 CommandSource::InstalledPlugin(_) => "plugin",
                 CommandSource::AdditionalSkills {
                     project, ..
@@ -1391,7 +1391,8 @@ pub async fn installed_scopes_by_kind(
                     crate::ext::config_dirs::CommandSource::ProjectClaude(_)
                     | crate::ext::config_dirs::CommandSource::ProjectRefact(_)
                     | crate::ext::config_dirs::CommandSource::ProjectAgents(_) => "local",
-                    crate::ext::config_dirs::CommandSource::BuiltinRefact => continue, // Shipped, not installed.
+                    crate::ext::config_dirs::CommandSource::BuiltinRefact
+                    | crate::ext::config_dirs::CommandSource::LentByEditor(_) => continue, // Not installed.
                     crate::ext::config_dirs::CommandSource::InstalledPlugin(_) => "plugin",
                     crate::ext::config_dirs::CommandSource::AdditionalSkills {
                         project, ..

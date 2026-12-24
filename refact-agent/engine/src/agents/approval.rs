@@ -8,7 +8,9 @@ use refact_work_core::{ApprovalDecision, PendingApproval};
 
 #[path = "approval_user.rs"]
 mod user;
-pub(crate) use user::{answer_from_user, apply_user_answer, is_user_approval};
+pub(crate) use user::{
+    answer_from_user, apply_user_answer, is_user_approval, may_be_answered, question_text,
+};
 
 #[cfg(test)]
 #[path = "approval_routing_tests.rs"]
@@ -71,8 +73,7 @@ impl Drop for AwaitingDecision {
 }
 
 struct PendingApprovalGuard {
-    registry: refact_work_core::ApprovalRegistry,
-    questions: refact_chat_api::QuestionRegistry,
+    app: AppState,
     asker: String,
     parent: String,
     generation: u64,
@@ -85,12 +86,17 @@ struct PendingApprovalGuard {
 
 impl Drop for PendingApprovalGuard {
     fn drop(&mut self) {
+        let _ = self.app.agent_approvals.cancel(
+            &self.parent,
+            self.generation,
+            &self.request_id,
+            now_ms(),
+        );
         let _ = self
-            .registry
-            .cancel(&self.parent, self.generation, &self.request_id, now_ms());
-        let _ = self
-            .questions
+            .app
+            .questions()
             .cancel(&self.question_id, &self.asker, chrono::Utc::now());
+        user::stop_asking(&self.app, &self.parent, &self.request_id);
         if let Some(execution) = &self.execution {
             execution.cancel();
         }
@@ -498,8 +504,7 @@ pub async fn request_with_parking(
         .map_err(|e| format!("approval registration: {e:?}"))?;
     let execution = app.agent_executions.get(&child_chat_id);
     let mut pending_guard = PendingApprovalGuard {
-        registry: app.agent_approvals.clone(),
-        questions: app.questions().clone(),
+        app: app.clone(),
         asker: agent_id.clone(),
         parent: target.parent_id.clone(),
         generation: pending.run_generation,
@@ -542,8 +547,15 @@ pub async fn request_with_parking(
     target.set_waiting(app, true).await?;
     user::show_waiting(app, &target, &child_session, escalate).await?;
     if escalate {
-        pending_guard.question_id =
-            user::ask(app, &pending, &parent_session, &agent_id, &notice).await?;
+        pending_guard.question_id = user::ask(
+            app,
+            &pending,
+            &parent_session,
+            &agent_id,
+            &target.title,
+            reason,
+        )
+        .await?;
     }
     #[cfg(test)]
     if let Ok((entered, release)) = BEFORE_PARENT_APPROVAL_NOTICE.try_with(Clone::clone) {
@@ -738,10 +750,42 @@ async fn wait_unparked<T>(
     }
 }
 
+/// The user allowed a call that the model of the parent chat made. If it approves the request of a
+/// child, that is their yes to the request too, but only through this call.
+pub(crate) fn grant_by_user(app: &AppState, parent: &str, call_id: &str, tool: &str, args: &str) {
+    let args = serde_json::from_str::<serde_json::Value>(args).unwrap_or_default();
+    let Some(request_id) = args["request_id"].as_str() else {
+        return;
+    };
+    if tool != "agent_approval" || args["action"] != "approve" {
+        return;
+    }
+    let now = now_ms();
+    if let Ok(request) = app.agent_approvals.get(parent, request_id, now) {
+        // The call itself says why it is refused.
+        let _ = app.agent_approvals.grant_user_once(
+            parent,
+            request_id,
+            request.run_generation,
+            call_id,
+            now,
+        );
+    }
+}
+
+/// Who decides about the call of a child.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decider {
+    /// The model of the parent chat, which needs `agent_approval` for it.
+    Parent,
+    User,
+}
+
 pub async fn parent_command_policy(
     app: &AppState,
     parent: &ThreadParams,
     pending: &PendingApproval,
+    decider: Decider,
 ) -> Result<
     (
         Vec<crate::chat::types::PauseReason>,
@@ -817,12 +861,14 @@ pub async fn parent_command_policy(
     )
     .await
     .ok_or("parent approval mode unavailable")?;
-    if crate::yaml_configs::customization_registry::match_tool_confirm_action(
-        &mode.tool_confirm.rules,
-        "agent_approval",
-    )
-    .as_deref()
-        == Some("deny")
+    let needs_tool = decider == Decider::Parent;
+    if needs_tool
+        && crate::yaml_configs::customization_registry::match_tool_confirm_action(
+            &mode.tool_confirm.rules,
+            "agent_approval",
+        )
+        .as_deref()
+            == Some("deny")
     {
         return Err("parent mode denies command approval".into());
     }
@@ -833,7 +879,8 @@ pub async fn parent_command_policy(
         &parent.mode,
     )
     .await?;
-    if !ceiling.allows_tool("agent_approval") || !ceiling.allows_tool(&pending.tool_name) {
+    let may_decide = !needs_tool || ceiling.allows_tool("agent_approval");
+    if !may_decide || !ceiling.allows_tool(&pending.tool_name) {
         return Err("parent is not authorized to approve the requested child tool".into());
     }
     let mut effective = parent.clone();
@@ -905,10 +952,12 @@ pub mod tests {
     #[cfg(test)]
     use crate::call_validation::ChatMessage;
 
-    #[test]
-    fn dropping_pending_approval_cancels_it_without_changing_an_existing_decision() {
+    #[tokio::test]
+    async fn dropping_pending_approval_cancels_it_without_changing_an_existing_decision() {
         for approve in [false, true] {
-            let registry = refact_work_core::ApprovalRegistry::new(4);
+            let gcx = crate::global_context::tests::make_test_gcx().await;
+            let app = AppState::from_gcx(gcx).await;
+            let registry = &app.agent_approvals;
             let now = now_ms();
             registry
                 .register(
@@ -933,8 +982,7 @@ pub mod tests {
                 registry.decide("parent", 1, "request", true, now).unwrap();
             }
             drop(PendingApprovalGuard {
-                registry: registry.clone(),
-                questions: refact_chat_api::QuestionRegistry::new(Default::default()).unwrap(),
+                app: app.clone(),
                 asker: "child".into(),
                 parent: "parent".into(),
                 generation: 1,

@@ -4,6 +4,7 @@ use axum::routing::{delete, get, post};
 use axum::Router;
 
 use crate::app_state::AppState;
+use crate::http::routers::v1::chat_mcp_leases;
 use crate::http::routers::v1::mcp_interactions;
 use crate::http::routers::v1::v1_browser_project;
 
@@ -102,6 +103,18 @@ fn browser_routes() -> Router<AppState> {
 
 fn mcp_routes() -> Router<AppState> {
     Router::new()
+        .route(
+            "/chats/:chat_id/mcp-leases",
+            post(chat_mcp_leases::handle_v1_chat_mcp_lease_create),
+        )
+        .route(
+            "/chats/:chat_id/mcp-leases/:lease_id/renew",
+            post(chat_mcp_leases::handle_v1_chat_mcp_lease_renew),
+        )
+        .route(
+            "/chats/:chat_id/mcp-leases/:lease_id/release",
+            post(chat_mcp_leases::handle_v1_chat_mcp_lease_release),
+        )
         .route("/mcp/server/detail", post(handle_v1_mcp_server_info))
         .route(
             "/mcp-server-reconnect",

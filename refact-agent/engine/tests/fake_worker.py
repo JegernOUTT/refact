@@ -22,6 +22,9 @@ class WorkerHandler(BaseHTTPRequestHandler):
         if self.path.startswith("/v1/echo"):
             self.send_echo(b"")
             return
+        if self.path == "/v1/acp":
+            self.send_json({"version": 1, "features": ["prompt_outcome"]})
+            return
         if self.path == "/v1/sse":
             self.send_sse()
             return
@@ -35,6 +38,12 @@ class WorkerHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path == "/v1/event-bus/control":
             self.control_event_bus()
+            return
+        if self.path == "/v1/lost":
+            self.rfile.read(int(self.headers.get("content-length", "0") or "0"))
+            with open(os.environ["FAKE_WORKER_LOST_REQUESTS"], "a") as received:
+                received.write(self.command + " " + self.path + "\n")
+            self.close_connection = True
             return
         if self.path == "/v1/graceful-shutdown":
             graceful_delay = float(os.environ.get("FAKE_WORKER_GRACEFUL_DELAY", "0") or "0")

@@ -2,6 +2,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::stream::{FuturesUnordered, StreamExt};
 use serde_json::json;
 #[cfg(test)]
 use tokio::sync::Mutex as AMutex;
@@ -11,6 +12,7 @@ use refact_core::chat_types::{DeliveryOutcome, PendingDelivery, PushMode};
 
 use crate::call_validation::ChatMessage;
 use crate::chat::internal_roles::{event, EventSubkind};
+use crate::chat::session_runtime::{delete_is_over, reserved_for_delete};
 use crate::chat::types::ChatEvent;
 use crate::ext::hooks::HookEvent;
 use crate::ext::hooks_runner::{get_project_dir_string, HookPayload};
@@ -115,6 +117,9 @@ pub fn spawn_notification_subscriber(gcx: SharedGlobalContext) -> JoinHandle<()>
     tokio::spawn(async move {
         let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
         stop_sealed_chat_processes(&app).await;
+        // A delete ends what `shell` left in the background. The news would wake the chat, and so
+        // keep it.
+        let mut held_back = FuturesUnordered::new();
         loop {
             tokio::select! {
                 _ = gcx.shutdown.cancelled() => break,
@@ -135,7 +140,17 @@ pub fn spawn_notification_subscriber(gcx: SharedGlobalContext) -> JoinHandle<()>
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => stop_sealed_chat_processes(&app).await,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => tasks = None,
                 },
+                Some(event) = held_back.next() => {
+                    handle_process_completion(gcx.clone(), event).await;
+                }
                 event = completion_rx.recv() => match event {
+                    Ok(event) if reserved_for_delete(&app.chat.sessions, &event.chat_id) => {
+                        let sessions = app.chat.sessions.clone();
+                        held_back.push(async move {
+                            delete_is_over(&sessions, &event.chat_id).await;
+                            event
+                        });
+                    }
                     Ok(event) => handle_process_completion(gcx.clone(), event).await,
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) => {
                         tracing::warn!("process completion notification subscriber lagged by {count} event(s)");
@@ -343,6 +358,7 @@ pub async fn handle_process_spawn(gcx: SharedGlobalContext, event: ProcessSpawnE
             tty: event.tty,
             status: status_label(&event.status).to_string(),
             started_at: event.started_at_ms,
+            tool_call_id: event.tool_call_id,
         },
     });
 }
@@ -853,6 +869,62 @@ mod tests {
                 .collect();
             assert_eq!(user_history, vec!["hello".to_string()]);
         }
+    }
+
+    /// A delete ends the chat's processes. If the chat stays after all, it hears of them then, and so
+    /// does its goal.
+    #[tokio::test]
+    async fn a_delete_holds_back_the_end_of_its_processes() {
+        use refact_chat_api::{GoalBudget, GoalWait, GoalWaitSubject};
+        let (gcx, _workspace) = test_gcx_with_workspace().await;
+        let (deleted, other) = ("process-during-delete", "process-next-to-delete");
+        let mut chats = Vec::new();
+        for id in [deleted, other] {
+            let chat = test_session(&gcx, id).await;
+            let mut live = chat.lock().await;
+            // Nobody works on what wakes the chat.
+            live.queue_processor_running
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            live.install_goal("agent", "ship it", true, GoalBudget::default());
+            let subject = GoalWaitSubject::Process {
+                process_id: format!("exec-{id}"),
+            };
+            assert!(live.goal_begin_wait(GoalWait::new(subject, None), 1));
+            drop(live);
+            chats.push(chat);
+        }
+        let subscriber = SubscriberGuard::spawn(&gcx);
+        let sessions = gcx.chat_sessions.clone();
+        let held = crate::chat::session_runtime::reserve_for_delete(&sessions, deleted).unwrap();
+        let registry = &gcx.exec_registry;
+        for id in [deleted, other] {
+            let process = ExecProcessId(format!("exec-{id}"));
+            let meta = crate::exec::ExecProcessMeta::new(ExecMode::Background, "make".into())
+                .with_process_id(process.clone())
+                .with_chat_id(id);
+            registry.register(meta, 4096).await;
+            registry.mark_started(&process).await.unwrap();
+            registry.mark_exited(&process, Some(0)).await.unwrap();
+        }
+        let hears = |chat: Arc<AMutex<ChatSession>>| async move {
+            let heard = async {
+                while find_process_completed(&chat).await.is_none()
+                    || chat.lock().await.goal_wait().is_some()
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(PROCESS_COMPLETION_DEADLINE, heard)
+                .await
+                .expect("the end of the process")
+        };
+        hears(chats[1].clone()).await;
+        assert!(find_process_completed(&chats[0]).await.is_none());
+        assert!(chats[0].lock().await.goal_wait().is_some());
+
+        drop(held);
+        hears(chats[0].clone()).await;
+        subscriber.shutdown().await;
     }
 
     #[tokio::test(start_paused = true)]

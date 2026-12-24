@@ -616,13 +616,112 @@ async fn child_chat_request_routes_through_child_approval_flow() {
         .is_empty());
 }
 
+/// The command of a child waits, and the model of the parent chat approves it in a script. That takes the
+/// user's yes to this very call, and the user has to see the whole command first.
+#[tokio::test]
+async fn the_users_yes_to_a_scripted_approval_reaches_the_child() {
+    use crate::tools::tools_description::Tool;
+    for (decision, length, shown_beside) in [
+        (Decision::AllowOnce, 60_000, 0),
+        (Decision::AllowOnce, 70_000, 0),
+        (Decision::AllowOnce, 1_000, 600_000),
+        (Decision::Deny, 1_000, 0),
+    ] {
+        let fixture = crate::agents::approval::tests::fixture().await;
+        let app = &fixture.app;
+        let call = fixture.call("shell");
+        let mut child = Box::pin(crate::agents::approval::request(
+            app,
+            &fixture.ccx,
+            &call,
+            "needs approval",
+        ));
+        let waiting = fixture.waiting_for_decision(child.as_mut()).await;
+        let args = serde_json::json!({"action": "approve", "request_id": waiting.id});
+        let context = || async {
+            let context = crate::at_commands::at_commands::AtCommandsContext::new_from_app(
+                app.clone(),
+                4096,
+                1,
+                false,
+                vec![],
+                "parent".into(),
+                None,
+                "test/model".into(),
+                None,
+                None,
+            );
+            Arc::new(Mutex::new(context.await))
+        };
+        let mut tool = crate::tools::tool_agent_approval::ToolAgentApproval {
+            config_path: String::new(),
+        };
+        let named = args.as_object().unwrap().clone().into_iter().collect();
+        let question = tool.match_against_confirm_deny(context().await, &named);
+        let question = question.await.unwrap();
+        let command = &waiting.execution.as_ref().unwrap().command;
+        for told in [command, &format!("Reason: `{}`", question.rule)] {
+            assert!(question.command.contains(told), "{question:?}");
+        }
+
+        let _run = app.python_tool.register_run("parent", "python", "run");
+        let asked = ApprovalAsk {
+            chat_id: "parent".into(),
+            tool_name: "agent_approval".into(),
+            args_preview: args.to_string(),
+            command: Some("x".repeat(length)),
+            ..ask(false)
+        };
+        let parent = app.chat.sessions.read().await["parent"].clone();
+        let beside = serde_json::json!({"request_id": "beside", "tool_call_id": "t", "run_id": "r",
+            "call_id": "c", "tool_name": "shell", "args_preview": "x".repeat(shown_beside),
+            "command": null, "rule": "ask", "editing_tool": false, "created_at_ms": 1});
+        let beside = serde_json::from_value(beside).unwrap();
+        parent.lock().await.runtime.python_approvals.push(beside);
+        let decide = async {
+            let card = loop {
+                if let Some(card) = parent.lock().await.runtime.python_approvals.get(1) {
+                    break card.clone();
+                }
+                tokio::task::yield_now().await;
+            };
+            assert_eq!(card.command.unwrap().len() == length, length < 65_536);
+            let approvals = &app.python_tool.approvals;
+            let id = card.request_id;
+            approvals.decide(app, "parent", &id, decision).await
+        };
+        let request = app.python_tool.approvals.request(app, asked);
+        let limit = std::time::Duration::from_secs(10);
+        let asking = async { tokio::join!(request, decide) };
+        tokio::time::timeout(limit, asking)
+            .await
+            .unwrap()
+            .1
+            .unwrap();
+
+        let is_approved = decision == Decision::AllowOnce && length < 65_536;
+        for call in ["another", "nested"].map(str::to_owned) {
+            let done = tool.tool_execute(context().await, &call, &named);
+            let is_meant = call == "nested" && is_approved;
+            assert_eq!(
+                done.await.is_ok(),
+                is_meant,
+                "{call}, {decision:?}, {length}"
+            );
+        }
+        if is_approved {
+            assert_eq!(child.await, Ok(true));
+        }
+    }
+}
+
 #[tokio::test]
 async fn wire_preview_is_bounded_but_broker_retains_full_arguments() {
     let app = fixture().await;
     let _run = app.python_tool.register_run("chat", "python", "run");
     let mut request = ask(false);
-    request.args_preview = serde_json::json!({"command":"é".repeat(5000)}).to_string();
-    request.command = Some("x".repeat(20000));
+    request.args_preview = serde_json::json!({"command":"é".repeat(40_000)}).to_string();
+    request.command = Some("x".repeat(70_000));
     let full = request.args_preview.clone();
     let task = {
         let app = app.clone();
@@ -635,7 +734,7 @@ async fn wire_preview_is_bounded_but_broker_retains_full_arguments() {
     let preview: serde_json::Value = serde_json::from_str(&wire.args_preview).unwrap();
     assert_eq!(
         preview["command"],
-        format!("{}… (+4600 chars)", "é".repeat(400))
+        format!("{}… (+39600 chars)", "é".repeat(400))
     );
     assert_eq!(wire.command.unwrap().chars().count(), 16000);
     assert_eq!(

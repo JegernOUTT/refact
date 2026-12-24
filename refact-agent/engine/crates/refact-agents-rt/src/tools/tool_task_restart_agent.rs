@@ -2197,10 +2197,10 @@ impl ToolTaskRestartAgent {
             let wt_root = &worktree_meta.root;
             let worktree_canonical =
                 dunce::canonicalize(wt_root).unwrap_or_else(|_| wt_root.clone());
+            let copied = worktree_meta.copied_folder();
             for path_str in &files_to_open {
                 let orig = std::path::Path::new(path_str);
-                let source_root = &worktree_meta.source_workspace_root;
-                let resolved = match orig.strip_prefix(source_root) {
+                let resolved = match orig.strip_prefix(&copied) {
                     Ok(rel) => wt_root.join(rel),
                     Err(_) => wt_root.join(path_str.trim_start_matches('/')),
                 };

@@ -10,6 +10,10 @@ pub mod engine_fns;
 pub mod envelope;
 pub mod git;
 pub mod hints;
+#[cfg(test)]
+mod lent_skill_tests;
+#[cfg(test)]
+mod linked_edit_tests;
 pub mod llm;
 #[cfg(test)]
 mod llm_tests;

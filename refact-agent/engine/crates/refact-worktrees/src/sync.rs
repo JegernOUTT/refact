@@ -71,6 +71,7 @@ impl WorktreeService {
             .find(|r| r.meta.id == id)
             .cloned()
             .ok_or("Sync worktree is not registered")?;
+        record.meta.ensure_owned()?;
         let checked = record.clone();
         let worker = self.clone();
         tokio::task::spawn_blocking(move || worker.sync_validate_record(&checked, allow_missing))

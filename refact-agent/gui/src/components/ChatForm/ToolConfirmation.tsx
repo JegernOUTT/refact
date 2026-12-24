@@ -6,6 +6,8 @@ import { useAppSelector } from "../../hooks/useAppSelector";
 import { useChatCommandRequest } from "../../hooks/useChatCommandRequest";
 import { Markdown } from "../Markdown";
 import { Link } from "../Link";
+import { ScrollText } from "../ChatContent/ToolCard/PythonBlocks";
+import { useOverflow } from "../ChatContent/ToolCard/useOverflow";
 import styles from "./ToolConfirmation.module.css";
 import { push } from "../../features/Pages/pagesSlice";
 import { selectConfig } from "../../features/Config/configSlice";
@@ -99,10 +101,6 @@ function extractEstimatedUsd(command: string): string | null {
   return match?.[1] ?? null;
 }
 
-function trimCommand(command: string): string {
-  return command.length > 200 ? `${command.slice(0, 200)}...` : command;
-}
-
 const SHELL_TOOL_NAMES = new Set(["shell", "process_start", "shell_service"]);
 
 function isShellConfiguration(reason: ResolvedPauseReason): boolean {
@@ -178,6 +176,8 @@ const ToolConfirmationInstance: React.FC<ToolConfirmationProps> = ({
     (state) =>
       JSON.stringify(selectThreadPauseReasonsById(state, chatId)) === source,
   );
+  const list = useRef<HTMLDivElement>(null);
+  const listOverflows = useOverflow(list, resolvedReasons);
   const actionLock = useRef(false);
   const [settingApplied, setSettingApplied] = React.useState(false);
   const [settingAttempted, setSettingAttempted] = React.useState(false);
@@ -312,7 +312,13 @@ const ToolConfirmationInstance: React.FC<ToolConfirmationProps> = ({
             <Icon icon={AlertTriangle} size="sm" tone="warning" />
             <span>Model {allConfirmation ? "wants" : "tried"} to run:</span>
           </div>
-          <div className={styles.ToolList}>
+          <div
+            className={styles.ToolList}
+            ref={list}
+            role="group"
+            aria-label="Commands"
+            tabIndex={listOverflows ? 0 : undefined}
+          >
             {orderedReasons.map((r) => (
               <div
                 className={styles.ToolItem}
@@ -333,13 +339,16 @@ const ToolConfirmationInstance: React.FC<ToolConfirmationProps> = ({
                   </Badge>
                 </div>
                 {r.command && r.command !== r.toolName && (
-                  <span className={styles.CommandPreview}>
-                    {trimCommand(r.command)}
-                  </span>
+                  <ScrollText text={r.command} label="Command" />
                 )}
               </div>
             ))}
           </div>
+          {listOverflows && (
+            <p className={styles.ToolConfirmationText}>
+              Scroll to see all commands.
+            </p>
+          )}
           <div className={styles.ToolConfirmationText}>
             <Markdown color="indigo">{message.concat("\n\n")}</Markdown>
             {(linksToShellSettings || maybeIntegrationPath) && (

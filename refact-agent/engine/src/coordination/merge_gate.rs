@@ -550,15 +550,28 @@ pub(crate) async fn target_requirements(
     target: &str,
 ) -> Result<TargetChecks, String> {
     let policy = format!("{LANDING_POLICY_PATH} at {} for {target}", short(commit));
-    let listed = git_in(
-        repository,
-        &["ls-tree", "--name-only", commit, "--", LANDING_POLICY_PATH],
-    )
-    .await
-    .map_err(|error| {
-        format!("could not read the landing policy of `{target}` at {commit}: {error}")
-    })?;
-    if listed.is_empty() {
+    let listed = |names: &'static str| async move {
+        let list = [
+            "ls-tree",
+            names,
+            "--name-only",
+            commit,
+            "--",
+            LANDING_POLICY_PATH,
+        ];
+        git_in(repository, &list).await.map_err(|error| {
+            format!("could not read the landing policy of `{target}` at {commit}: {error}")
+        })
+    };
+    if listed("--full-tree").await?.is_empty() {
+        // The project may be in a subfolder, and somebody may expect the policy to count there.
+        let in_project = listed("--full-name").await?;
+        if !in_project.is_empty() {
+            return Err(format!(
+                "{in_project} at {} is not read, because the landing policy belongs to the whole repository. Nothing lands on `{target}` until it is moved to {LANDING_POLICY_PATH} at the top of the repository, or removed",
+                short(commit)
+            ));
+        }
         return Ok(TargetChecks {
             commands: Vec::new(),
             policy,
@@ -1030,8 +1043,8 @@ where
             .await
             .map_err(MergeGateError::Merge)?
             .meta
-            .base_branch
-            .ok_or_else(|| MergeGateError::Merge("Merge target branch missing".into()))?,
+            .default_merge_target()
+            .map_err(MergeGateError::Merge)?,
     };
     let checked = match required {
         Some(required) => Some(

@@ -71,6 +71,7 @@ export function QuestionResponseForm({
           instance={instance}
           draft={drafts[question.id] ?? emptyQuestionDraft()}
           disabled={disabled}
+          approval={approval}
           onChange={(patch) => update(question.id, patch)}
         />
       ))}
@@ -137,6 +138,7 @@ function ResponseQuestion({
   instance,
   draft,
   disabled,
+  approval,
   onChange,
 }: {
   question: PendingQuestion;
@@ -144,6 +146,7 @@ function ResponseQuestion({
   instance: string;
   draft: QuestionDraft;
   disabled: boolean;
+  approval: boolean;
   onChange: (patch: Partial<QuestionDraft>) => void;
 }) {
   const id = useId();
@@ -176,7 +179,7 @@ function ResponseQuestion({
             onAnswer: (answer) => onChange({ mode: "custom", custom: answer }),
           }}
         >
-          <Markdown>{question.text}</Markdown>
+          <Markdown wrap={approval}>{question.text}</Markdown>
         </QuestionArtifactContext.Provider>
       </div>
       {draft.skipped ? (

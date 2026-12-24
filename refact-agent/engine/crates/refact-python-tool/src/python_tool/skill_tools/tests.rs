@@ -851,6 +851,40 @@ assert a['data']['scope'] == 'chat'
     assert!(!session.lock().await.active_skill_instances.is_empty());
 }
 
+/// A worktree of Refact has the whole repository, and the project may be in a subfolder of it.
+#[tokio::test]
+async fn a_skill_is_installed_where_the_worktree_has_the_project() {
+    let (dir, app, _) = fixture().await;
+    let app = with_tools(app);
+    let top = dunce::canonicalize(dir.path()).unwrap();
+    let project = top.join("tree/project");
+    let source = project.join("packs/meeting-review");
+    fs::create_dir_all(&source).unwrap();
+    let skill = "---\nname: meeting-review\ndescription: Review meeting notes\n---\nRead them";
+    fs::write(source.join("SKILL.md"), skill).unwrap();
+    let worktree = json!({
+        "id": "own", "kind": "chat", "root": top.join("tree"),
+        "source_workspace_root": top.join("project"), "repo_root": top, "enforce": true,
+    });
+    let session = app.chat.sessions.committed_session(CHAT).unwrap();
+    {
+        let thread = &mut session.lock().await.thread;
+        thread.code_mode_enabled = Some(true);
+        thread.worktree = serde_json::from_value(worktree).unwrap();
+    }
+    let code = r#"
+i = await skill_inspect(source='packs')
+p = i['data']['results'][0]
+await skill_install(source='packs', candidate_id=p['candidate_id'], scope='local')
+s = await skill_search(query='meeting-review')
+assert any(x['name'] == 'meeting-review' and x['installed'] for x in s['data']['results'])
+'found'
+"#;
+    without_approval(&app, "install-in-worktree", code, "found").await;
+    let installed = project.join(".refact/skills/meeting-review/SKILL.md");
+    assert_eq!(fs::read_to_string(installed).unwrap(), skill);
+}
+
 #[tokio::test]
 async fn skill_enable_composes_with_builtin_and_saves_exact_snapshot() {
     use crate::ext::temporary_skills as temp;

@@ -44,6 +44,7 @@
          keep JCEF in the platform classpath and do not define this alias, and
          JCEF-less IDEs must still load the plugin (chat degrades gracefully). -->
     <depends optional="true" config-file="refact-jcef.xml">com.intellij.modules.jcef</depends>
+    <depends optional="true" config-file="refact-air.xml">com.intellij.air</depends>
 
     <!-- Extension points defined by the plugin.
          Read more: https://plugins.jetbrains.com/docs/intellij/plugin-extension-points.html -->
@@ -86,6 +87,18 @@
                 class="com.smallcloud.refactai.lsp.NativeHostReleaseAction"
                 text="Refact: Install or Reconcile Exact Host Release"
                 description="Confirm an issuing-user grant and schedule a verified local plugin package for manual restart"/>
+        <action id="RefactAI.AddToAir"
+                class="com.smallcloud.refactai.acp.AddToAirAction"
+                text="Add Refact to JetBrains Air"
+                description="Add Refact to the agents of JetBrains Air and AI Assistant"/>
+        <action id="RefactAI.RemoveFromAir"
+                class="com.smallcloud.refactai.acp.RemoveFromAirAction"
+                text="Remove Refact from JetBrains Air"
+                description="Remove Refact from the agents of JetBrains Air and AI Assistant"/>
+        <action id="RefactAI.OpenChatByLink"
+                class="com.smallcloud.refactai.panes.sharedchat.OpenChatByLinkAction"
+                text="Open Refact Chat by Link"
+                description="Open a Refact chat from its link or ID"/>
         <action class="com.smallcloud.refactai.listeners.TabPressedAction"
                 id="TabPressedAction"
                 text="Approve Refact Diff"

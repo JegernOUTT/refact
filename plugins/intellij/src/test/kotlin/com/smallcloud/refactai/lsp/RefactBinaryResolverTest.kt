@@ -14,6 +14,19 @@ import java.util.Comparator
 
 class RefactBinaryResolverTest {
     @Test
+    fun otherProgramsGetTheSharedInstallInsteadOfThePluginsOwnCopy() {
+        val plugin = Path.of("/ide/plugins/refact")
+        val bundled = plugin.resolve("bin/refact")
+        val shared = Path.of("/home/me/.refact/bin/refact")
+
+        assertEquals(shared, preferSharedBinary(bundled, plugin) { shared })
+        assertEquals(bundled, preferSharedBinary(bundled, plugin) { null })
+        for (outside in listOf(Path.of("/opt/homebrew/bin/refact"), Path.of("/ide/plugins/refact-2/refact"))) {
+            assertEquals(outside, preferSharedBinary(outside, plugin) { throw AssertionError("not needed") })
+        }
+    }
+
+    @Test
     fun compatibleSharedProbeIgnoresBundledPrecedence() {
         val root = Files.createTempDirectory("refact-binary-resolver-shared-probe")
         val bundled = root.resolve("plugin").resolve("bin").resolve("dist-x86_64-unknown-linux-gnu").resolve("refact")

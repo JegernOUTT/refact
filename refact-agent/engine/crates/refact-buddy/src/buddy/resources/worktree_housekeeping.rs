@@ -227,6 +227,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_worktree_that_refact_did_not_create_is_not_archived() {
+        let scratch = tempfile::tempdir().unwrap();
+        let top = dunce::canonicalize(scratch.path()).unwrap();
+        let (root, tree) = (top.join("repo"), top.join("robin"));
+        std::fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-b", "main"]);
+        git(&root, &["config", "user.name", "Scratch"]);
+        git(&root, &["config", "user.email", "scratch@example.invalid"]);
+        git(&root, &["commit", "--allow-empty", "-m", "initial"]);
+        git(&root, &["worktree", "add", tree.to_str().unwrap()]);
+        let owner = WorktreeService::new(top.join("cache"), root.clone()).unwrap();
+        let id = owner.adopt_worktree(&tree).await.unwrap().id;
+        let project = ProjectIdentity {
+            project_id: "scratch-adopted".into(),
+            canonical_root: root.to_string_lossy().into_owned(),
+        };
+        let worker = WorkerIdentity {
+            worker_id: "scratch".into(),
+            engine_instance_id: "scratch-engine".into(),
+            epoch: 1,
+        };
+        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+            top.join("gcx-cache"),
+            top.join("config"),
+        )
+        .await;
+        let adapter = WorktreeHousekeepingAdapter::new(
+            AppState::from_gcx(gcx).await,
+            OutcomeRuntime::open(&root, project.clone(), worker).unwrap(),
+            owner,
+            Arc::new(Draft(WorktreeHousekeepingDraft {
+                operation: WorktreeHousekeepingOperation::Archive,
+                project,
+                worktree_id: id.clone(),
+            })),
+            Arc::new(Materials::default()),
+        )
+        .unwrap();
+        // Every step of an archive starts with this.
+        let refused = adapter.version(&id).await.unwrap_err();
+        assert!(
+            matches!(&refused, ResourceError::ValidationFailed(reason) if reason.contains("did not create")),
+            "{refused:?}"
+        );
+        assert!(tree.join(".git").exists());
+        assert!(!top.join("cache/worktree-archive").exists());
+    }
+
+    #[tokio::test]
     async fn adapter_scratch_archive_verify_recover_protects_and_never_overwrites() {
         let scratch = tempfile::tempdir().unwrap();
         let root = scratch.path().join("repo");

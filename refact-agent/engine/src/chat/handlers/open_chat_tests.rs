@@ -2392,7 +2392,7 @@ async fn g_queued_send_rebinds_policy_without_rewriting_sent_history() {
                     panic!("{}", message.content.content_text_only());
                 }
                 ChatEvent::PauseRequired {
-                    reasons,
+                    reasons, ..
                 } => panic!("unexpected pause: {reasons:?}"),
                 _ => {}
             }

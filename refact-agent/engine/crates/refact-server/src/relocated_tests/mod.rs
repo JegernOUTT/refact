@@ -13,4 +13,5 @@ mod tasks_dependency_gate_paths;
 mod v1_browser_project;
 mod v1_integrations;
 mod work_topics_buddy;
+mod worktrees_adopted;
 mod worktrees_sync_runtime;

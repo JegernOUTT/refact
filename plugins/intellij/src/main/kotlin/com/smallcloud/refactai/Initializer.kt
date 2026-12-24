@@ -7,6 +7,7 @@ import com.intellij.openapi.application.invokeLater
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.startup.ProjectActivity
+import com.smallcloud.refactai.acp.offerAirRepair
 import com.smallcloud.refactai.code_lens.CodeLensInlayService
 import com.smallcloud.refactai.lsp.LSPActiveDocNotifierService
 import com.smallcloud.refactai.lsp.LSPProcessHolder.Companion.initialize
@@ -46,6 +47,7 @@ class Initializer : ProjectActivity, Disposable {
 
             checkJcefStatus()
             preWarmResources()
+            ApplicationManager.getApplication().executeOnPooledThread { offerAirRepair(project) }
         }
         getLSPProcessHolder(project).ensureStartedIfNeeded("project-activity")
         project.getService(CodeLensInlayService::class.java).refreshAllEditors()

@@ -6,7 +6,12 @@ use crate::files_correction::{
     correct_to_nearest_dir_path, get_unscoped_project_dirs, preprocess_path_for_normalization,
     registered_worktree_path_mappings, resolve_codegraph_queue_path,
 };
-use crate::files_in_workspace::{get_file_text_from_memory_or_disk, remove_memory_document_for_path};
+use crate::editor_link::OpenFile;
+use crate::file_activity::{WriteGuard, WriteIntent};
+use crate::files_in_workspace::{
+    create_in_chat_editor, get_file_text_for_edit, get_file_text_from_memory_or_disk,
+    open_in_chat_editor, remove_memory_document_for_path, reported_buffer_text,
+};
 use crate::global_context::GlobalContext;
 use crate::privacy::{check_file_privacy, FilePrivacyLevel, PrivacySettings};
 use crate::worktrees::scope::ExecutionScope;
@@ -676,6 +681,9 @@ pub async fn fast_enqueue_for_edit(
 /// reread could make its view match the disk and the freshness check would
 /// keep refusing the write as stale. Report the real cause first. Applies
 /// only to tracked actors; without buffer evidence it does not refuse.
+///
+/// A chat with a linked editor needs this only for changes that happen on
+/// disk, such as deletes and moves; see [`begin_edit`] for the others.
 pub async fn refuse_unsaved_editor_buffer(
     gcx: Arc<GlobalContext>,
     actor: Option<&str>,
@@ -684,16 +692,91 @@ pub async fn refuse_unsaved_editor_buffer(
     if actor.is_none_or(str::is_empty) {
         return Ok(());
     }
+    if gcx.editor_links.current().is_some() {
+        let open = open_in_chat_editor(&gcx, path).await?;
+        if open.is_some_and(|file| file.is_unsaved()) {
+            return Err(unsaved_editor_changes(path));
+        }
+        let disk = tokio::fs::read_to_string(path).await.ok();
+        let buffer = reported_buffer_text(&gcx, path).await;
+        return match buffer {
+            Some(buffer) if disk.is_some_and(|disk| disk != buffer) => {
+                Err(unsaved_editor_changes(path))
+            }
+            _ => Ok(()),
+        };
+    }
     let Ok(disk) = tokio::fs::read_to_string(path).await else {
         return Ok(());
     };
     match get_file_text_from_memory_or_disk(gcx, &path.to_path_buf()).await {
-        Ok(visible) if visible != disk => Err(format!(
-            "⚠️ {:?} has unsaved editor changes that differ from disk, so it cannot be changed safely. 💡 Ask the user to save or revert the editor buffer, then cat() the file again",
-            path
-        )),
+        Ok(visible) if visible != disk => Err(unsaved_editor_changes(path)),
         _ => Ok(()),
     }
+}
+
+fn unsaved_editor_changes(path: &Path) -> String {
+    format!(
+        "⚠️ {:?} has unsaved editor changes that differ from disk, so it cannot be changed safely. 💡 Ask the user to save or revert the editor buffer, then cat() the file again",
+        path
+    )
+}
+
+/// Another editor, which reports its buffers to the engine, may hold text of its own.
+pub(super) async fn refuse_second_editor(
+    gcx: &GlobalContext,
+    path: &Path,
+    file: &OpenFile,
+) -> Result<(), String> {
+    match reported_buffer_text(gcx, path).await {
+        Some(buffer) if !file.accounts_for(&buffer) => Err(unsaved_editor_changes(path)),
+        _ => Ok(()),
+    }
+}
+
+/// Locks `path` and admits a write that replaces its text. With an [`OpenFile`] the text goes
+/// through the chat's editor and is based on what the user sees there, saved or not.
+pub(super) async fn begin_edit(
+    gcx: &Arc<GlobalContext>,
+    actor: Option<&str>,
+    path: &Path,
+    intent: WriteIntent,
+    tool: &str,
+) -> Result<(WriteGuard, Option<OpenFile>), String> {
+    if gcx.editor_links.current().is_none() {
+        refuse_unsaved_editor_buffer(gcx.clone(), actor, path).await?;
+        let guard = crate::file_activity::begin_write(actor, path, intent, tool).await?;
+        return Ok((guard, None));
+    }
+    let target = [(path.to_path_buf(), intent)];
+    let locks = crate::file_activity::lock_paths(&target).await?;
+    let file = open_in_chat_editor(gcx, path).await?;
+    match &file {
+        Some(file) => refuse_second_editor(gcx, path, file).await?,
+        None => refuse_unsaved_editor_buffer(gcx.clone(), actor, path).await?,
+    }
+    let shown = file
+        .iter()
+        .map(|file| Ok((path.to_path_buf(), file.view()?)))
+        .collect::<Result<_, String>>()?;
+    let mut guards =
+        crate::file_activity::begin_locked_writes(actor, &target, tool, locks, &shown).await?;
+    drop(shown);
+    let guard = guards.pop().ok_or("missing file write guard")?;
+    Ok((guard, file))
+}
+
+/// Creates the folder of a new file, but never a worktree that somebody else created and has removed.
+pub(super) async fn create_parent_dir(gcx: &GlobalContext, path: &Path) -> Result<(), String> {
+    let parent = path.parent().ok_or("The path has no parent folder")?;
+    let worktrees = registered_worktree_path_mappings(&gcx.cache_dir);
+    let mut adopted = worktrees.iter().filter(|it| it.adopted).map(|it| &it.root);
+    if let Some(root) = adopted.find(|root| parent.starts_with(root) && !root.exists()) {
+        return Err(format!("The worktree {} no longer exists", root.display()));
+    }
+    tokio::fs::create_dir_all(parent)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 pub async fn write_file(
@@ -730,7 +813,7 @@ pub async fn write_file_with_intent(
 
     if !parent.exists() {
         if !dry {
-            tokio::fs::create_dir_all(&parent).await.map_err(|e| {
+            create_parent_dir(&gcx, path).await.map_err(|e| {
                 let err = format!("Failed to Add: {:?}; Its parent dir {:?} did not exist and attempt to create it failed.\nERROR: {}", path, parent, e);
                 warn!("{err}");
                 err
@@ -739,25 +822,40 @@ pub async fn write_file_with_intent(
     }
 
     let actor = crate::file_activity::current_actor();
-    if !dry {
-        refuse_unsaved_editor_buffer(gcx.clone(), actor.as_deref(), path).await?;
-    }
     let write_guard = if dry {
         None
     } else {
-        Some(
-            crate::file_activity::begin_write(
-                actor.as_deref(),
-                path,
-                if actor.is_some() || matches!(intent, crate::file_activity::WriteIntent::Create) {
-                    intent
-                } else {
-                    crate::file_activity::WriteIntent::Contextual
-                },
-                "file_edit",
-            )
-            .await?,
-        )
+        let intent = if actor.is_some() || matches!(intent, WriteIntent::Create) {
+            intent
+        } else {
+            WriteIntent::Contextual
+        };
+        let (mut guard, file) =
+            begin_edit(&gcx, actor.as_deref(), path, intent, "file_edit").await?;
+        if let Some(mut file) = file {
+            if expected_preimage.is_some_and(|expected| {
+                normalize_line_endings(file.text()) != normalize_line_endings(expected)
+            }) {
+                return Err(format!(
+                    "⚠️ {:?} was modified since last read. 💡 Use cat() to re-read the file and retry",
+                    path
+                ));
+            }
+            let before = file.text().to_string();
+            file.write(&mut guard, file_text).await?;
+            record_edit(path, Some(&before), Some(file.text()));
+            remove_memory_document_for_path(gcx, path).await;
+            return Ok((before, file.text().to_string()));
+        }
+        if expected_preimage.is_none() && !path.exists() {
+            if let Some(mut file) = create_in_chat_editor(&gcx, path, file_text).await? {
+                file.write(&mut guard, file_text).await?;
+                record_edit(path, None, Some(file.text()));
+                remove_memory_document_for_path(gcx, path).await;
+                return Ok((String::new(), file.text().to_string()));
+            }
+        }
+        Some(guard)
     };
     let disk_preimage = if dry {
         None
@@ -836,7 +934,7 @@ pub async fn str_replace(
     if old_str.is_empty() {
         return Err("⚠️ old_str cannot be empty. 💡 Provide the exact text to replace".to_string());
     }
-    let file_content = get_file_text_from_memory_or_disk(gcx.clone(), path).await?;
+    let file_content = get_file_text_for_edit(gcx.clone(), path).await?;
     let has_crlf = file_content.contains("\r\n");
 
     let normalized_content = normalize_line_endings(&file_content);
@@ -871,7 +969,7 @@ pub async fn str_replace(
         normalized_content.replacen(&normalized_old_str, &normalized_new_str, 1)
     };
     let new_file_content = restore_line_endings(&new_content, has_crlf);
-    write_file(
+    let (_, written) = write_file(
         gcx.clone(),
         path,
         &new_file_content,
@@ -879,7 +977,7 @@ pub async fn str_replace(
         Some(&file_content),
     )
     .await?;
-    Ok((file_content, new_file_content))
+    Ok((file_content, written))
 }
 
 pub async fn str_replace_anchored(
@@ -897,7 +995,7 @@ pub async fn str_replace_anchored(
             "⚠️ Anchor cannot be empty. 💡 Provide unique text to locate edit position".to_string(),
         );
     }
-    let file_content = get_file_text_from_memory_or_disk(gcx.clone(), path).await?;
+    let file_content = get_file_text_for_edit(gcx.clone(), path).await?;
     let has_crlf = file_content.contains("\r\n");
 
     let normalized = normalize_line_endings(&file_content);
@@ -922,7 +1020,7 @@ pub async fn str_replace_anchored(
     };
 
     let new_file_content = restore_line_endings(&result, has_crlf);
-    write_file(
+    let (_, written) = write_file(
         gcx.clone(),
         path,
         &new_file_content,
@@ -930,7 +1028,7 @@ pub async fn str_replace_anchored(
         Some(&file_content),
     )
     .await?;
-    Ok((file_content, new_file_content))
+    Ok((file_content, written))
 }
 
 pub async fn str_replace_lines(
@@ -940,7 +1038,7 @@ pub async fn str_replace_lines(
     ranges_str: &str,
     dry: bool,
 ) -> Result<(String, String), String> {
-    let file_content = get_file_text_from_memory_or_disk(gcx.clone(), path).await?;
+    let file_content = get_file_text_for_edit(gcx.clone(), path).await?;
     let has_crlf = file_content.contains("\r\n");
 
     let normalized_content = normalize_line_endings(&file_content);
@@ -1006,7 +1104,7 @@ pub async fn str_replace_lines(
         restore_line_endings(&new_content_joined, has_crlf)
     };
 
-    write_file(
+    let (_, written) = write_file(
         gcx.clone(),
         path,
         &new_file_content,
@@ -1014,7 +1112,7 @@ pub async fn str_replace_lines(
         Some(&file_content),
     )
     .await?;
-    Ok((file_content, new_file_content))
+    Ok((file_content, written))
 }
 
 pub async fn str_replace_regex(
@@ -1027,7 +1125,7 @@ pub async fn str_replace_regex(
     literal_replacement: bool,
     dry: bool,
 ) -> Result<(String, String), String> {
-    let file_content = get_file_text_from_memory_or_disk(gcx.clone(), path).await?;
+    let file_content = get_file_text_for_edit(gcx.clone(), path).await?;
     let has_crlf = file_content.contains("\r\n");
 
     let normalized_content = normalize_line_endings(&file_content);
@@ -1077,7 +1175,7 @@ pub async fn str_replace_regex(
             .to_string()
     };
     let new_file_content = restore_line_endings(&new_content, has_crlf);
-    write_file(
+    let (_, written) = write_file(
         gcx.clone(),
         path,
         &new_file_content,
@@ -1085,7 +1183,7 @@ pub async fn str_replace_regex(
         Some(&file_content),
     )
     .await?;
-    Ok((file_content, new_file_content))
+    Ok((file_content, written))
 }
 
 #[cfg(test)]

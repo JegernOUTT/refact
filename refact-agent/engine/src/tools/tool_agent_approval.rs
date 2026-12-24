@@ -3,6 +3,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::Value;
 use tokio::sync::Mutex;
+use crate::agents::approval::{parent_command_policy, question_text, Decider};
 use crate::at_commands::at_commands::AtCommandsContext;
 use crate::call_validation::{ChatContent, ChatMessage, ContextEnum};
 use crate::tools::tools_description::{
@@ -71,7 +72,12 @@ impl Tool for ToolAgentApproval {
             .ok_or("parent session unavailable")?;
         let thread = session.lock().await.thread.clone();
         let (asks, denials) =
-            crate::agents::approval::parent_command_policy(&app, &thread, &pending).await?;
+            parent_command_policy(&app, &thread, &pending, Decider::Parent).await?;
+        let child =
+            crate::agents::approval_target::ApprovalTarget::resolve(&app, &pending.child_work_id)
+                .await?;
+        let rule = denials.first().or(asks.first());
+        let rule = rule.map(|reason| reason.rule.clone()).unwrap_or_default();
         Ok(MatchConfirmDeny {
             result: if !denials.is_empty() {
                 MatchConfirmDenyResult::DENY
@@ -80,15 +86,8 @@ impl Tool for ToolAgentApproval {
             } else {
                 MatchConfirmDenyResult::PASS
             },
-            command: format!(
-                "Approve child {} request {}",
-                pending.child_work_id, pending.id
-            ),
-            rule: denials
-                .first()
-                .or(asks.first())
-                .map(|r| r.rule.clone())
-                .unwrap_or_default(),
+            command: question_text(&child.title, &pending, &rule),
+            rule,
         })
     }
 
@@ -97,6 +96,18 @@ impl Tool for ToolAgentApproval {
         ccx: Arc<Mutex<AtCommandsContext>>,
         tool_call_id: &String,
         args: &HashMap<String, Value>,
+    ) -> Result<(bool, Vec<ContextEnum>), String> {
+        self.execute(ccx, tool_call_id, args, Decider::Parent).await
+    }
+}
+
+impl ToolAgentApproval {
+    pub(crate) async fn execute(
+        &self,
+        ccx: Arc<Mutex<AtCommandsContext>>,
+        tool_call_id: &str,
+        args: &HashMap<String, Value>,
+        decider: Decider,
     ) -> Result<(bool, Vec<ContextEnum>), String> {
         let (app, chat_id) = {
             let context = ccx.lock().await;
@@ -147,7 +158,7 @@ impl Tool for ToolAgentApproval {
                     && target.parent_id == chat_id
                 {
                     return Ok((false, vec![ContextEnum::ChatMessage(ChatMessage {
-                        role: "tool".into(), tool_call_id: tool_call_id.clone(),
+                        role: "tool".into(), tool_call_id: tool_call_id.into(),
                         content: ChatContent::SimpleText(serde_json::json!({"request_id":id,"decision":action,"already_decided":true,"scope":"once"}).to_string()),
                         ..Default::default()
                     })]));
@@ -168,7 +179,7 @@ impl Tool for ToolAgentApproval {
                     .ok_or("parent session unavailable")?;
                 let thread = session.lock().await.thread.clone();
                 let (asks, denials) =
-                    crate::agents::approval::parent_command_policy(&app, &thread, &pending).await?;
+                    parent_command_policy(&app, &thread, &pending, decider).await?;
                 if !denials.is_empty() {
                     return Err("parent policy denies this command".into());
                 }
@@ -227,7 +238,10 @@ impl Tool for ToolAgentApproval {
             .await?;
             current_target.check(&pending)?;
             if hook_decision.accepted {
-                crate::agents::tool_authority::ensure_context_tool(&ccx, "agent_approval").await?;
+                if decider == Decider::Parent {
+                    crate::agents::tool_authority::ensure_context_tool(&ccx, "agent_approval")
+                        .await?;
+                }
                 let session = app
                     .chat
                     .sessions
@@ -238,7 +252,7 @@ impl Tool for ToolAgentApproval {
                     .ok_or("parent session unavailable")?;
                 let thread = session.lock().await.thread.clone();
                 let (asks, denials) =
-                    crate::agents::approval::parent_command_policy(&app, &thread, &pending).await?;
+                    parent_command_policy(&app, &thread, &pending, decider).await?;
                 if !denials.is_empty()
                     || ((pending.requires_human || !asks.is_empty())
                         && approval_source != "user_once")
@@ -268,7 +282,7 @@ impl Tool for ToolAgentApproval {
             false,
             vec![ContextEnum::ChatMessage(ChatMessage {
                 role: "tool".into(),
-                tool_call_id: tool_call_id.clone(),
+                tool_call_id: tool_call_id.into(),
                 content: ChatContent::SimpleText(value.to_string()),
                 ..Default::default()
             })],

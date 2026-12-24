@@ -1,4 +1,11 @@
+#[expect(
+    deprecated,
+    reason = "MCP SEP-2577 deprecates roots without a replacement; servers still ask for them"
+)]
+mod chat_lease_server;
+pub(crate) mod chat_leases;
 pub mod event_state;
+mod ide_commands;
 pub mod integr_mcp_common;
 pub mod integr_mcp_http;
 pub mod integr_mcp_sse;

@@ -46,6 +46,7 @@ members = [
     "crates/refact-work-core",
     "crates/refact-review-core",
     "crates/refact-self-update",
+    "crates/refact-acp",
     "crates/refact-privacy",
     "crates/refact-auth-core",
     "crates/refact-agents-rt",
@@ -289,6 +290,7 @@ test-support = [
     "refact-agents-core/test-support",
     "refact-exec/test-support",
     "refact-scheduler-core/test-support",
+    "refact-skills/test-support",
     "refact-worktrees/test-support",
     "dep:tower",
 ]
@@ -445,6 +447,7 @@ tokenizers.workspace = true
 refact-agents-core = { path = "crates/refact-agents-core", features = ["test-support"] }
 refact-exec = { path = "crates/refact-exec", features = ["test-support"] }
 refact-scheduler-core = { path = "crates/refact-scheduler-core", features = ["test-support"] }
+refact-skills = { path = "crates/refact-skills", features = ["test-support"] }
 refact-worktrees = { path = "crates/refact-worktrees", features = ["test-support"] }
 serde_json.workspace = true
 tempfile.workspace = true

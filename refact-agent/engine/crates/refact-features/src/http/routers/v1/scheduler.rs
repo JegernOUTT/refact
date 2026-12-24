@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::app_state::AppState;
 use crate::custom_error::ScratchError;
+use crate::scheduler::exec_action::{cwd_to_save, open_chat};
 use crate::scheduler::schedule::parse_schedule;
 use crate::scheduler::{
     active_durable_cron_store, cron_task_response, delivery_kind, human_schedule_for_trigger,
@@ -15,6 +16,7 @@ use crate::scheduler::{
     CronTaskResponse, Delivery, DeliveryResponse, Job, Trigger, delivery_from_value,
     push_from_value,
 };
+use crate::tools::tool_cron_create::check_isolated;
 use refact_core::chat_types::PushMode;
 
 use crate::scheduler::automation_api as automation;
@@ -192,9 +194,9 @@ pub async fn project_cron(
 
 pub async fn handle_v1_scheduler_cron_post(
     State(app): State<AppState>,
-    Json(request): Json<CronCreateRequest>,
+    Json(mut request): Json<CronCreateRequest>,
 ) -> Result<Json<CronCreateResponse>, ScratchError> {
-    validate_create_target(&app, &request).await?;
+    validate_create_target(&app, &mut request).await?;
     let durable_store = active_durable_cron_store(app.gcx.clone())
         .await
         .map_err(|e| ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
@@ -630,20 +632,30 @@ async fn validate_chat_target(app: &AppState, chat_id: &str) -> Result<(), Scrat
 
 async fn validate_create_target(
     app: &AppState,
-    request: &CronCreateRequest,
+    request: &mut CronCreateRequest,
 ) -> Result<(), ScratchError> {
-    let delivery = request_delivery(request)
-        .map_err(|error| ScratchError::new(StatusCode::BAD_REQUEST, error))?;
+    let invalid = |error| ScratchError::new(StatusCode::BAD_REQUEST, error);
+    let delivery = request_delivery(request).map_err(invalid)?;
     let agent_turn = request
         .prompt
         .as_ref()
         .is_some_and(|prompt| !prompt.trim().is_empty());
-    if agent_turn && request.isolated == Some(true) {
-        return Ok(());
+    let isolated = agent_turn && request.isolated == Some(true);
+    if !isolated && (agent_turn || matches!(delivery, Delivery::Chat)) {
+        return validate_chat_target(app, &request.chat_id).await;
     }
-    if agent_turn || matches!(delivery, Delivery::Chat) {
-        validate_chat_target(app, &request.chat_id).await?;
+    // This job does without its chat later, so now is the time to ask where the chat works.
+    let chat = open_chat(app, request.chat_id.trim())
+        .await
+        .map_err(|error| ScratchError::new(StatusCode::CONFLICT, error))?;
+    let worktree = match chat {
+        Some(chat) => chat.lock().await.thread.worktree.clone(),
+        None => None,
+    };
+    if isolated {
+        check_isolated(worktree.as_ref()).map_err(invalid)?;
     }
+    request.cwd = cwd_to_save(worktree.as_ref(), &delivery, request.cwd.take()).map_err(invalid)?;
     Ok(())
 }
 

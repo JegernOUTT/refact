@@ -544,7 +544,7 @@ const WorkspaceApp: React.FC<AppProps> = ({ style }: AppProps) => {
   useEffect(() => {
     if (restoredActiveTabRef.current) return;
     if (!canNavigate) return;
-    if (contentRouting.hasInitialTarget) {
+    if (contentRouting.hasInitialTarget || deepLink.targetId) {
       restoredActiveTabRef.current = true;
       setActiveTabRestored(true);
       return;
@@ -604,6 +604,7 @@ const WorkspaceApp: React.FC<AppProps> = ({ style }: AppProps) => {
     threadIds,
     canNavigate,
     contentRouting.hasInitialTarget,
+    deepLink.targetId,
     dispatch,
     focusedWorkspaceChatId,
     openTasks,

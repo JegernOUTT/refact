@@ -65,6 +65,8 @@ pub struct ProcessSpawnEvent {
     pub tty: bool,
     pub status: ExecStatus,
     pub started_at_ms: u64,
+    /// The tool call that started the process.
+    pub tool_call_id: Option<String>,
 }
 
 #[derive(Clone)]
@@ -409,6 +411,7 @@ fn process_spawn_event(snapshot: &ExecProcessSnapshot) -> Option<ProcessSpawnEve
         tty: snapshot.meta.tty,
         status: snapshot.status.clone(),
         started_at_ms,
+        tool_call_id: snapshot.meta.owner.tool_call_id.clone(),
     })
 }
 

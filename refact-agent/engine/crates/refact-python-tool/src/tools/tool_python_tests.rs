@@ -2447,6 +2447,51 @@ async fn project_root_is_the_chat_worktree_when_scoped() {
     assert!(m.content.content_text_only().contains(&expected));
 }
 
+/// Refact's worktree has the settings of a project in a subfolder in that folder.
+#[tokio::test]
+async fn settings_of_a_project_in_a_subfolder_are_protected_in_its_worktree() {
+    let (dir, _app, ccx) = writable_fixture().await;
+    let top = dunce::canonicalize(dir.path()).unwrap();
+    let tree = top.join("tree");
+    let meta = crate::worktrees::types::WorktreeMeta {
+        id: "own".into(),
+        kind: "chat".into(),
+        root: tree.clone(),
+        source_workspace_root: top.join("project"),
+        repo_root: top,
+        branch: None,
+        base_branch: None,
+        base_commit: None,
+        task_id: None,
+        card_id: None,
+        agent_id: None,
+        enforce: true,
+    };
+    let mut files = Vec::new();
+    for folder in ["", "project/"] {
+        for (file, mode) in [
+            (".claude/settings.json", "w"),
+            (".refact/integrations.d/db.yaml", "r"),
+        ] {
+            let file = format!("{folder}{file}");
+            std::fs::create_dir_all(tree.join(&file).parent().unwrap()).unwrap();
+            std::fs::write(tree.join(&file), "password: x\n").unwrap();
+            files.push((file, mode));
+        }
+    }
+    ccx.lock().await.execution_scope = Some(
+        crate::worktrees::scope::ExecutionScope::from_worktree(&meta),
+    );
+    let mut opened = Vec::new();
+    for (file, mode) in files {
+        let message = run(ccx.clone(), &format!("open('{file}', '{mode}')"), false).await;
+        if message.extra["python"]["error"]["type"] != "PermissionError" {
+            opened.push(file);
+        }
+    }
+    assert_eq!(opened, Vec::<String>::new());
+}
+
 #[tokio::test]
 async fn worker_loss_reports_failure_and_next_run_reports_reset() {
     let (_dir, app, ccx) = fixture().await;
@@ -2470,7 +2515,7 @@ async fn protected_path_rules_cover_engine_configuration() {
     let ws = PythonWorkspace::for_chat(&app, "python-test")
         .await
         .unwrap();
-    let (write, read) = protected_paths(&app, &root, &ws, ProjectSettingsRead::Strict).await;
+    let (write, read) = protected_paths(&app, &root, None, &ws, ProjectSettingsRead::Strict).await;
     assert!(write.files.contains(&root.join(".refact/hooks.yaml")));
     assert!(write.files.contains(
         &dunce::canonicalize(root.join(".refact"))
@@ -2652,6 +2697,157 @@ async fn files_written_carry_diffs_within_budget() {
     let diffs = &message.extra["python"]["files_written"][0]["diffs"];
     assert_eq!(diffs[0]["file_action"], "add");
     assert!(serde_json::to_vec(diffs).unwrap().len() <= 256 * 1024);
+}
+
+/// Where a file was and where it is decide, not the steps between.
+#[tokio::test]
+async fn files_written_say_what_became_of_each_file() {
+    let (dir, app, ccx) = fixture().await;
+    let root = dunce::canonicalize(dir.path().join("project")).unwrap();
+    let modes = root.join(".refact/modes");
+    std::fs::create_dir_all(&modes).unwrap();
+    let mode = "schema_version: 1\nid: fixture_moves\n\
+        tools: [python, create_textdoc, update_textdoc, rm, mv]\n\
+        tool_confirm:\n  rules:\n    - match: '*'\n      action: auto\n";
+    std::fs::write(modes.join("fixture_moves.yaml"), mode).unwrap();
+    crate::yaml_configs::customization_registry::invalidate_all_registry_caches(app.gcx.clone())
+        .await;
+    crate::yaml_configs::customization_registry::tests::commit_project_registry(&app.gcx, &root)
+        .await;
+    let session = app.chat.sessions.read().await["python-test"].clone();
+    session.lock().await.thread.mode = "fixture_moves".into();
+    for folder in ["pkg", "dist", "cfg", "one", "two"] {
+        std::fs::create_dir(root.join(folder)).unwrap();
+    }
+    for (name, content) in [
+        ("replaced.txt", &b"old\n"[..]),
+        ("kept.txt", b"same\n"),
+        ("moved.bin", b"\0one"),
+        ("gone.bin", b"\0two"),
+        ("edited.bin", b"\0three"),
+        ("source.txt", b"source\n"),
+        ("target.txt", b"lost\n"),
+        ("log.txt", b"first\n"),
+        ("pkg/a.py", b"a\n"),
+        ("pkg/b.py", b"b\n"),
+        ("dist/app.js", b"old\n"),
+        ("dist/gone.js", b"gone\n"),
+        ("cfg/x", b"x\n"),
+        ("one/x", b"one\n"),
+        ("two/x", b"two\n"),
+    ] {
+        std::fs::write(root.join(name), content).unwrap();
+    }
+    let code = r"
+from pathlib import Path
+Path('scratch.txt').write_text('x')
+Path('scratch.txt').unlink()
+Path('replaced.tmp').write_text('new\n')
+Path('replaced.tmp').replace('replaced.txt')
+Path('fresh.tmp').write_text('fresh\n')
+Path('fresh.tmp').rename('fresh.txt')
+Path('kept.txt').write_text('same\n')
+Path('moved.bin').rename('elsewhere.bin')
+Path('gone.bin').unlink()
+Path('edited.bin').write_bytes(b'\x00four')
+Path('source.txt').replace('target.txt')
+Path('log.txt').rename('log.1.txt')
+Path('log.txt').write_text('second\n')
+Path('pkg/a.py').write_text('A\n')
+Path('pkg/new.py').write_text('n\n')
+Path('pkg').rename('lib')
+Path('folder').mkdir()
+Path('dist').rename('dist.old')
+Path('dist').mkdir()
+Path('dist/app.js').write_text('new\n')
+Path('cfg').rename('tmp')
+Path('tmp/x').write_text('X\n')
+Path('tmp').rename('cfg')
+Path('out.tmp/css').mkdir(parents=True)
+Path('out.tmp/css/a').write_text('a\n')
+Path('out.tmp').rename('out')
+Path('one/x').write_text('1\n')
+Path('one').rename('three')
+Path('two').rename('one')
+Path('one/x').write_text('2\n')
+";
+    let message = run(ccx, code, false).await;
+    let python = &message.extra["python"];
+    assert_eq!(python["status"], "completed", "{python}");
+    let name = |path: &Value| {
+        let path = std::path::Path::new(path.as_str().unwrap());
+        let path = path.strip_prefix(&root).unwrap();
+        path.to_string_lossy().replace('\\', "/")
+    };
+    let told: Vec<_> = python["files_written"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| {
+            let mut told = json!({"path": name(&file["path"]), "action": file["action"]});
+            if let Some(now) = file.get("renamed_to") {
+                told["renamed_to"] = json!(name(now));
+            }
+            if let Some(folder) = file.get("folder") {
+                told["folder"] = folder.clone();
+            }
+            let chunks = file["diffs"].as_array().unwrap().iter();
+            told["diffs"] = chunks
+                .map(|chunk| {
+                    json!([
+                        chunk["file_action"],
+                        chunk["lines_remove"],
+                        chunk["lines_add"]
+                    ])
+                })
+                .collect();
+            told
+        })
+        .collect();
+    let expected = json!([
+        {"path": "cfg/x", "action": "modified", "diffs": [["edit", "x\n", "X\n"]]},
+        {"path": "dist", "action": "renamed", "renamed_to": "dist.old", "folder": true,
+            "diffs": [["rename", "", ""]]},
+        {"path": "dist/app.js", "action": "modified", "diffs": [["edit", "old\n", "new\n"]]},
+        {"path": "edited.bin", "action": "modified", "diffs": []},
+        {"path": "folder", "action": null, "diffs": []},
+        {"path": "fresh.txt", "action": "created", "diffs": [["add", "", "fresh\n"]]},
+        {"path": "gone.bin", "action": "deleted", "diffs": []},
+        {"path": "kept.txt", "action": null, "diffs": []},
+        {"path": "lib/new.py", "action": "created", "diffs": [["add", "", "n\n"]]},
+        {"path": "log.1.txt", "action": "created", "diffs": [["add", "", "first\n"]]},
+        {"path": "log.txt", "action": "modified", "diffs": [["edit", "first\n", "second\n"]]},
+        {"path": "moved.bin", "action": "renamed", "renamed_to": "elsewhere.bin",
+            "diffs": [["rename", "", ""]]},
+        {"path": "one", "action": "renamed", "renamed_to": "three", "folder": true,
+            "diffs": [["rename", "", ""]]},
+        {"path": "one/x", "action": "modified", "diffs": [["edit", "one\n", "2\n"]]},
+        {"path": "out", "action": null, "diffs": []},
+        {"path": "out/css", "action": null, "diffs": []},
+        {"path": "out/css/a", "action": "created", "diffs": [["add", "", "a\n"]]},
+        {"path": "pkg", "action": "renamed", "renamed_to": "lib", "folder": true,
+            "diffs": [["rename", "", ""]]},
+        {"path": "pkg/a.py", "action": "renamed", "renamed_to": "lib/a.py",
+            "diffs": [["rename", "a\n", "A\n"]]},
+        {"path": "replaced.txt", "action": "modified", "diffs": [["edit", "old\n", "new\n"]]},
+        {"path": "source.txt", "action": "renamed", "renamed_to": "target.txt",
+            "diffs": [["rename", "", ""]]},
+        {"path": "target.txt", "action": "modified", "diffs": [["edit", "lost\n", "source\n"]]},
+        {"path": "three/x", "action": "created", "diffs": [["add", "", "1\n"]]},
+        {"path": "two", "action": "renamed", "renamed_to": "one", "folder": true,
+            "diffs": [["rename", "", ""]]},
+        {"path": "two/x", "action": "renamed", "renamed_to": "one/x",
+            "diffs": [["rename", "two\n", "2\n"]]},
+    ]);
+    assert_eq!(json!(told), expected, "{told:#?}");
+    let bytes = |path: &str| {
+        let files = python["files_written"].as_array().unwrap();
+        let file = files.iter().find(|file| name(&file["path"]) == path);
+        file.unwrap()["bytes"].clone()
+    };
+    assert_eq!(bytes("replaced.txt"), 4);
+    assert_eq!(bytes("lib/new.py"), 2);
+    assert_eq!(bytes("gone.bin"), 0);
 }
 
 #[test]
@@ -2880,6 +3076,7 @@ async fn engine_state_protected_but_artifacts_and_project_writes_open() {
     let (rules, _) = protected_paths(
         &app,
         &dir.path().join("project"),
+        None,
         &ws,
         ProjectSettingsRead::Strict,
     )
@@ -3381,7 +3578,7 @@ async fn config_contained_workspace_can_read_and_overwrite_artifacts() {
     std::fs::write(workspace.artifacts_dir().join("out"), "before").unwrap();
     std::fs::write(workspace.runs_dir().join("earlier"), "saved").unwrap();
     let (deny_write, deny_read) =
-        protected_paths(&app, &config, &workspace, ProjectSettingsRead::Strict).await;
+        protected_paths(&app, &config, None, &workspace, ProjectSettingsRead::Strict).await;
     assert!(deny_read
         .allow_prefixes
         .contains(&workspace.dir().to_owned()));
@@ -6377,6 +6574,8 @@ async fn python_evaluates_each_refusal_with_its_own_exceptions() {
     let mapping = crate::files_correction::RegisteredWorktreePathMapping {
         root: checkout.clone(),
         source_root: source.clone(),
+        copy_of: source.clone(),
+        adopted: false,
     };
     // The checkout's source rules are committed; its subroot's own project rules are not.
     crate::privacy::publish_test_scope(
@@ -6435,6 +6634,8 @@ async fn python_checks_the_resolved_source_alias_of_a_checkout_path() {
         vec![crate::files_correction::RegisteredWorktreePathMapping {
             root: checkout.clone(),
             source_root: source.clone(),
+            copy_of: source.clone(),
+            adopted: false,
         }],
         vec![
             broken.join(".refact/privacy.yaml"),
@@ -6491,6 +6692,94 @@ fn directory_alias(target: &std::path::Path, link: &std::path::Path) {
         .success());
 }
 
+/// Refact's worktree is a copy of the whole repository, but rules name files by their place in the
+/// project.
+#[tokio::test]
+async fn rules_of_a_project_in_a_subfolder_hold_for_every_reader_of_its_worktree() {
+    use crate::files_in_workspace as files;
+    let gcx = crate::global_context::tests::make_test_gcx().await;
+    let cache = crate::files_correction::canonicalize_normalized_path(gcx.cache_dir.clone());
+    let repository = cache.join("repo");
+    let project = repository.join("apps/shop");
+    let tree = cache.join("worktrees/1111111111111111/own");
+    let policy = refact_privacy::PrivacyPolicy {
+        blocked: vec![
+            "private/**".into(),
+            repository.join("secrets/**").to_string_lossy().into(),
+        ],
+        ..Default::default()
+    };
+    crate::privacy::save_privacy_policy(gcx.clone(), policy)
+        .await
+        .unwrap();
+    let cases = [
+        ("apps/shop/notes.txt", true),
+        ("apps/shop/private/key.txt", false),
+        ("libs/notes.txt", true),
+        ("secrets/key.txt", false),
+    ];
+    for path in [&repository, &tree]
+        .iter()
+        .flat_map(|top| cases.map(|(file, _)| top.join(file)))
+    {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "fixture").unwrap();
+    }
+    crate::privacy::publish_test_scope(
+        &gcx,
+        vec![project.clone()],
+        vec![crate::files_correction::RegisteredWorktreePathMapping {
+            root: tree.clone(),
+            source_root: project.clone(),
+            copy_of: repository.clone(),
+            adopted: false,
+        }],
+        vec![project.join(".refact/privacy.yaml")],
+    );
+    let worktree = crate::worktrees::types::WorktreeMeta {
+        id: "own".into(),
+        kind: "chat".into(),
+        root: tree.clone(),
+        source_workspace_root: project,
+        repo_root: repository,
+        branch: None,
+        base_branch: None,
+        base_commit: None,
+        task_id: None,
+        card_id: None,
+        agent_id: None,
+        enforce: true,
+    };
+    let scope = refact_worktrees::scope::ExecutionScope::from_worktree(&worktree);
+    let model = files::prepare_model_file_read_context(gcx.clone(), "model".into()).await;
+    let privacy = crate::privacy::filename_filter::committed(&gcx).unwrap();
+    let mut spec = python_filename_filter(&privacy, "model", Some(&scope), None).unwrap();
+    let kernel = refact_python_kernel::hostfs::FilenameFilter::new(&spec).unwrap();
+    // The chat's own worktree is known without its registration, too.
+    spec.aliases.clear();
+    let unregistered = refact_python_kernel::hostfs::FilenameFilter::new(&spec).unwrap();
+    let destination = crate::privacy::records::provider_destination("model");
+    for (file, allowed) in cases {
+        let path = tree.join(file);
+        let read = files::get_file_text_from_memory_or_disk_for_model_context_with_context(
+            gcx.clone(),
+            &path,
+            &model,
+            None,
+        )
+        .await;
+        let sent = crate::privacy::filename_filter::check_paths(&gcx, &destination, [&*path]);
+        for (reader, ok) in [
+            ("read", read.is_ok()),
+            ("provider", sent.is_ok()),
+            ("kernel", kernel.allows(&path)),
+            ("kernel, unregistered", unregistered.allows(&path)),
+        ] {
+            assert_eq!(ok, allowed, "{reader}: {file}");
+        }
+    }
+}
+
 #[cfg(any(unix, windows))]
 #[tokio::test]
 async fn canonical_input_alias_cannot_lend_another_targets_exception() {
@@ -6530,10 +6819,14 @@ async fn canonical_input_alias_cannot_lend_another_targets_exception() {
             Mapping {
                 root: checkout.clone(),
                 source_root: source.clone(),
+                copy_of: source.clone(),
+                adopted: false,
             },
             Mapping {
                 root: verified.clone(),
                 source_root: other_source.clone(),
+                copy_of: other_source.clone(),
+                adopted: false,
             },
         ],
         vec![
@@ -6605,6 +6898,8 @@ async fn scoped_read_target_ownership_agrees_across_consumers() {
         vec![RegisteredWorktreePathMapping {
             root: verified.clone(),
             source_root: source.clone(),
+            copy_of: source.clone(),
+            adopted: false,
         }],
         vec![source.join(".refact/privacy.yaml")],
     );

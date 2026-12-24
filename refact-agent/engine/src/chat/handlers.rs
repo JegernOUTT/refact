@@ -1,4 +1,5 @@
 use axum::extract::Path;
+use axum::extract::Query;
 use axum::extract::State;
 use axum::http::{Response, StatusCode};
 use futures::StreamExt;
@@ -38,6 +39,8 @@ mod author_ingress_tests;
 mod agent_route_ingress_tests;
 #[cfg(test)]
 mod draft_settings_tests;
+mod prompt_stop;
+
 #[cfg(any(test, feature = "test-support"))]
 pub mod open_chat_buddy_fixture;
 #[cfg(test)]
@@ -866,7 +869,8 @@ pub async fn handle_v1_chat_app_workspace(
     handle_v1_chat_command(State(app), Path(chat_id), body_bytes).await
 }
 
-/// A pause or stop of the goal also cancels a waiting or attempting recovery, which could revive it.
+/// Pausing, stopping or removing the goal also cancels a waiting or attempting recovery, which
+/// could revive it.
 pub fn cancel_recovery_for_goal_stop(session: &mut ChatSession) {
     if !(session.runtime.recovery.as_ref().is_some_and(|r| {
         matches!(
@@ -1867,7 +1871,7 @@ async fn dispatch_chat_command(
         }
     }
 
-    if matches!(&request.command, ChatCommand::GoalControl { action, .. } if matches!(action.trim().to_ascii_lowercase().as_str(), "pause" | "stop"))
+    if matches!(&request.command, ChatCommand::GoalControl { action, .. } if matches!(action.trim().to_ascii_lowercase().as_str(), "pause" | "stop" | "clear"))
     {
         cancel_recovery_for_goal_stop(&mut session);
     }
@@ -2169,6 +2173,25 @@ async fn dispatch_chat_command(
             request.client_request_id,
             error,
         ));
+    }
+
+    if let ChatCommand::ToolDecisions {
+        expected_pause_id: Some(expected),
+        ..
+    } = &request.command
+    {
+        if session.runtime.pause_id.as_ref() != Some(expected) {
+            let payload = serde_json::json!({
+                "code": "pause_changed",
+                "error": "Another confirmation is asking now, or none is. Nothing was decided.",
+            });
+            session.emit(ChatEvent::Ack {
+                client_request_id: request.client_request_id,
+                accepted: false,
+                result: Some(payload.clone()),
+            });
+            return Ok(json_command_response(StatusCode::CONFLICT, payload));
+        }
     }
 
     let goal_advisory = if matches!(&request.command, ChatCommand::UpdateGoal { .. }) {
@@ -3427,6 +3450,7 @@ pub(super) async fn apply_open_seed(
 pub async fn handle_v1_chat_cancel_queued(
     State(app): State<AppState>,
     Path((chat_id, client_request_id)): Path<(String, String)>,
+    Query(query): Query<prompt_stop::CancelQuery>,
 ) -> Result<Response<Body>, ScratchError> {
     validate_trajectory_id(&chat_id)?;
 
@@ -3443,9 +3467,15 @@ pub async fn handle_v1_chat_cancel_queued(
         };
     }
 
-    let _native_mutation =
+    let native_mutation =
         super::session::NativeMutationGuard::enter_locked(&session_arc, &mut session)
             .map_err(|error| ScratchError::new(StatusCode::CONFLICT, error))?;
+    if query.stops_the_prompt() {
+        let stop = prompt_stop::PromptStop::apply(&app, &mut session, &client_request_id);
+        drop(session);
+        drop(native_mutation);
+        return Ok(stop.finish(&app, session_arc).await);
+    }
     if cancel_queued_locked(&mut session, &chat_id, &client_request_id) {
         Ok(Response::builder()
             .status(StatusCode::OK)
@@ -4912,6 +4942,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pausing_stopping_and_clearing_a_goal_cancel_its_waiting_retry() {
+        use refact_core::recovery::{RecoveryPolicy, RecoveryState};
+        let workspace = tempfile::tempdir().unwrap();
+        let app = test_app_with_workspace(workspace.path()).await;
+        for action in ["pause", "stop", "clear"] {
+            let session = insert_test_session(&app, action).await;
+            {
+                let mut live = session.lock().await;
+                live.install_goal("agent", "Ship safely", true, Default::default());
+                // The queue stays with the turn that waits for its retry.
+                live.queue_processor_running.store(true, Ordering::SeqCst);
+                let waiting = json!({
+                    "operation_id": "op", "run_id": "run", "revision": 1, "state": "waiting",
+                    "policy": RecoveryPolicy::default(), "policy_source": "global",
+                    "manual": false, "retries_used": 1, "attempts": [],
+                    "latest_error": {"category": "Network", "title": "Unavailable",
+                        "explanation": "Unavailable", "suggested_action": "Retry",
+                        "is_retryable": true, "raw_error": "offline"},
+                });
+                live.update_recovery(Some(serde_json::from_value(waiting).unwrap()));
+            }
+            let command =
+                json!({"type": "goal_control", "action": action, "client_request_id": action});
+            let response = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                handle_v1_chat_command(
+                    State(app.clone()),
+                    Path(action.into()),
+                    command.to_string().into(),
+                ),
+            )
+            .await
+            .expect("the command does not wait for the turn")
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::ACCEPTED, "{action}");
+            let live = session.lock().await;
+            let recovery = live.runtime.recovery.as_ref().unwrap();
+            assert_eq!(recovery.state, RecoveryState::Cancelled, "{action}");
+        }
+    }
+
+    #[tokio::test]
     async fn abort_command_clears_and_persists_running_wait_tool_call() {
         let workspace = tempfile::tempdir().unwrap();
         let app = test_app_with_workspace(workspace.path()).await;
@@ -5059,6 +5131,7 @@ mod tests {
         let response = handle_v1_chat_cancel_queued(
             State(app),
             Path((chat_id.to_string(), "queued-request".to_string())),
+            Default::default(),
         )
         .await
         .unwrap();

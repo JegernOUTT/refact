@@ -4,7 +4,7 @@ use crate::global_context::GlobalContext;
 use crate::wiring::integrations::integr_abstract::IntegrationConfirmation;
 use crate::privacy::load_privacy_if_needed;
 use crate::tools::file_edit::auxiliary::{
-    append_scope_warnings, convert_edit_to_diffchunks, fast_enqueue_for_edit,
+    append_scope_warnings, begin_edit, convert_edit_to_diffchunks, fast_enqueue_for_edit,
     parse_path_for_update, scope_warnings_to_tool_message,
 };
 use crate::files_in_workspace::remove_memory_document_for_path;
@@ -63,13 +63,8 @@ pub async fn tool_undo_text_doc_exec(
     let a = parse_args(gcx.clone(), args, execution_scope).await?;
 
     let actor = crate::file_activity::current_actor();
-    crate::tools::file_edit::auxiliary::refuse_unsaved_editor_buffer(
-        gcx.clone(),
-        actor.as_deref(),
-        &a.path,
-    )
-    .await?;
-    let write_guard = crate::file_activity::begin_write(
+    let (mut write_guard, mut file) = begin_edit(
+        &gcx,
         actor.as_deref(),
         &a.path,
         crate::file_activity::WriteIntent::Contextual,
@@ -106,9 +101,12 @@ pub async fn tool_undo_text_doc_exec(
         return Err("undo history belongs to a different writer".into());
     }
 
-    let current_content = tokio::fs::read_to_string(&a.path)
-        .await
-        .map_err(|e| format!("⚠️ Failed to read {:?}: {}", a.path, e))?;
+    let current_content = match &file {
+        Some(file) => file.text().to_string(),
+        None => tokio::fs::read_to_string(&a.path)
+            .await
+            .map_err(|e| format!("⚠️ Failed to read {:?}: {}", a.path, e))?,
+    };
 
     if entries.last().and_then(|entry| entry.after_digest.as_ref())
         != Some(&crate::file_activity::digest_of(&current_content))
@@ -117,17 +115,24 @@ pub async fn tool_undo_text_doc_exec(
             "undo target changed since the recorded edit; reread and edit explicitly".into(),
         );
     }
-    if crate::files_in_workspace::get_file_text_from_memory_or_disk(gcx.clone(), &a.path).await?
+    let delete = !entries[target_idx].existed;
+    if let Some(file) = &mut file {
+        if delete {
+            crate::editor_link::refuse_known_unsaved(&a.path, false, None).await?;
+        } else {
+            file.write(&mut write_guard, target_content).await?;
+        }
+    } else if crate::files_in_workspace::get_file_text_from_memory_or_disk(gcx.clone(), &a.path)
+        .await?
         != current_content
     {
         return Err("undo buffer differs from disk; save or reload before retrying".into());
     }
-    let delete = !entries[target_idx].existed;
     if delete {
         tokio::fs::remove_file(&a.path)
             .await
             .map_err(|e| format!("⚠️ Failed to delete {:?}: {}", a.path, e))?;
-    } else {
+    } else if file.is_none() {
         tokio::fs::write(&a.path, target_content)
             .await
             .map_err(|e| format!("⚠️ Failed to write {:?}: {}", a.path, e))?;
@@ -141,14 +146,20 @@ pub async fn tool_undo_text_doc_exec(
     }
 
     remove_memory_document_for_path(gcx.clone(), &a.path).await;
-    write_guard.commit(
-        if delete {
-            crate::file_activity::WriteKind::Deleted
-        } else {
-            crate::file_activity::WriteKind::Modified
-        },
-        (!delete).then_some(target_content.as_str()),
-    );
+    let restored = match &file {
+        Some(file) if !delete => file.text().to_string(),
+        _ => {
+            write_guard.commit(
+                if delete {
+                    crate::file_activity::WriteKind::Deleted
+                } else {
+                    crate::file_activity::WriteKind::Modified
+                },
+                (!delete).then_some(target_content.as_str()),
+            );
+            target_content.clone()
+        }
+    };
 
     let summary = if delete {
         fast_enqueue_for_edit(gcx.clone(), &[a.path.clone()]).await?;
@@ -166,9 +177,9 @@ pub async fn tool_undo_text_doc_exec(
         )
     };
 
-    let chunks = convert_edit_to_diffchunks(a.path.clone(), &current_content, target_content)?;
+    let chunks = convert_edit_to_diffchunks(a.path.clone(), &current_content, &restored)?;
     let summary = append_scope_warnings(summary, &a.scope_warnings);
-    Ok((current_content, target_content.clone(), chunks, summary))
+    Ok((current_content, restored, chunks, summary))
 }
 
 #[async_trait]

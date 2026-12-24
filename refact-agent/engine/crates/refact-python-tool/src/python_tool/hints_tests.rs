@@ -250,6 +250,11 @@ async fn every_hint_matches_an_error_this_interpreter_raises() {
             "This runtime has no 'textwrap' module",
         ),
         ("callable(len)", &[], "callable() does not exist"),
+        (
+            "ide_idea_echo()",
+            &[],
+            "If ide_idea_echo is a tool of the user's editor",
+        ),
     ] {
         let (exc_type, message) = raised(code, globals).await;
         let found = hint(&exc_type, &message);

@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::time::{timeout, Duration};
 
+use crate::at_commands::execute_at::arguments_with_paths;
 use crate::ext::config_dirs::CommandSource;
 use crate::ext::slash_commands::SlashCommand;
 use crate::global_context::GlobalContext;
@@ -154,12 +155,10 @@ pub async fn parse_mcp_prompt_command(
 
 fn build_args_map(prompt: &rmcp::model::Prompt, args_str: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
-    let positional: Vec<&str> = args_str.split_whitespace().collect();
+    let positional = arguments_with_paths(args_str.split_whitespace().map(str::to_owned));
     if let Some(arguments) = &prompt.arguments {
-        for (i, arg) in arguments.iter().enumerate() {
-            if let Some(val) = positional.get(i) {
-                map.insert(arg.name.clone(), val.to_string());
-            }
+        for (arg, val) in arguments.iter().zip(positional) {
+            map.insert(arg.name.clone(), val);
         }
     }
     map
@@ -280,4 +279,21 @@ fn format_prompt_result(result: rmcp::model::GetPromptResult) -> String {
         }
     }
     parts.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use rmcp::model::{Prompt, PromptArgument};
+
+    use super::*;
+
+    #[test]
+    fn a_file_with_its_path_is_one_argument() {
+        let arguments = ["target", "topic", "depth"].map(PromptArgument::new);
+        let prompt = Prompt::new("audit", None::<String>, Some(arguments.to_vec()));
+        let given = build_args_map(&prompt, "@file /p/a.py  speed");
+        let expected = [("target", "@file /p/a.py"), ("topic", "speed")];
+        let expected = expected.map(|(name, value)| (name.to_owned(), value.to_owned()));
+        assert_eq!(given, HashMap::from(expected));
+    }
 }

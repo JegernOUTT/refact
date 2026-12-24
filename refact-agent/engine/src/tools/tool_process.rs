@@ -9,8 +9,8 @@ use tokio::sync::Mutex as AMutex;
 
 use crate::exec::ExecRegistry;
 use crate::exec::command_policy::{
-    build_exec_request, CommandKind, prepare_managed_cache, CommandPolicyInput, ExecSource,
-    ManagedCacheDecision,
+    bind_to_worktree, build_exec_request, CommandKind, prepare_managed_cache, CommandPolicyInput,
+    ExecSource, ManagedCacheDecision,
 };
 
 use crate::at_commands::at_commands::AtCommandsContext;
@@ -386,6 +386,7 @@ impl Tool for ToolProcessStart {
         if let Some(readiness) = parsed.readiness.clone() {
             request = request.with_readiness(readiness);
         }
+        request = bind_to_worktree(request, execution_scope.as_ref());
         let cache = prepare_managed_cache(&ccx, checkout.as_ref(), &mut request).await?;
         crate::agents::command_approval::enforce(
             &ccx,
@@ -405,6 +406,7 @@ impl Tool for ToolProcessStart {
         if let Some(cache) = &cache {
             cache.revalidate(&ccx, &request).await?;
         }
+        request.lent_env = crate::wiring::integrations::chat_command_env(&ccx).await;
         let result = exec_registry.spawn(request).await?;
         let read = exec_registry
             .read(&result.snapshot.meta.process_id, 0, None)

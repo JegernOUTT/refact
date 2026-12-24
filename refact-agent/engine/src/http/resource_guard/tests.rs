@@ -683,6 +683,64 @@ async fn guarded_creation_commands_and_body_selectors_preserve_identity_and_hist
 }
 
 #[tokio::test]
+async fn editor_link_sends_nothing_after_access_to_the_chat_is_withdrawn() {
+    use axum::extract::State;
+    use axum::{Extension, Json};
+    use hyper::body::HttpBody;
+
+    let f = Fixture::new().await;
+    f.save("shared", Some(OTHER), None, None);
+    let granted = Some(selected(&["chat:shared"]));
+    f.grants.replace(f.id(), granted).unwrap();
+    let file = f.root.join("a.rs");
+    fs::write(&file, "disk\n").unwrap();
+    let request = crate::editor_link::LinkRequest {
+        client: "Zed".into(),
+        roots: vec![f.root.clone()],
+        read: true,
+        write: true,
+    };
+    let response = crate::editor_link::http::subscribe(
+        State(f.app.clone()),
+        axum::extract::Path("shared".into()),
+        Extension(f.user.clone()),
+        Json(request),
+    )
+    .await
+    .unwrap();
+    let mut events = response.into_body();
+    let read = || {
+        let gcx = f.app.gcx.clone();
+        let read = crate::files_in_workspace::get_file_text_for_edit(gcx, &file);
+        crate::editor_link::in_chat("shared".into(), read)
+    };
+    let requested = async {
+        while let Some(chunk) = events.data().await {
+            if String::from_utf8_lossy(&chunk.unwrap()).contains("read_text") {
+                return true;
+            }
+        }
+        false
+    };
+    tokio::select! {
+        _ = read() => panic!("the editor has not answered"),
+        requested = requested => assert!(requested),
+    }
+
+    f.grants.replace(f.id(), None).unwrap();
+    let rest = async {
+        let mut rest = Vec::new();
+        while let Some(chunk) = events.data().await {
+            rest.extend_from_slice(&chunk.unwrap());
+        }
+        String::from_utf8(rest).unwrap()
+    };
+    let (text, rest) = tokio::join!(read(), rest);
+    assert_eq!(text.unwrap(), "disk\n");
+    assert!(!rest.contains("a.rs"), "{rest}");
+}
+
+#[tokio::test]
 async fn workspace_paths_and_git_selectors_stay_inside_non_private_project_files() {
     let f = Fixture::new().await;
     let normal = f.root.join("ordinary file.txt");

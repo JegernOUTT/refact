@@ -677,6 +677,8 @@ async fn considered_project_files_are_matching_inputs() {
     let mapping = crate::files_correction::RegisteredWorktreePathMapping {
         root: gcx.cache_dir.join("worktrees/0123456789abcdef/checkout-id"),
         source_root: source.clone(),
+        copy_of: source.clone(),
+        adopted: false,
     };
     publish_test_scope(&gcx, Vec::new(), vec![mapping.clone()], Vec::new());
     let before = filename_filter::committed(&gcx).unwrap();

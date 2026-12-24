@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use refact_core::worktree_meta::ADOPTED_WORKTREE_KIND;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex as AMutex;
 use uuid::Uuid;
@@ -20,6 +21,10 @@ use crate::types::{
     WorktreeReference, WorktreeRegistry, WorktreeRegistryRecord, WorktreeRemovalResult,
     WorktreeStatus,
 };
+
+#[path = "adopted.rs"]
+mod adopted;
+pub use adopted::{adopted_worktree_id, linked_worktree, LinkedWorktree};
 
 #[path = "housekeeping.rs"]
 mod housekeeping;
@@ -445,6 +450,7 @@ impl WorktreeService {
             let record = registry.records.iter().find(|r| &r.meta.id == id).ok_or(
                 "Effect fencing requires a registered checkout; retain unregistered state",
             )?;
+            record.meta.ensure_owned()?;
             self.validate_registered_record_checkout_record(record)
                 .await?;
             let project =
@@ -543,26 +549,27 @@ impl WorktreeService {
         target_branch: Option<&str>,
         shared: SharedRoots,
     ) -> Result<Self, String> {
-        let requested_target = target_branch.map(str::to_string);
         let registry = self.load_registry_unlocked().await?;
         let source = registry
             .records
             .iter()
             .find(|r| r.meta.id == id)
             .ok_or("Merge source registration missing")?;
-        let target = requested_target
-            .as_ref()
-            .or(source.meta.base_branch.as_ref())
-            .ok_or("Merge target branch missing")?;
+        source.meta.ensure_owned()?;
+        let target = match target_branch {
+            Some(target) => target.to_string(),
+            None => source.meta.default_merge_target()?,
+        };
         let mut ids = vec![id.to_string()];
+        // The target's seal covers an adopted worktree that really is on this branch.
         ids.extend(
             registry
                 .records
                 .iter()
-                .filter(|r| r.meta.branch.as_ref() == Some(target))
+                .filter(|r| r.meta.branch.as_ref() == Some(&target) && !r.meta.is_adopted())
                 .map(|r| r.meta.id.clone()),
         );
-        let target = self.capture_merge_target(target.clone()).await?;
+        let target = self.capture_merge_target(target).await?;
         self.fence_worktrees_inner(&ids, true, Some(target), shared)
             .await
     }
@@ -990,6 +997,12 @@ impl WorktreeService {
     }
 
     async fn refuse_ambiguous_registry_aliases(&self) -> Result<(), String> {
+        let unreadable_alias = |path: &Path, error: &dyn std::fmt::Display| {
+            format!(
+                "Cannot exclude ambiguous registry alias '{}': {error}",
+                path.display()
+            )
+        };
         let Some(parent) = self.registry_dir().parent().map(Path::to_path_buf) else {
             return Ok(());
         };
@@ -1018,10 +1031,10 @@ impl WorktreeService {
                 {
                     continue
                 }
-                Err(e) => return Err(format!("Cannot exclude ambiguous registry alias: {e}")),
+                Err(e) => return Err(unreadable_alias(&path, &e)),
             };
-            let other: WorktreeRegistry = serde_json::from_slice(&content)
-                .map_err(|e| format!("Cannot exclude ambiguous registry alias: {e}"))?;
+            let other: WorktreeRegistry =
+                serde_json::from_slice(&content).map_err(|e| unreadable_alias(&path, &e))?;
             if normalized_path_key_async(&other.source_workspace_root).await?
                 == self.source_workspace_root
             {
@@ -1106,7 +1119,7 @@ impl WorktreeService {
     async fn load_registry_for_listing(&self) -> Result<WorktreeRegistry, String> {
         let registry = self.load_registry_unlocked().await?;
         let mut missing = HashSet::new();
-        for record in &registry.records {
+        for record in registry.records.iter().filter(|it| !it.meta.is_adopted()) {
             if !tokio::fs::try_exists(&record.meta.root)
                 .await
                 .unwrap_or(true)
@@ -1119,10 +1132,11 @@ impl WorktreeService {
         }
         let _repository_guard = self.acquire_merge_permit().await?;
         let source_root = self.source_workspace_root.clone();
+        let registry_dir = self.registry_dir();
         let repository_guard = _repository_guard.clone();
         let git_roots = tokio::task::spawn_blocking(move || {
             repository_guard.validate_merge_phase()?;
-            git::prune_worktrees(&source_root)?;
+            git::prune_own_worktrees(&source_root, &registry_dir)?;
             repository_guard.validate_merge_phase()?;
             Ok::<HashSet<PathBuf>, String>(
                 git::list_git_worktrees(&source_root)
@@ -1153,7 +1167,7 @@ impl WorktreeService {
             let registered_in_git = normalized_path_key(&record.meta.root)
                 .map(|root| git_roots.contains(&root))
                 .unwrap_or(true);
-            if exists || registered_in_git {
+            if exists || registered_in_git || record.meta.is_adopted() {
                 retained.push(record);
             }
         }
@@ -1271,7 +1285,11 @@ impl WorktreeService {
         }
         let mut worktrees = Vec::with_capacity(records.len());
         for (record, status) in records.iter().zip(statuses) {
-            let status = status.ok_or_else(|| "Worktree listing task missing".to_string())??;
+            let status = match status.ok_or_else(|| "Worktree listing task missing".to_string())? {
+                // Its folder is gone or replaced. Its chats keep it, but nobody can work there now.
+                Err(_) if record.meta.is_adopted() => continue,
+                status => status?,
+            };
             worktrees.push(self.record_view_with_status(record, status).await?);
         }
         worktrees.sort_by(|a, b| a.created_at.cmp(&b.created_at));
@@ -1490,6 +1508,9 @@ impl WorktreeService {
         creator_chat_id: Option<String>,
     ) -> Result<CreateWorktreeResponse, String> {
         let kind = validate_kind(request.kind.as_deref().unwrap_or("chat"))?;
+        if kind == ADOPTED_WORKTREE_KIND {
+            return Err(format!("Invalid kind '{kind}' for a new worktree"));
+        }
         let branch = match request.branch.clone() {
             Some(branch) => {
                 validate_branch_name(&branch)?;
@@ -1750,6 +1771,25 @@ impl WorktreeService {
         Ok(record.meta.clone())
     }
 
+    /// The worktree that a saved chat names, or why it has none any more, as after a merge. Then the
+    /// chat works in the project. It keeps the worktree while the registry cannot be read, and with
+    /// another branch or none, as during a rebase.
+    pub async fn find_saved(&self, saved: &WorktreeMeta) -> Result<WorktreeMeta, String> {
+        if saved.is_adopted() {
+            return self.find_adopted(saved).await;
+        }
+        match self.registered_record_for_meta(saved).await {
+            Ok(record) => {
+                self.validate_registered_record_diff_record(&record).await?;
+                Ok(record.meta)
+            }
+            Err(reason) => match self.load_registry_unlocked().await {
+                Err(_) if is_registered_place(&self.registry_dir(), saved) => Ok(saved.clone()),
+                _ => Err(reason),
+            },
+        }
+    }
+
     /// `validate_worktree_meta_strict` for a runner saving its own checkout.
     /// Registration, location and repository identity are always checked; only
     /// the branch assertion depends on `custody` (see `RunnerCheckoutCustody`).
@@ -1915,7 +1955,7 @@ impl WorktreeService {
             .cloned()
             .ok_or_else(|| format!("Worktree '{}' not found", id))?;
         self.validate_registered_record_diff_record(&record).await?;
-        let diff_root = record.meta.root.clone();
+        let diff_root = record.meta.checkout_root().to_path_buf();
         let base_commit = record.meta.base_commit.clone();
         let base_branch = record.meta.base_branch.clone();
         let (diff, status, ahead, behind) = tokio::task::spawn_blocking(move || {
@@ -2129,8 +2169,7 @@ impl WorktreeService {
                     .get_worktree(&id)
                     .await?
                     .meta
-                    .base_branch
-                    .ok_or("Merge target branch missing")?,
+                    .default_merge_target()?,
             };
             let service = if service.merge_checkout.is_some() {
                 service
@@ -2347,11 +2386,10 @@ impl WorktreeService {
         validate_registered_record_checkout(&record)?;
         git::ensure_no_merge_in_progress(&record.meta.root, "Source worktree")?;
         validate_branch_name(&source_branch)?;
-        let target_branch = request
-            .target_branch
-            .clone()
-            .or_else(|| record.meta.base_branch.clone())
-            .ok_or_else(|| format!("Worktree '{}' has no base branch", id))?;
+        let target_branch = match request.target_branch.clone() {
+            Some(target_branch) => target_branch,
+            None => record.meta.default_merge_target()?,
+        };
         validate_branch_name(&target_branch)?;
         if !git::branch_exists(&record.meta.source_workspace_root, &source_branch)? {
             return Err(format!("Source branch '{}' not found", source_branch));
@@ -2368,7 +2406,7 @@ impl WorktreeService {
                 || source.base_branch != parent.branch
                 || normalized_path_key(&parent.source_workspace_root)? != self.source_workspace_root
                 || normalized_path_key(&source.source_workspace_root)? != self.source_workspace_root
-                || normalized_path_key(&parent.root)? != normalized_path_key(target_root)?
+                || normalized_path_key(parent.checkout_root())? != normalized_path_key(target_root)?
                 || normalized_path_key(&source.root)? == normalized_path_key(target_root)?
             {
                 return Err("Nested merge source or parent checkout identity changed".to_string());
@@ -3332,6 +3370,9 @@ impl WorktreeService {
         let registry_dir = self.registry_dir();
 
         for record in &registry.records {
+            if record.meta.is_adopted() && validate_registered_record_checkout(record).is_err() {
+                continue;
+            }
             let root_key = normalize_lexical(&record.meta.root)?;
             registered_roots.insert(root_key);
             worktrees.push(self.inspect_registered_record(record, min_age_hours));
@@ -3424,9 +3465,14 @@ impl WorktreeService {
                 error,
             );
         }
+        let source = if record.meta.is_adopted() {
+            ADOPTED_WORKTREE_KIND
+        } else {
+            "registered"
+        };
         let mut item = self.inspect_root(
             record.meta.id.clone(),
-            "registered".to_string(),
+            source.to_string(),
             record.meta.root.clone(),
             record.meta.branch.clone(),
             record.meta.base_branch.clone(),
@@ -3801,8 +3847,7 @@ impl WorktreeService {
         status: WorktreeStatus,
     ) -> Result<WorktreeRecordView, String> {
         validate_worktree_id(&record.meta.id)?;
-        validate_registry_root_async(&self.registry_dir(), &record.meta.id, &record.meta.root)
-            .await?;
+        validate_registry_root_async(&self.registry_dir(), &record.meta).await?;
         let mut seen = HashSet::new();
         let references = record
             .references
@@ -4033,8 +4078,7 @@ impl WorktreeService {
             if let Some(base_branch) = record.meta.base_branch.as_deref() {
                 validate_branch_name(base_branch)?;
             }
-            validate_registry_root_async(&self.registry_dir(), &record.meta.id, &record.meta.root)
-                .await?;
+            validate_registry_root_async(&self.registry_dir(), &record.meta).await?;
         }
         Ok(())
     }
@@ -4119,14 +4163,35 @@ fn validate_kind(kind: &str) -> Result<String, String> {
     Ok(kind.to_string())
 }
 
+/// Whether `meta` names the only place where its worktree can be: Refact's own are in the registry's
+/// directory, and the id of an adopted one stands for its root.
+pub fn is_registered_place(registry_dir: &Path, meta: &WorktreeMeta) -> bool {
+    if meta.is_adopted() {
+        return meta.root.is_absolute()
+            && !meta.root.starts_with(registry_dir)
+            && meta.id == adopted_worktree_id(&meta.root);
+    }
+    meta.root == registry_dir.join(&meta.id)
+}
+
 async fn validate_registry_root_async(
     registry_dir: &Path,
-    id: &str,
-    root: &Path,
+    meta: &WorktreeMeta,
 ) -> Result<(), String> {
     let registry_dir = normalize_lexical(registry_dir)?;
-    let root = normalize_lexical(root)?;
-    let expected = normalize_lexical(&registry_dir.join(id))?;
+    if meta.is_adopted() {
+        return if is_registered_place(&registry_dir, meta) {
+            Ok(())
+        } else {
+            Err(format!(
+                "Adopted worktree '{}' does not belong to '{}'",
+                meta.id,
+                meta.root.display()
+            ))
+        };
+    }
+    let root = normalize_lexical(&meta.root)?;
+    let expected = normalize_lexical(&registry_dir.join(&meta.id))?;
     if root != expected {
         return Err(format!(
             "Worktree root '{}' must exactly match registry path '{}'",
@@ -4321,6 +4386,10 @@ fn source_common_dir(source_root: &Path) -> Result<PathBuf, String> {
 }
 
 fn ensure_registered_branch(meta: &WorktreeMeta, repo: &git2::Repository) -> Result<(), String> {
+    if meta.is_adopted() {
+        // Whoever created it may switch its branch at any time.
+        return Ok(());
+    }
     git::ensure_repo_on_branch(repo, "Source worktree", registered_branch(meta)?)
 }
 
@@ -4372,7 +4441,7 @@ fn open_registered_repository(
         ));
     }
     let registered_root = meta
-        .root
+        .checkout_root()
         .canonicalize()
         .map_err(|e| format!("Failed to canonicalize worktree root: {}", e))?;
     let repo = git::discover_repo(&registered_root)?;
@@ -4569,6 +4638,9 @@ fn cleanup_blockers_for_item(
     request: &WorktreeCleanupRequest,
 ) -> Vec<String> {
     let mut blockers = Vec::new();
+    if item.source == ADOPTED_WORKTREE_KIND {
+        blockers.push("not_created_by_refact".to_string());
+    }
     if !item.status.path_exists {
         blockers.push("missing_path".to_string());
     }
@@ -4614,10 +4686,10 @@ fn summarize_inventory(worktrees: &[WorktreeInspection]) -> WorktreeInventorySum
     let mut disk_usage = 0u64;
     let mut has_disk_usage = false;
     for item in worktrees {
-        if item.source == "registered" {
-            summary.total_registered += 1;
-        } else {
+        if item.source == "discovered" {
             summary.total_discovered += 1;
+        } else {
+            summary.total_registered += 1;
         }
         if item.stale {
             summary.stale += 1;

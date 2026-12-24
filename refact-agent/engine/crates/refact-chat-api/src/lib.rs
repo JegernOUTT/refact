@@ -53,9 +53,10 @@ pub use notification_event::{NotificationEvent, NotificationQuestion};
 pub use seal::SealReason;
 pub use send::{
     CreateChatRequest, CreateChatResponse, CreateChatStatus, OpenChatRequest, PersistenceState,
-    PreparationStage, ResolveDraftSettingsRequest, SendEvent, SendEventTopic, SendRequest,
-    SetParamsVersionedRequest, SettingsMutationRequest, SettingsMutationStatus, StopDisposition,
-    StopDurability, SubmissionProjection, SubmissionState, TypedCommand,
+    PreparationStage, PromptContinuation, PromptOutcome, PromptOutcomeKind, PromptWait,
+    ResolveDraftSettingsRequest, SendEvent, SendEventTopic, SendRequest, SetParamsVersionedRequest,
+    SettingsMutationRequest, SettingsMutationStatus, StopDisposition, StopDurability,
+    SubmissionProjection, SubmissionState, TypedCommand,
 };
 pub use question::{
     AskQuestion, QuestionContract, QuestionError, QuestionKind, QuestionLimits, QuestionRegistry,
@@ -1221,6 +1222,9 @@ pub struct RuntimeState {
     pub compression_reason: Option<CompressionReason>,
     #[serde(default)]
     pub pause_reasons: Vec<PauseReason>,
+    /// Names the tool confirmation that is asking now; a new ask gets a new id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_id: Option<String>,
     #[serde(default)]
     pub queued_items: Vec<QueuedItem>,
     #[serde(default, skip_serializing)]
@@ -1253,6 +1257,7 @@ impl Default for RuntimeState {
             compression_phase: None,
             compression_reason: None,
             pause_reasons: Vec::new(),
+            pause_id: None,
             queued_items: Vec::new(),
             auto_approved_tool_ids: Vec::new(),
             accepted_tool_ids: Vec::new(),
@@ -1298,6 +1303,9 @@ pub struct AgentQuestionSummary {
 pub struct BackgroundAgentSummary {
     pub agent_id: String,
     pub parent_chat_id: String,
+    /// The tool call of the parent chat that started the agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_tool_call_id: Option<String>,
     pub child_chat_id: Option<String>,
     pub kind: String,
     pub status: String,
@@ -1494,6 +1502,9 @@ pub enum ChatEvent {
         finish_reason: Option<String>,
     },
     PauseRequired {
+        /// See `RuntimeState::pause_id`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pause_id: Option<String>,
         reasons: Vec<PauseReason>,
     },
     PauseCleared {},
@@ -1601,6 +1612,9 @@ pub struct ExecProcessSpawn {
     pub tty: bool,
     pub status: String,
     pub started_at: u64,
+    /// The tool call that started the process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1804,6 +1818,10 @@ pub enum ChatCommand {
     },
     ToolDecisions {
         decisions: Vec<ToolDecisionItem>,
+        /// The `pause_id` the sender was shown: the command is refused when another ask, or none,
+        /// is open as it arrives.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_pause_id: Option<String>,
         /// As for `ToolDecision`.
         #[serde(skip)]
         admitted_pause: Option<u64>,
@@ -2013,6 +2031,12 @@ pub struct PendingQuestionSet {
     /// set, recorded by the engine when the set registered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_client: Option<String>,
+}
+
+impl PendingQuestionSet {
+    pub fn is_open(&self) -> bool {
+        self.status == PendingQuestionStatus::Pending
+    }
 }
 
 #[cfg(test)]

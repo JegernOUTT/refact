@@ -83,6 +83,7 @@ struct MatchingInputs {
     mappings: WorktreePathMappings,
     workspaces: Vec<PathBuf>,
     roots: Vec<PathBuf>,
+    /// The folders of which a managed checkout of a project may be a copy.
     projects_by_hash: std::collections::BTreeMap<String, Vec<PathBuf>>,
     registry_roots: [PathBuf; 3],
     refusals: Vec<Refusal>,
@@ -101,8 +102,7 @@ impl MatchingInputs {
             !refusal.unverified
                 || !refusal.roots.iter().any(|root| {
                     mappings.iter().any(|mapping| {
-                        root.strip_prefix(&mapping.root).is_ok_and(|suffix| {
-                            let project = mapping.source_root.join(suffix);
+                        mapping.in_main_checkout(root).is_some_and(|project| {
                             considered.contains(&project.join(".refact").join("privacy.yaml"))
                         })
                     })
@@ -118,10 +118,14 @@ impl MatchingInputs {
                 .iter()
                 .any(|mapping| root.starts_with(&mapping.root))
             {
-                projects_by_hash
+                let folders = projects_by_hash
                     .entry(refact_worktrees::service::project_hash_for_path(root))
-                    .or_default()
-                    .push(root.clone());
+                    .or_default();
+                folders.push(root.clone());
+                // A worktree has the whole repository, and the project may be in a subfolder of it.
+                let repository = refact_worktrees::git::discover_repo(root);
+                let top = repository.and_then(|it| refact_worktrees::git::repo_root(&it));
+                folders.extend(top.ok().filter(|top| top != root));
             }
         }
         Self {
@@ -484,7 +488,7 @@ impl FilenameSnapshot {
             self.inputs
                 .mappings
                 .iter()
-                .map(|m| (m.root.as_path(), m.source_root.as_path())),
+                .map(|m| (m.root.as_path(), m.copy_of.as_path())),
         )
         .iter()
         .map(|alias| RefusalPath::new(alias))
@@ -1118,7 +1122,9 @@ mod tests {
         let mut scope = super::super::PolicyWorkspace::capture(&gcx).unwrap();
         scope.mappings = Arc::new(vec![RegisteredWorktreePathMapping {
             root: alias,
-            source_root: source,
+            source_root: source.clone(),
+            copy_of: source,
+            adopted: false,
         }]);
         let old = PolicyLoad {
             policy: old_policy.clone(),

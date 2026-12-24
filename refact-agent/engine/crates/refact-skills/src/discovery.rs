@@ -3,12 +3,16 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
+use futures::future::join_all;
 use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
 
 use crate::builtin::{self, BuiltinSkillIndex, BuiltinSkillKind};
 use crate::file_io::{read_utf8, ReadError};
-use crate::identity::{candidate_id, validate_skill_invocation_id};
+use crate::identity::{candidate_id, validate_skill_id, validate_skill_invocation_id, EDITOR_NAMESPACE};
 use crate::metadata::{parse_skill, SkillFull, SkillIndex};
 use crate::source::{ExtDirs, SkillRoot, SkillRoots};
 use crate::CommandSource;
@@ -16,6 +20,21 @@ use crate::CommandSource;
 pub const MAX_SKILL_BYTES: u64 = 100 * 1024;
 const MAX_INDEX_CANDIDATES_PER_ROOT: usize = 256;
 const MAX_INDEX_ROOTS: usize = 64;
+/// Every turn reads the folders an editor lends again, and nobody chose them for Refact. These
+/// limits hold for all of them together.
+const MAX_LENT_SKILLS: usize = 64;
+const LENT_READ_TIME: Duration = Duration::from_secs(2);
+/// How long a lent folder that was not read in time is left alone. Four times as long after each
+/// further failure, up to the longest pause.
+const FIRST_LENT_PAUSE: Duration = Duration::from_secs(5);
+const LONGEST_LENT_PAUSE: Duration = Duration::from_secs(5 * 60);
+/// The last pause of each folder that was not read completely since then.
+static PAUSED: Mutex<BTreeMap<PathBuf, Pause>> = Mutex::new(BTreeMap::new());
+
+struct Pause {
+    until: Instant,
+    length: Duration,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -31,6 +50,7 @@ pub enum SkillErrorCode {
     InvalidField,
     NameMismatch,
     DuplicateRoot,
+    TooSlow,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,7 +113,19 @@ pub struct SkillResolution {
     pub root_diagnostics: Vec<SkillRootDiagnostic>,
 }
 
+/// A candidate, with its content if it is usable.
+type Found = (SkillCandidate, Option<ResolvedSkill>);
+
 impl SkillResolution {
+    fn add(&mut self, found: Vec<Found>) {
+        for (candidate, skill) in found {
+            if let Some(skill) = skill {
+                self.winners.insert(candidate.id.clone(), skill);
+            }
+            self.candidates.push(candidate);
+        }
+    }
+
     pub fn indices(&self) -> Vec<SkillIndex> {
         self.winners
             .values()
@@ -132,9 +164,17 @@ pub fn validate_available_skill_id(id: &str) -> Result<(), String> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Wanted<'a> {
+    All,
+    Id(&'a str),
+    /// In every namespace.
+    Name(&'a str),
+}
+
 /// Resolve all roots afresh. Only a valid candidate may shadow a lower-precedence pack.
 pub async fn resolve_skills(roots: &SkillRoots) -> SkillResolution {
-    resolve(roots, None).await
+    resolve(roots, Wanted::All).await
 }
 
 /// Resolve a single local identity, preserving invalid and shadowed candidates.
@@ -142,7 +182,15 @@ pub async fn resolve_skill_candidates(roots: &SkillRoots, id: &str) -> SkillReso
     if validate_skill_invocation_id(id).is_err() {
         return SkillResolution::default();
     }
-    resolve(roots, Some(id)).await
+    resolve(roots, Wanted::Id(id)).await
+}
+
+/// Resolve every identity a name without a namespace can stand for.
+pub async fn resolve_skill_name(roots: &SkillRoots, name: &str) -> SkillResolution {
+    if validate_skill_id(name).is_err() {
+        return SkillResolution::default();
+    }
+    resolve(roots, Wanted::Name(name)).await
 }
 
 /// Resolve one invocation ID using the same precedence and checks as the complete index.
@@ -166,16 +214,20 @@ pub async fn resolve_skill(roots: &SkillRoots, id: &str) -> Option<ResolvedSkill
     resolve_skill_candidates(roots, id).await.winners.remove(id)
 }
 
-async fn resolve(roots: &SkillRoots, requested: Option<&str>) -> SkillResolution {
+async fn resolve(roots: &SkillRoots, wanted: Wanted<'_>) -> SkillResolution {
     let mut result = SkillResolution::default();
     let mut unique = Vec::new();
-    let mut seen = HashMap::new();
+    let mut seen: HashMap<PathBuf, PathBuf> = HashMap::new();
+    let (lent, roots): (Vec<_>, Vec<_>) = roots
+        .0
+        .iter()
+        .partition(|root| matches!(root.source, CommandSource::LentByEditor(_)));
     // Retain the last occurrence of a physical root; aliases do not become collisions.
-    for (i, root) in roots.0.iter().rev().enumerate() {
+    for (i, root) in roots.into_iter().rev().enumerate() {
         if matches!(root.source, CommandSource::BuiltinRefact) {
             continue; // Filesystem roots cannot claim embedded provenance.
         }
-        if requested.is_none() && i == MAX_INDEX_ROOTS {
+        if matches!(wanted, Wanted::All) && i == MAX_INDEX_ROOTS {
             result.root_diagnostics.push(root_diagnostic(
                 root,
                 SkillError::new(SkillErrorCode::TooLarge, "Skill index root limit reached"),
@@ -185,13 +237,9 @@ async fn resolve(roots: &SkillRoots, requested: Option<&str>) -> SkillResolution
         match canonical_root(root).await {
             Ok(Some(path)) => {
                 if let Some(winner) = seen.get(&path) {
-                    result.root_diagnostics.push(root_diagnostic(
-                        root,
-                        SkillError::new(
-                            SkillErrorCode::DuplicateRoot,
-                            format!("Same directory as higher-precedence root {winner:?}"),
-                        ),
-                    ));
+                    result
+                        .root_diagnostics
+                        .push(root_diagnostic(root, duplicate_root(winner)));
                 } else {
                     seen.insert(path.clone(), root.path.clone());
                     unique.push((root, path));
@@ -202,34 +250,12 @@ async fn resolve(roots: &SkillRoots, requested: Option<&str>) -> SkillResolution
         }
     }
     result.root_diagnostics.reverse();
+    // First, so that every other skill wins over a lent one.
+    resolve_lent(&lent, wanted, seen, &mut result).await;
     for (root, path) in unique.into_iter().rev() {
-        let dirs = match scan(&path, &root.source, requested).await {
-            Ok(dirs) => dirs,
-            Err(reason) => {
-                result.root_diagnostics.push(root_diagnostic(root, reason));
-                continue;
-            }
-        };
-        for (id, dir) in dirs {
-            let (path, status) = match load_candidate(&path, &dir, &root.source).await {
-                Ok(skill) => {
-                    let path = skill.path.clone();
-                    result.winners.insert(skill.full.index.name.clone(), skill);
-                    (path, SkillCandidateStatus::Active)
-                }
-                Err(reason) => (
-                    dir.join("SKILL.md"),
-                    SkillCandidateStatus::Invalid {
-                        reason,
-                    },
-                ),
-            };
-            result.candidates.push(SkillCandidate {
-                id,
-                path,
-                status,
-                source: root.source.clone(),
-            });
+        match read_root(&path, &root.source, wanted, MAX_INDEX_CANDIDATES_PER_ROOT).await {
+            Ok(found) => result.add(found),
+            Err(reason) => result.root_diagnostics.push(root_diagnostic(root, reason)),
         }
     }
     for candidate in &mut result.candidates {
@@ -244,6 +270,170 @@ async fn resolve(roots: &SkillRoots, requested: Option<&str>) -> SkillResolution
         }
     }
     result
+}
+
+/// A turn waits `LENT_READ_TIME` at most, and for a paused folder not at all.
+async fn resolve_lent(
+    roots: &[&SkillRoot],
+    wanted: Wanted<'_>,
+    mut seen: HashMap<PathBuf, PathBuf>,
+    result: &mut SkillResolution,
+) {
+    if let Wanted::Id(id) = wanted {
+        if id
+            .split_once(':')
+            .is_none_or(|(namespace, _)| namespace != EDITOR_NAMESPACE)
+        {
+            return;
+        }
+    }
+    let deadline = Instant::now() + LENT_READ_TIME;
+    // All at once, so that a folder that does not answer holds up no other.
+    let reading = roots
+        .iter()
+        .map(|root| read_lent_root(root, wanted, &seen, deadline));
+    let read = join_all(reading).await;
+    for (root, read) in roots.iter().zip(read) {
+        let found = read.and_then(|read| {
+            let Some((path, mut found)) = read else {
+                return Ok(Vec::new());
+            };
+            if let Some(winner) = seen.get(&path) {
+                return Err(duplicate_root(winner));
+            }
+            seen.insert(path, root.path.clone());
+            // The same skill in two layouts is not a collision.
+            found.retain(|(candidate, skill)| {
+                let other = result.winners.get(&candidate.id);
+                skill
+                    .as_ref()
+                    .zip(other)
+                    .is_none_or(|(skill, other)| skill.raw_content != other.raw_content)
+            });
+            if result.candidates.len() + found.len() > MAX_LENT_SKILLS {
+                return Err(too_many_skills());
+            }
+            Ok(found)
+        });
+        match found {
+            Ok(found) => result.add(found),
+            Err(reason) => result.root_diagnostics.push(root_diagnostic(root, reason)),
+        }
+    }
+}
+
+/// The canonical path with its candidates, or nothing if the root does not exist.
+async fn read_lent_root(
+    root: &SkillRoot,
+    wanted: Wanted<'_>,
+    own_roots: &HashMap<PathBuf, PathBuf>,
+    deadline: Instant,
+) -> Result<Option<(PathBuf, Vec<Found>)>, SkillError> {
+    let started = Instant::now();
+    let reading = async {
+        #[cfg(any(test, feature = "test-support"))]
+        crate::test_support::answer(&root.path).await;
+        let Some(path) = canonical_root(root).await? else {
+            return Ok(None);
+        };
+        if let Some(winner) = own_roots.get(&path) {
+            return Err(duplicate_root(winner));
+        }
+        let found = read_root(&path, &root.source, wanted, MAX_LENT_SKILLS).await?;
+        Ok(Some((path, found)))
+    };
+    if !is_paused(&root.path) {
+        if let Ok(read) = tokio::time::timeout_at(deadline, reading).await {
+            // A single skill takes a fraction of the time, so it does not show that all is well.
+            if matches!(wanted, Wanted::All) {
+                paused().remove(&root.path);
+            }
+            return read;
+        }
+        pause(&root.path, started);
+    }
+    Err(SkillError::new(
+        SkillErrorCode::TooSlow,
+        "The editor's folder was not read in time and is left out for now",
+    ))
+}
+
+fn paused() -> MutexGuard<'static, BTreeMap<PathBuf, Pause>> {
+    PAUSED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn is_paused(root: &Path) -> bool {
+    let paused = paused();
+    paused
+        .get(root)
+        .is_some_and(|pause| Instant::now() < pause.until)
+}
+
+fn pause(root: &Path, started: Instant) {
+    let mut paused = paused();
+    paused.retain(|_, pause| started < pause.until + LONGEST_LENT_PAUSE);
+    let length = match paused.get(root) {
+        // Another reader met the same failure.
+        Some(pause) if started < pause.until => return,
+        Some(pause) => (pause.length * 4).min(LONGEST_LENT_PAUSE),
+        None => FIRST_LENT_PAUSE,
+    };
+    let until = Instant::now() + length;
+    paused.insert(
+        root.to_path_buf(),
+        Pause {
+            until,
+            length,
+        },
+    );
+}
+
+/// The candidates below one canonical root.
+async fn read_root(
+    root: &Path,
+    source: &CommandSource,
+    wanted: Wanted<'_>,
+    limit: usize,
+) -> Result<Vec<Found>, SkillError> {
+    let mut found = Vec::new();
+    for (id, dir) in scan(root, source, wanted, limit).await? {
+        let (path, status, skill) = match load_candidate(root, &dir, source).await {
+            Ok(skill) => (
+                skill.path.clone(),
+                SkillCandidateStatus::Active,
+                Some(skill),
+            ),
+            Err(reason) => (
+                dir.join("SKILL.md"),
+                SkillCandidateStatus::Invalid {
+                    reason,
+                },
+                None,
+            ),
+        };
+        let candidate = SkillCandidate {
+            id,
+            path,
+            status,
+            source: source.clone(),
+        };
+        found.push((candidate, skill));
+    }
+    Ok(found)
+}
+
+fn too_many_skills() -> SkillError {
+    SkillError::new(
+        SkillErrorCode::TooLarge,
+        "Too many skill candidates to index this root; activate by ID or split the root",
+    )
+}
+
+fn duplicate_root(winner: &Path) -> SkillError {
+    SkillError::new(
+        SkillErrorCode::DuplicateRoot,
+        format!("Same directory as higher-precedence root {winner:?}"),
+    )
 }
 
 fn root_diagnostic(root: &SkillRoot, reason: SkillError) -> SkillRootDiagnostic {
@@ -281,17 +471,25 @@ async fn canonical_root(root: &SkillRoot) -> Result<Option<PathBuf>, SkillError>
 async fn scan(
     root: &Path,
     source: &CommandSource,
-    requested: Option<&str>,
+    wanted: Wanted<'_>,
+    limit: usize,
 ) -> Result<Vec<(String, PathBuf)>, SkillError> {
-    if let Some(id) = requested {
-        let name = id.rsplit(':').next().unwrap_or(id);
-        if candidate_id(source, name) != id {
-            return Ok(vec![]);
+    let name = match wanted {
+        Wanted::All => None,
+        Wanted::Id(id) => {
+            let name = id.rsplit(':').next().unwrap_or(id);
+            if candidate_id(source, name) != id {
+                return Ok(vec![]);
+            }
+            Some(name)
         }
+        Wanted::Name(name) => Some(name),
+    };
+    if let Some(name) = name {
         let path = root.join(name);
         return match tokio::fs::symlink_metadata(&path).await {
             Ok(meta) if meta.is_dir() || meta.file_type().is_symlink() => {
-                Ok(vec![(id.into(), path)])
+                Ok(vec![(candidate_id(source, name), path)])
             }
             Ok(_) => Ok(vec![]),
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(vec![]),
@@ -315,8 +513,8 @@ async fn scan(
         // Report symlink candidates as invalid without following them.
         if let Ok(kind) = entry.file_type().await {
             if kind.is_dir() || kind.is_symlink() {
-                if dirs.len() == MAX_INDEX_CANDIDATES_PER_ROOT {
-                    return Err(SkillError::new(SkillErrorCode::TooLarge, "Too many skill candidates to index this root; activate by ID or split the root"));
+                if dirs.len() == limit {
+                    return Err(too_many_skills());
                 }
                 dirs.push((id, entry.path()));
             }
@@ -429,6 +627,9 @@ pub async fn load_skill_full(ext_dirs: &ExtDirs, name: &str) -> Option<SkillFull
         .await
         .map(|skill| skill.full)
 }
+
+#[cfg(test)]
+mod lent_tests;
 
 #[cfg(test)]
 mod tests {

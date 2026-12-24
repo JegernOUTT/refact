@@ -741,6 +741,8 @@ pub struct ToolCatalogKey {
     privacy_catalog_revision: u64,
     capability_generation: u64,
     extension_generation: u64,
+    /// Set only for a chat an editor lent MCP servers to; every other chat shares its catalog.
+    chat_mcp: Option<refact_runtime_api::ChatMcpRef>,
 }
 
 const TOOL_CATALOG_SNAPSHOT_CACHE_LIMIT: usize = 128;
@@ -888,6 +890,7 @@ impl AppToolRegistry {
         model_id: Option<&str>,
         intent: refact_runtime_api::ToolCatalogIntent,
         scope: &crate::yaml_configs::mode_scope::ModeScope,
+        chat_mcp: Option<&refact_runtime_api::ChatMcpRef>,
     ) -> Vec<Box<dyn crate::tools::tools_description::Tool + Send>> {
         if let Some(recovery) = &self.stateless_recovery {
             return recovery.tools.instantiate(&gcx);
@@ -899,7 +902,7 @@ impl AppToolRegistry {
             tokio::task::yield_now().await;
             return fixture_tool_factory();
         }
-        crate::tools::tools_list::get_tools_for_mode_in_scope(
+        crate::tools::tools_list::get_chat_tools_for_mode_in_scope(
             gcx,
             scope,
             mode,
@@ -915,12 +918,25 @@ impl AppToolRegistry {
                     crate::tools::tools_list::ToolCatalogIntent::OrdinarySubagent
                 }
             },
+            chat_mcp,
         )
         .await
     }
 
     fn snapshot_cache_enabled() -> bool {
         tool_catalog_snapshot_rollout_enabled()
+    }
+
+    /// The MCP servers lent to the chat; a child agent never gets any.
+    fn lent_mcp(
+        &self,
+        chat_id: &str,
+        intent: refact_runtime_api::ToolCatalogIntent,
+    ) -> Option<refact_runtime_api::ChatMcpRef> {
+        (intent != refact_runtime_api::ToolCatalogIntent::OrdinarySubagent
+            && self.stateless_recovery.is_none())
+        .then(|| crate::wiring::integrations::chat_mcp_ref(&self.gcx, chat_id))
+        .flatten()
     }
 
     async fn catalog_key_with_scope(
@@ -931,6 +947,7 @@ impl AppToolRegistry {
         execution_scope: Option<String>,
         intent: refact_runtime_api::ToolCatalogIntent,
         mode_scope: &crate::yaml_configs::mode_scope::ModeScope,
+        chat_mcp: Option<refact_runtime_api::ChatMcpRef>,
     ) -> ToolCatalogKey {
         let committed = crate::yaml_configs::mode_scope::captured_fresh_modes(&gcx, mode_scope);
         let workspace_scope = mode_scope
@@ -955,6 +972,7 @@ impl AppToolRegistry {
             privacy_catalog_revision: crate::privacy::filename_filter::catalog_revision(&gcx),
             capability_generation: generations.capabilities.load(Ordering::Acquire),
             extension_generation: gcx.ext_cache_generation.load(Ordering::Acquire),
+            chat_mcp,
         }
     }
 
@@ -965,12 +983,21 @@ impl AppToolRegistry {
         model_id: Option<&str>,
         intent: refact_runtime_api::ToolCatalogIntent,
         scope: &crate::yaml_configs::mode_scope::ModeScope,
+        chat_mcp: Option<refact_runtime_api::ChatMcpRef>,
     ) -> ToolCatalogSnapshot {
         #[cfg(test)]
         catalog_build_gate::pass(&gcx).await;
         let mut tools = crate::tools::tools_list::apply_mcp_lazy_filter(
-            self.tools_for_mode(gcx.clone(), mode, model_id, intent, scope)
-                .await,
+            self.tools_for_mode(
+                gcx.clone(),
+                mode,
+                model_id,
+                intent,
+                scope,
+                chat_mcp.as_ref(),
+            )
+            .await,
+            chat_mcp.as_ref(),
         );
         let options = self.catalog_bind_options(scope).await;
         crate::python_tool::catalog_binding::bind(&mut tools.tools, tools.mcp_lazy_mode, options);
@@ -995,6 +1022,7 @@ impl AppToolRegistry {
             policy,
             aliases: refact_tool_api::build_registry_from_names(&names),
             mode_scope: Some(scope.to_catalog()),
+            chat_mcp,
         }
     }
 
@@ -1010,6 +1038,7 @@ impl AppToolRegistry {
             model_id,
             None,
             refact_runtime_api::ToolCatalogIntent::Policy,
+            None,
             None,
         )
         .await
@@ -1078,8 +1107,16 @@ impl AppToolRegistry {
         let scope = Self::catalog_mode_scope(&gcx, catalog, execution_scope);
         let options = self.catalog_bind_options(&scope).await;
         let mut filtered = crate::tools::tools_list::apply_mcp_lazy_filter(
-            self.tools_for_mode(gcx, mode, model_id, catalog.intent, &scope)
-                .await,
+            self.tools_for_mode(
+                gcx,
+                mode,
+                model_id,
+                catalog.intent,
+                &scope,
+                catalog.chat_mcp.as_ref(),
+            )
+            .await,
+            catalog.chat_mcp.as_ref(),
         );
         crate::python_tool::catalog_binding::bind(
             &mut filtered.tools,
@@ -1289,6 +1326,7 @@ impl AppToolRegistry {
         execution_scope: Option<String>,
         intent: refact_runtime_api::ToolCatalogIntent,
         mode_scope: Option<crate::yaml_configs::mode_scope::ModeScope>,
+        chat_mcp: Option<refact_runtime_api::ChatMcpRef>,
     ) -> Arc<ToolCatalogSnapshot> {
         let scope = mode_scope.unwrap_or_else(|| {
             crate::yaml_configs::mode_scope::ModeScope::for_catalog(
@@ -1299,7 +1337,7 @@ impl AppToolRegistry {
         if self.stateless_recovery.is_some() || !Self::snapshot_cache_enabled() {
             let span = perf_diagnostics::span(PerfComponent::ToolCatalogBuild, None, None);
             let snapshot = Arc::new(
-                self.build_snapshot(gcx, mode, model_id, intent, &scope)
+                self.build_snapshot(gcx, mode, model_id, intent, &scope, chat_mcp)
                     .await,
             );
             span.finish_tool(
@@ -1318,6 +1356,7 @@ impl AppToolRegistry {
                 execution_scope.clone(),
                 intent,
                 &scope,
+                chat_mcp.clone(),
             )
             .await;
         if let Some(snapshot) = gcx.tool_catalog_cache.get(&key).await {
@@ -1336,7 +1375,7 @@ impl AppToolRegistry {
         }
         let span = perf_diagnostics::span(PerfComponent::ToolCatalogBuild, None, None);
         let snapshot = Arc::new(
-            self.build_snapshot(gcx.clone(), mode, model_id, intent, &scope)
+            self.build_snapshot(gcx.clone(), mode, model_id, intent, &scope, chat_mcp)
                 .await,
         );
         span.finish_tool(
@@ -1383,6 +1422,7 @@ impl AppToolRegistry {
                     model_id.as_deref(),
                     intent,
                     &scope,
+                    key.chat_mcp.clone(),
                 );
                 tokio::select! {
                     _ = gcx.shutdown.cancelled() => {}
@@ -1416,6 +1456,7 @@ impl AppToolRegistry {
             model_id,
             execution_scope,
             refact_runtime_api::ToolCatalogIntent::Policy,
+            None,
             None,
         )
         .await
@@ -1538,6 +1579,7 @@ impl ToolRegistry for AppToolRegistry {
             execution_scope.map(str::to_string),
             refact_runtime_api::ToolCatalogIntent::Policy,
             None,
+            None,
         )
         .await
         .index
@@ -1557,6 +1599,7 @@ impl ToolRegistry for AppToolRegistry {
             execution_scope.map(str::to_string),
             refact_runtime_api::ToolCatalogIntent::Policy,
             None,
+            None,
         )
         .await
     }
@@ -1574,6 +1617,7 @@ impl ToolRegistry for AppToolRegistry {
             model_id,
             execution_scope.map(str::to_string),
             intent,
+            None,
             None,
         )
         .await
@@ -1594,12 +1638,35 @@ impl ToolRegistry for AppToolRegistry {
             execution_scope.map(str::to_string),
             intent,
             mode_scope.map(crate::yaml_configs::mode_scope::ModeScope::from_catalog),
+            None,
+        )
+        .await
+    }
+
+    async fn acquire_chat_tool_catalog(
+        &self,
+        chat_id: &str,
+        mode: &str,
+        model_id: Option<&str>,
+        execution_scope: Option<&str>,
+        intent: refact_runtime_api::ToolCatalogIntent,
+        mode_scope: Option<&refact_runtime_api::CatalogModeScope>,
+    ) -> Arc<ToolCatalogSnapshot> {
+        self.snapshot_for_mode_with_scope(
+            self.gcx.clone(),
+            mode,
+            model_id,
+            execution_scope.map(str::to_string),
+            intent,
+            mode_scope.map(crate::yaml_configs::mode_scope::ModeScope::from_catalog),
+            self.lent_mcp(chat_id, intent),
         )
         .await
     }
 
     async fn current_tool_descriptor_in_scope(
         &self,
+        chat_id: &str,
         mode: &str,
         model_id: Option<&str>,
         intent: refact_runtime_api::ToolCatalogIntent,
@@ -1613,7 +1680,14 @@ impl ToolRegistry for AppToolRegistry {
             return None;
         }
         let snapshot = self
-            .build_snapshot(gcx.clone(), mode, model_id, intent, &scope)
+            .build_snapshot(
+                gcx.clone(),
+                mode,
+                model_id,
+                intent,
+                &scope,
+                self.lent_mcp(chat_id, intent),
+            )
             .await;
         if gcx.committed_registries.publication(&scope) != Some(publication) {
             return None;
@@ -2173,6 +2247,7 @@ impl AppState {
                 Some(&thread.model),
                 intent,
                 scope,
+                None,
             )
             .await;
         self.tool_registry = registry;
@@ -2677,6 +2752,7 @@ mod tests {
                     Some(crate::yaml_configs::mode_scope::ModeScope::Project(
                         root.clone(),
                     )),
+                    None,
                 ),
             )
             .await;
@@ -2797,6 +2873,7 @@ mod tests {
                 Some("provider/model-a"),
                 ToolCatalogIntent::Policy,
                 &crate::yaml_configs::mode_scope::ModeScope::Global,
+                None,
             )
             .await;
         let mutable_b = registry
@@ -2806,6 +2883,7 @@ mod tests {
                 Some("provider/model-a"),
                 ToolCatalogIntent::Policy,
                 &crate::yaml_configs::mode_scope::ModeScope::Global,
+                None,
             )
             .await;
 
@@ -2843,6 +2921,39 @@ mod tests {
 
         assert_eq!(builds.load(Ordering::SeqCst), 2);
         assert!(!Arc::ptr_eq(&first, &second));
+    }
+
+    #[serial(runtime_settings)]
+    #[tokio::test]
+    async fn a_lease_of_mcp_servers_leaves_the_shared_catalog_alone() {
+        let _env = ToolCatalogSnapshotsEnvGuard::enable();
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let registry = fixture_registry(gcx.clone(), Default::default());
+        let catalog = |chat_mcp: Option<(&str, u64, bool)>| {
+            registry.snapshot_for_mode_with_scope(
+                gcx.clone(),
+                "agent",
+                Some("provider/model"),
+                None,
+                refact_runtime_api::ToolCatalogIntent::Policy,
+                None,
+                chat_mcp.map(
+                    |(chat_id, revision, has_skills)| refact_runtime_api::ChatMcpRef {
+                        chat_id: chat_id.into(),
+                        revision,
+                        has_skills,
+                    },
+                ),
+            )
+        };
+        let shared = catalog(None).await;
+        let lent = catalog(Some(("chat", 1, false))).await;
+        assert!(!Arc::ptr_eq(&shared, &lent));
+        assert!(Arc::ptr_eq(&shared, &catalog(None).await));
+        assert!(Arc::ptr_eq(&lent, &catalog(Some(("chat", 1, false))).await));
+        for changed in [("chat", 2, false), ("other", 1, false), ("chat", 1, true)] {
+            assert!(!Arc::ptr_eq(&lent, &catalog(Some(changed)).await));
+        }
     }
 
     #[serial(runtime_settings)]

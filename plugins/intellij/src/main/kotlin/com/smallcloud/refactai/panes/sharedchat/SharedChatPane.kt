@@ -84,11 +84,17 @@ internal fun onChatReadySync(
     flushQueue()
 }
 
-class SharedChatPane(val project: Project) : JPanel(), Disposable {
+class SharedChatPane internal constructor(
+    val project: Project,
+    private val createBrowser: (com.smallcloud.refactai.panes.sharedchat.Editor, String?, Long?, (Events.FromChat) -> Unit) -> ChatWebView,
+) : JPanel(), Disposable {
+    constructor(project: Project) : this(project, ::ChatWebView)
+
     private val paneScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val logger = Logger.getInstance(SharedChatPane::class.java)
     private val editor = Editor(project)
     private var currentPage: String = ""
+    private val requestedChat = RequestedChat()
     var id: String? = null
     private val animatedFiles = mutableSetOf<String>()
     private val scheduler = AppExecutorUtil.createBoundedScheduledExecutorService("SMCRainbowScheduler", 2)
@@ -128,7 +134,12 @@ class SharedChatPane(val project: Project) : JPanel(), Disposable {
             browserLazy.isInitialized() && !browser.isBrowserHealthy()
         }
         messageQueue.setFlushCallback { messages ->
-            messages.filter { !browser.postMessage(it) }
+            messages.filter { message ->
+                val posted = browser.postMessage(message)
+                val payload = message.payload
+                if (posted && payload is Events.SwitchToThreadPayload) requestedChat.sent(payload.chatId)
+                !posted
+            }
         }
         this.addEventListeners()
         this.setupDropdownStateTracking()
@@ -235,6 +246,7 @@ class SharedChatPane(val project: Project) : JPanel(), Disposable {
     }
 
     fun newChat() {
+        requestedChat.forget()
         this.postMessage(Events.NewChat)
     }
 
@@ -1107,9 +1119,12 @@ class SharedChatPane(val project: Project) : JPanel(), Disposable {
     }
 
     fun switchToThread(chatId: String) {
-        val action = Events.SwitchToThread(chatId)
-        postMessage(action)
+        requestedChat.ask(chatId)
+        postMessage(Events.SwitchToThread(chatId))
     }
+
+    /** The chat asked for last, if the panel has not shown it yet. */
+    fun unopenedChatId(): String? = requestedChat.chatId
 
     fun openDaemonDiagnostics() {
         browser.openDaemonDiagnostics()
@@ -1131,11 +1146,14 @@ class SharedChatPane(val project: Project) : JPanel(), Disposable {
             is Events.Animation.Stop -> this.handleAnimationStop(event.fileName)
             is Events.ChatPageChange -> {
                 currentPage = event.payload.toString()
+                // The page that is being replaced may still talk.
+                if (browser.isReady()) requestedChat.onPageShown(currentPage, browser.isDaemonGuiMode())
             }
 
             is Events.IsChatReady -> {
                 if (event.isReady && browserLazy.isInitialized()) {
                     browser.notifyReactReadyFromApp()
+                    requestedChat.onNewPage()?.let { postMessage(Events.SwitchToThread(it)) }
                     syncCurrentUserConfig()
                 }
             }
@@ -1187,7 +1205,7 @@ class SharedChatPane(val project: Project) : JPanel(), Disposable {
         val hold = startupPageFor(daemonGuiUrl, status, issue) == StartupPage.HOLD
         // The status listener skips changes published while the browser is being built.
         ApplicationManager.getApplication().invokeLater { syncStartupPage() }
-        ChatWebView(this.editor, daemonGuiUrl, BOOTSTRAP_DEFERRAL_MS.takeIf { hold }) { event ->
+        createBrowser(this.editor, daemonGuiUrl, BOOTSTRAP_DEFERRAL_MS.takeIf { hold }) { event ->
             paneScope.launch { handleEvent(event) }
         }
     }

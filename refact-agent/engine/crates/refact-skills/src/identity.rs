@@ -2,9 +2,13 @@
 
 use crate::CommandSource;
 
+/// The namespace of skills an editor lends to one chat.
+pub const EDITOR_NAMESPACE: &str = "ide";
+
 pub(crate) fn candidate_id(source: &CommandSource, dir_name: &str) -> String {
     match source {
         CommandSource::InstalledPlugin(plugin) => format!("{plugin}:{dir_name}"),
+        CommandSource::LentByEditor(_) => format!("{EDITOR_NAMESPACE}:{dir_name}"),
         _ => dir_name.to_owned(),
     }
 }

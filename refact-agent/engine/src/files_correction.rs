@@ -9,6 +9,7 @@ use crate::global_context::GlobalContext;
 use crate::files_in_workspace::{detect_vcs_for_a_file_path, CacheCorrection};
 use crate::fuzzy_search::fuzzy_search;
 use crate::worktrees::scope::ExecutionScope;
+use refact_core::worktree_meta::moved;
 
 pub use refact_files::path_utils::{
     preprocess_path_for_normalization, canonical_path, canonicalize_normalized_path,
@@ -51,7 +52,40 @@ pub async fn paths_from_anywhere(global_context: Arc<GlobalContext>) -> Vec<Path
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegisteredWorktreePathMapping {
     pub root: PathBuf,
+    /// The project that serves the worktree.
     pub source_root: PathBuf,
+    /// The folder of the main checkout that has the files of `root`: the project's, or the top of its
+    /// repository if Refact made the worktree.
+    pub copy_of: PathBuf,
+    /// Refact did not create the worktree, so the user may also open it as a project of its own.
+    pub adopted: bool,
+}
+
+impl RegisteredWorktreePathMapping {
+    /// The place in the main checkout of a path in the worktree. The worktree stands for its project.
+    pub(crate) fn in_main_checkout(&self, path: &Path) -> Option<PathBuf> {
+        let place = moved(path, &self.root, &self.copy_of)?;
+        match self.source_root.starts_with(&place) {
+            true => Some(self.source_root.clone()),
+            false => Some(place),
+        }
+    }
+
+    /// The place in the worktree of a path in the main checkout.
+    pub(crate) fn in_worktree(&self, path: &Path) -> Option<PathBuf> {
+        match path == self.source_root {
+            true => Some(self.root.clone()),
+            false => moved(path, &self.copy_of, &self.root),
+        }
+    }
+
+    /// Whether an engine with these project folders serves the worktree itself, not its project.
+    pub(crate) fn is_served_itself(&self, folders: &[PathBuf]) -> bool {
+        let overlaps = |it: &PathBuf| it.starts_with(&self.root) || self.root.starts_with(it);
+        self.adopted
+            && folders.iter().any(overlaps)
+            && !folders.iter().any(|it| self.source_root.starts_with(it))
+    }
 }
 
 const WORKTREE_MAPPINGS_TTL: std::time::Duration = std::time::Duration::from_secs(5);
@@ -69,9 +103,16 @@ static WORKTREE_MAPPINGS_CACHE: std::sync::OnceLock<
 > = std::sync::OnceLock::new();
 
 pub fn registered_worktree_path_mappings(cache_dir: &Path) -> WorktreePathMappings {
-    registered_worktree_path_mappings_with_reader(cache_dir, || {
+    let mappings = registered_worktree_path_mappings_with_reader(cache_dir, || {
         registered_worktree_path_mappings_uncached(cache_dir)
-    })
+    });
+    let served = crate::host::lock::held_workspace_roots();
+    let is_foreign = |it: &RegisteredWorktreePathMapping| it.is_served_itself(&served);
+    if !mappings.iter().any(is_foreign) {
+        return mappings;
+    }
+    let applicable = mappings.iter().filter(|it| !is_foreign(it));
+    Arc::new(applicable.cloned().collect())
 }
 
 fn registered_worktree_path_mappings_with_reader(
@@ -190,12 +231,10 @@ pub(crate) fn privacy_worktree_path_mappings(
             Ok((project, true)) => orphaned.extend(project),
             Err(error) => {
                 report(&path, &error);
-                mappings.extend(
-                    previous
-                        .iter()
-                        .filter(|mapping| mapping.root.starts_with(&path))
-                        .cloned(),
-                );
+                let is_of_project = |mapping: &&RegisteredWorktreePathMapping| {
+                    refact_worktrees::service::project_hash_for_path(&mapping.source_root) == hash
+                };
+                mappings.extend(previous.iter().filter(is_of_project).cloned());
             }
         }
     }
@@ -283,7 +322,7 @@ pub(crate) fn accepted_privacy_mappings(
     hash: &str,
     registry: &refact_worktrees::types::WorktreeRegistry,
 ) -> (Vec<RegisteredWorktreePathMapping>, Option<String>) {
-    use refact_worktrees::service::{project_hash_for_path, validate_worktree_id};
+    use refact_worktrees::service::{is_registered_place, project_hash_for_path, validate_worktree_id};
     let source = &registry.source_workspace_root;
     if registry.schema_version != 1
         || registry.project_hash != hash
@@ -304,7 +343,7 @@ pub(crate) fn accepted_privacy_mappings(
             rejected.get_or_insert(error);
             continue;
         }
-        if meta.root != project.join(&meta.id)
+        if !is_registered_place(project, meta)
             || meta.source_workspace_root != *source
             || !seen.insert(&meta.id)
         {
@@ -315,6 +354,8 @@ pub(crate) fn accepted_privacy_mappings(
         mappings.push(RegisteredWorktreePathMapping {
             root: meta.root.clone(),
             source_root: source.clone(),
+            copy_of: meta.copied_folder(),
+            adopted: meta.is_adopted(),
         });
     }
     (mappings, rejected)
@@ -407,9 +448,12 @@ pub(crate) fn registered_worktree_project_mappings(
     }
     let mut mappings = Vec::new();
     for record in registry.records {
+        let adopted = record.meta.is_adopted()
+            && refact_worktrees::service::is_registered_place(&registry_cache_root, &record.meta);
+        let copy_of = canonicalize_normalized_path(record.meta.copied_folder());
         let root = canonicalize_normalized_path(record.meta.root);
         let expected_root = canonicalize_normalized_path(registry_cache_root.join(&record.meta.id));
-        if root != expected_root {
+        if root != expected_root && !adopted {
             continue;
         }
         // Every kept record shares the registry's source, whose directory was checked above.
@@ -420,6 +464,8 @@ pub(crate) fn registered_worktree_project_mappings(
         mappings.push(RegisteredWorktreePathMapping {
             root,
             source_root,
+            copy_of,
+            adopted,
         });
     }
     Ok(ProjectRegistry::Mappings(mappings))
@@ -433,21 +479,27 @@ fn is_missing_path(error: &std::io::Error) -> bool {
     )
 }
 
-fn map_registered_worktree_path(
+fn map_registered_worktree_path<'a>(
     path: &Path,
-    mappings: &[RegisteredWorktreePathMapping],
+    mappings: impl IntoIterator<Item = &'a RegisteredWorktreePathMapping>,
 ) -> Option<PathBuf> {
     let path = canonicalize_normalized_path(path.to_path_buf());
-    mappings.iter().find_map(|mapping| {
-        path.strip_prefix(&mapping.root)
-            .ok()
-            .map(|suffix| canonicalize_normalized_path(mapping.source_root.join(suffix)))
-    })
+    mappings
+        .into_iter()
+        .find_map(|mapping| mapping.in_main_checkout(&path))
+        .map(canonicalize_normalized_path)
 }
 
 pub fn normalize_path_for_unscoped_paths(
     path: &Path,
     mappings: &[RegisteredWorktreePathMapping],
+) -> Option<PathBuf> {
+    normalize_existing_path(path, mappings)
+}
+
+fn normalize_existing_path<'a>(
+    path: &Path,
+    mappings: impl IntoIterator<Item = &'a RegisteredWorktreePathMapping>,
 ) -> Option<PathBuf> {
     if let Some(mapped) = map_registered_worktree_path(path, mappings) {
         return mapped.exists().then_some(mapped);
@@ -496,10 +548,12 @@ pub fn project_dirs_with_mappings(
     project_dirs: &[PathBuf],
     mappings: &[RegisteredWorktreePathMapping],
 ) -> Vec<PathBuf> {
+    // An adopted worktree that is open as a project is a project of its own.
+    let own = mappings.iter().filter(|mapping| !mapping.adopted);
     dedupe_paths(
         project_dirs
             .iter()
-            .filter_map(|path| normalize_path_for_unscoped_paths(path, mappings))
+            .filter_map(|path| normalize_existing_path(path, own.clone()))
             .filter(|path| path.is_dir()),
     )
 }
@@ -868,10 +922,13 @@ pub async fn check_if_its_inside_a_workspace_worktree_or_config(
     };
     let path = canonicalize_normalized_path(path.to_path_buf());
     let worktrees_root = canonicalize_normalized_path(gcx.cache_dir.join("worktrees"));
-    if registered_worktree_roots(gcx.cache_dir.as_path())
-        .into_iter()
-        .map(canonicalize_normalized_path)
-        .any(|root| root.starts_with(&worktrees_root) && path.starts_with(&root))
+    let is_inside = |mapping: &RegisteredWorktreePathMapping| {
+        let root = canonicalize_normalized_path(mapping.root.clone());
+        (mapping.adopted || root.starts_with(&worktrees_root)) && path.starts_with(&root)
+    };
+    if registered_worktree_path_mappings(gcx.cache_dir.as_path())
+        .iter()
+        .any(is_inside)
     {
         return Ok(());
     }
@@ -953,6 +1010,36 @@ mod tests {
         .unwrap();
     }
 
+    /// Refact's worktree is a copy of the whole repository, of which the project is a subfolder.
+    #[test]
+    fn a_worktree_stands_for_its_project_and_its_files_for_those_of_the_repository() {
+        let mapping = super::RegisteredWorktreePathMapping {
+            root: "/cache/own".into(),
+            source_root: "/repo/apps/shop".into(),
+            copy_of: "/repo".into(),
+            adopted: false,
+        };
+        for (there, here) in [
+            ("", "/repo/apps/shop"),
+            ("apps", "/repo/apps/shop"),
+            ("apps/shop", "/repo/apps/shop"),
+            ("apps/shop/src/a.py", "/repo/apps/shop/src/a.py"),
+            ("libs/b.py", "/repo/libs/b.py"),
+        ] {
+            let place = mapping.in_main_checkout(&mapping.root.join(there));
+            assert_eq!(place.as_deref(), Some(Path::new(here)), "{there}");
+        }
+        for (here, there) in [
+            ("/repo/apps/shop", Some("/cache/own")),
+            ("/repo/apps/shop/admin", Some("/cache/own/apps/shop/admin")),
+            ("/repo/libs", Some("/cache/own/libs")),
+            ("/repository", None),
+        ] {
+            let place = mapping.in_worktree(Path::new(here));
+            assert_eq!(place.as_deref(), there.map(Path::new), "{here}");
+        }
+    }
+
     #[test]
     fn mapping_refresh_fences_publication_and_preserves_equal_values_after_ttl() {
         use super::{registered_worktree_path_mappings_with_reader, RegisteredWorktreePathMapping};
@@ -968,6 +1055,8 @@ mod tests {
         let mapping = RegisteredWorktreePathMapping {
             root: cache.path().join("mapping"),
             source_root: source.path().to_path_buf(),
+            copy_of: source.path().to_path_buf(),
+            adopted: false,
         };
         let mut reads = 0;
         let mappings = registered_worktree_path_mappings_with_reader(cache.path(), || {
@@ -1044,6 +1133,8 @@ mod tests {
                 vec![RegisteredWorktreePathMapping {
                     root: fast_path.join("worktree"),
                     source_root: fast_path.join("source"),
+                    copy_of: fast_path.join("source"),
+                    adopted: false,
                 }]
             });
             let _ = finished_tx.send(mappings);

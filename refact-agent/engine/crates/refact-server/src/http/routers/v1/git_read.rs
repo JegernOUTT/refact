@@ -184,6 +184,17 @@ async fn effective_git_roots(
         .map_err(|error| internal_error(format!("Git root discovery task failed: {}", error)))
 }
 
+/// The checkout to which a folder belongs: a root, or a registered worktree of one. The worktree can
+/// lie inside its root, and then the root is the wrong answer even if the worktree is not registered.
+fn checkout_of(cache_dir: &Path, roots: &[PathBuf], requested: &Path) -> Option<PathBuf> {
+    let is_worktree = |folder: &Path| Repository::open(folder).is_ok_and(|it| it.is_worktree());
+    let root = resolve_enclosing_root(roots, requested).filter(|root| {
+        let mut inside = requested.ancestors().take_while(|folder| folder != root);
+        !inside.any(is_worktree)
+    });
+    root.or_else(|| registered_worktree_root(cache_dir, roots, requested))
+}
+
 fn registered_worktree_root(
     cache_dir: &Path,
     roots: &[PathBuf],
@@ -195,30 +206,29 @@ fn registered_worktree_root(
         .filter_map(|mapping| {
             let root = dunce::canonicalize(&mapping.root).ok()?;
             let source = dunce::canonicalize(&mapping.source_root).ok()?;
-            let in_scope = root.starts_with(&worktrees_dir)
-                && root != worktrees_dir
+            let is_own = root.starts_with(&worktrees_dir) && root != worktrees_dir;
+            let in_scope = (is_own || mapping.adopted)
                 && requested.starts_with(&root)
                 && resolve_enclosing_root(roots, &source).is_some();
-            (in_scope && linked_checkout_matches(&root, &source)).then_some(root)
+            in_scope.then(|| linked_checkout(&root, &source)).flatten()
         })
         .max_by_key(|root| root.components().count())
 }
 
-pub(crate) fn linked_checkout_matches(root: &Path, source: &Path) -> bool {
-    let (Ok(worktree), Ok(source_repository)) =
-        (Repository::open(root), Repository::discover(source))
-    else {
-        return false;
-    };
-    let workdir = worktree
-        .workdir()
-        .and_then(|workdir| dunce::canonicalize(workdir).ok());
+/// The top of the linked worktree at `root`. For a project in a subfolder of its repository, `root`
+/// can also be the same folder in the worktree.
+pub(crate) fn linked_checkout(root: &Path, source: &Path) -> Option<PathBuf> {
+    let worktree = Repository::discover(root).ok()?;
+    let project = Repository::discover(source).ok()?;
     let common_dir = |repository: &Repository| dunce::canonicalize(repository.commondir()).ok();
-    let worktree_common_dir = common_dir(&worktree);
-    worktree.is_worktree()
-        && workdir.as_deref() == Some(root)
-        && worktree_common_dir.is_some()
-        && worktree_common_dir == common_dir(&source_repository)
+    if !worktree.is_worktree() || common_dir(&worktree)? != common_dir(&project)? {
+        return None;
+    }
+    let top = dunce::canonicalize(worktree.workdir()?).ok()?;
+    let main = dunce::canonicalize(project.workdir()?).ok()?;
+    let folder = root.strip_prefix(&top).ok()?;
+    let is_project = source.strip_prefix(&main).ok()? == folder;
+    (is_project || folder.as_os_str().is_empty()).then_some(top)
 }
 
 fn forbidden_root() -> HttpError {
@@ -299,14 +309,9 @@ pub(super) async fn projection_roots(
         .await
         .map(|path| dunce::simplified(&path).to_path_buf())
         .map_err(|_| api_error(StatusCode::NOT_FOUND, "Git root not found"))?;
-    let selected = match resolve_enclosing_root(&roots, &requested) {
-        Some(root) => Some(root),
-        None => tokio::task::spawn_blocking(move || {
-            registered_worktree_root(&cache_dir, &roots, &requested)
-        })
+    let selected = tokio::task::spawn_blocking(move || checkout_of(&cache_dir, &roots, &requested))
         .await
-        .map_err(|error| internal_error(format!("Git root discovery task failed: {}", error)))?,
-    };
+        .map_err(|error| internal_error(format!("Git root discovery task failed: {}", error)))?;
     selected.map(|root| vec![root]).ok_or_else(|| {
         api_error(
             StatusCode::NOT_FOUND,

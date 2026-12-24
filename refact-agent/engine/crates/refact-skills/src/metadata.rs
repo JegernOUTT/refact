@@ -11,7 +11,7 @@ use crate::CommandSource;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SkillIndex {
-    /// Invocation ID, qualified with `plugin:` for installed packs.
+    /// Invocation ID, qualified with `plugin:` for installed packs and `ide:` for an editor's.
     pub name: String,
     pub description: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -78,9 +78,12 @@ pub(crate) fn parse_skill(
         source,
         CommandSource::GlobalAgents | CommandSource::ProjectAgents(_)
     );
+    // A lent folder can have any layout. These rules accept the headers of all of them.
     let claude = matches!(
         source,
-        CommandSource::GlobalClaude | CommandSource::ProjectClaude(_)
+        CommandSource::GlobalClaude
+            | CommandSource::ProjectClaude(_)
+            | CommandSource::LentByEditor(_)
     );
     (if portable {
         validate_portable_name(dir_name)

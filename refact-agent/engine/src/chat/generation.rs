@@ -7,7 +7,7 @@ use tokio::sync::{Mutex as AMutex};
 use tracing::{info, warn};
 use uuid::Uuid;
 use refact_buddy_core::types::BuddyRuntimeEvent;
-use refact_chat_api::TurnProgressStage;
+use refact_chat_api::{PromptOutcome, PromptOutcomeKind, TurnProgressStage};
 
 use crate::app_state::AppState;
 use crate::wiring::buddy::{
@@ -843,6 +843,8 @@ struct RequestView {
     tools: Vec<refact_tool_api::ToolDesc>,
     mcp_lazy_active: bool,
     availability: ToolAvailability,
+    lent_tools: Vec<crate::ext::lent_skills::LentTool>,
+    only_lent_skills: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -912,6 +914,8 @@ async fn request_view(
                 names: Default::default(),
                 ordinary: false,
             },
+            lent_tools: Vec::new(),
+            only_lent_skills: false,
         };
     }
     use crate::python_tool::skill_tools::{Authority, RunSkillTools};
@@ -1034,6 +1038,8 @@ async fn request_view(
             names,
             ordinary,
         },
+        lent_tools: crate::ext::lent_skills::tools(&catalog.index.tools, &effective.python),
+        only_lent_skills: crate::tools::tool_activate_skill::loads_only_lent(&catalog.index.tools),
     }
 }
 
@@ -1176,7 +1182,8 @@ async fn decision_catalog(
         .map(|worktree| worktree.root.to_string_lossy().into_owned());
     let catalog = app
         .tool_registry
-        .acquire_tool_catalog_in_scope(
+        .acquire_chat_tool_catalog(
+            &chat_id,
             &thread.mode,
             Some(&model.base.id),
             execution_scope.as_deref(),
@@ -1627,7 +1634,8 @@ async fn ensure_session_preamble_inner(
     let catalog_span = perf_diagnostics::span(PerfComponent::PreambleCatalog, None, None);
     let tools_for_mode = app
         .tool_registry
-        .acquire_tool_catalog_in_scope(
+        .acquire_chat_tool_catalog(
+            &chat_id,
             &thread.mode,
             Some(&model_rec.base.id),
             execution_scope.as_deref(),
@@ -2749,22 +2757,22 @@ pub(super) fn is_prompt_turn_message(message: &ChatMessage) -> bool {
         && !crate::feeds::delivery::is_feed_context(message)
 }
 
+/// Whether the reply waits for tool results. The provider runs its own server tools itself.
+pub(super) fn calls_tools(reply: &ChatMessage) -> bool {
+    reply
+        .tool_calls
+        .iter()
+        .flatten()
+        .any(|call| !call.id.starts_with("srvtoolu_"))
+}
+
 fn tail_needs_assistant(messages: &[ChatMessage]) -> bool {
     let mut saw_toolish = false;
 
     for m in messages.iter().rev() {
         match m.role.as_str() {
             "assistant" => {
-                if !saw_toolish {
-                    return false;
-                }
-                let Some(tcs) = m.tool_calls.as_ref() else {
-                    return false;
-                };
-                if tcs.is_empty() {
-                    return false;
-                }
-                return tcs.iter().any(|tc| !tc.id.starts_with("srvtoolu_"));
+                return saw_toolish && calls_tools(m);
             }
             _ if is_prompt_turn_message(m) => return true,
             "tool" | "context_file" => saw_toolish = true,
@@ -3274,7 +3282,9 @@ async fn run_skill_fork(
                 "fork cancelled or its settings changed before publishing the result".into(),
             );
         }
-        live.add_message(ChatMessage::new("assistant".into(), text));
+        let answer = ChatMessage::new("assistant".into(), text);
+        live.note_prompt_reply(None, Some(&answer));
+        live.add_message(answer);
         live.set_runtime_state(SessionState::Idle, None);
     }
     Ok(())
@@ -3442,11 +3452,7 @@ async fn start_generation_iteration(
     else {
         return GenerationAttemptStart::Stop;
     };
-    if session_arc
-        .lock()
-        .await
-        .yield_to_queued_commands_at_boundary()
-    {
+    if session_arc.lock().await.yield_next_step() {
         return GenerationAttemptStart::Stop;
     }
     let chat_id = session_arc.lock().await.chat_id.clone();
@@ -4149,6 +4155,13 @@ async fn handle_tool_step_outcome(
         .await
         .yield_to_queued_commands_at_boundary()
     {
+        if matches!(outcome, ToolStepOutcome::NoToolCalls) {
+            // The reply is finished: it counts for the goal although another message goes first.
+            if let Err(error) = maybe_record_goal_pursuit_progress(app, session_arc.clone()).await {
+                let mut session = session_arc.lock().await;
+                session.append_error_message_deduped(&error);
+            }
+        }
         return GenerationLoopControl::Stop;
     }
     match outcome {
@@ -4299,15 +4312,18 @@ async fn handle_tool_step_outcome(
     GenerationLoopControl::Continue
 }
 
-/// Finalizing the enclosing Send receipt dirties persistence without changing the
-/// history or scope that Review checked. Carry forward only a still-current ticket,
-/// in the same lock that records this receipt-only version change.
-pub(super) fn record_send_receipt_completion(session: &mut ChatSession) {
+/// What becomes of a Send dirties persistence without changing the history or scope
+/// that Review checked. Carry forward only a still-current ticket, in the same lock
+/// that records this version change.
+pub(super) fn keep_review_ticket(
+    session: &mut ChatSession,
+    change_version: impl FnOnce(&mut ChatSession),
+) {
     let current = session
         .review_readiness_pending
         .as_ref()
         .is_some_and(|pending| review_continuation_is_current(session, pending));
-    session.increment_version();
+    change_version(session);
     if current {
         session
             .review_readiness_pending
@@ -4386,7 +4402,7 @@ pub(super) async fn take_ready_review_continuation(
     })
 }
 
-async fn park_review_readiness(
+pub(super) async fn park_review_readiness(
     app: AppState,
     session_arc: Arc<AMutex<ChatSession>>,
     receipt: crate::tool_jobs::JobReceipt,
@@ -4469,6 +4485,8 @@ async fn park_review_readiness(
                     "status": "unavailable", "turn_nonce": turn_nonce,
                 }}),
             });
+            // The prompt that waited gets its outcome.
+            session.queue_notify.notify_one();
         }
     });
 }
@@ -4583,9 +4601,13 @@ fn start_generation_inner(
                     let session = session_arc.lock().await;
                     (session.chat_id.clone(), session.thread.clone())
                 };
-                if let Err(error) =
-                    super::worktree_lifecycle::check_managed_attachment(&app, &chat_id, &thread)
-                        .await
+                if let Err(error) = super::worktree_lifecycle::check_attachment(
+                    &app,
+                    &session_arc,
+                    &chat_id,
+                    &thread,
+                )
+                .await
                 {
                     let mut session = session_arc.lock().await;
                     session.append_error_message_deduped(&error);
@@ -4879,7 +4901,9 @@ impl TurnDepthGuard {
         let mut revoked = None;
         let goal_execution = 'admit: {
             let mut session = session_arc.lock().await;
-            if session.runner_lease.is_some() {
+            if session.runner_lease.is_some()
+                || (session.turn_depth == 0 && session.prompt_turn_stopped())
+            {
                 return None;
             }
             let goal_execution = if session.turn_depth == 0 {
@@ -5027,6 +5051,10 @@ impl Drop for TurnDepthGuard {
                 session.runtime.state,
                 SessionState::Generating | SessionState::ExecutingTools
             ) {
+                session.stop_prompts(PromptOutcome::with_code(
+                    PromptOutcomeKind::Unknown,
+                    "turn_interrupted",
+                ));
                 session.abort_stream();
                 session.clear_pending_tool_calls_for_interruption();
             }
@@ -5415,7 +5443,7 @@ async fn run_llm_generation_with_progress(
     let catalog = match decided.or(existing_catalog) {
         Some(catalog) => catalog,
         None => {
-            crate::tools::tools_list::chat_execution_catalog_in_scope(
+            crate::tools::tools_list::chat_turn_catalog_in_scope(
                 &app,
                 &thread,
                 Some(&model_rec.base.id),
@@ -5530,20 +5558,28 @@ async fn run_llm_generation_with_progress(
             None
         };
         if !session.has_pending_tool_result_window() {
-            let index = (model_rec.supports_tools
-                && view.availability.names.contains("activate_skill"))
-            .then_some(session.skill_model_index.as_str())
-            .filter(|index| !index.is_empty());
-            let facts = session.skill_load_diagnostics.catalog.clone();
+            let can_load =
+                model_rec.supports_tools && view.availability.names.contains("activate_skill");
+            let known = &session.skill_load_diagnostics;
+            let (index, facts, servers) = if view.only_lent_skills {
+                let (index, facts) = &known.lent_catalog;
+                (index, facts, Default::default())
+            } else {
+                let servers = session.mcp_skill_index_servers.as_slice();
+                (&session.skill_model_index, &known.catalog, servers)
+            };
+            let index = (can_load && !index.is_empty()).then_some(index.as_str());
             update = crate::ext::skill_activation::next_skill_update_with_facts(
                 &messages,
                 &session.active_skill_instances,
                 index,
-                &session.mcp_skill_index_servers,
-                facts,
+                servers,
+                &view.lent_tools,
+                can_load,
+                facts.clone(),
             );
             availability_notice = view.availability.next_notice(&messages);
-            if index.is_some() {
+            if index.is_some() && !view.only_lent_skills {
                 tool_guide =
                     super::tool_guides::for_results(&messages, &session, &view.availability.names);
             }
@@ -6925,11 +6961,17 @@ async fn finish_stream_attempt(
             }
         }
 
+        let retries = !partial_output_emitted && attempt < max_attempts && can_retry_with_temp_bump;
+        if !retries {
+            // A refusal may come without any text: the failure must not hide it.
+            let mut session = session_arc.lock().await;
+            session.note_prompt_finish_reason(result.finish_reason.as_deref());
+        }
         if partial_output_emitted {
             return Err(LlmStreamError::new("Generation ended without a usable response. Retry manually or send a message to continue.", partial_output_emitted));
         }
 
-        if attempt < max_attempts && can_retry_with_temp_bump {
+        if retries {
             let current_temp_display = if attempt == 1 {
                 "default".to_string()
             } else {
@@ -7043,7 +7085,8 @@ async fn run_streaming_generation(
         llm_request.messages.len()
     );
     let (chat_id, root_chat_id, mode, task_id, task_role, agent_id, card_id) = {
-        let session = session_arc.lock().await;
+        let mut session = session_arc.lock().await;
+        session.begin_prompt_step();
         let tm = session.thread.task_meta.as_ref();
         (
             session.chat_id.clone(),
@@ -8622,7 +8665,7 @@ mod tests {
                 session.increment_version();
             }
             let before = session.trajectory_version;
-            record_send_receipt_completion(&mut session);
+            keep_review_ticket(&mut session, ChatSession::increment_version);
             assert_eq!(session.trajectory_version, before + 1);
             let pending = session.review_readiness_pending.as_ref().unwrap();
             assert_eq!(

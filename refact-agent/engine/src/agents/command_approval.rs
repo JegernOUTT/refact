@@ -364,6 +364,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_approval_outlasts_the_environment_that_an_editor_lends() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut request =
+            ExecSpawnRequest::new(ExecMode::Foreground, "air-ide whoami").with_cwd(dir.path());
+        freeze(&mut request).unwrap();
+        let accepted = descriptor(&request, "").unwrap();
+        for token in ["canary-old", "canary-new"] {
+            let lent = &mut request.lent_env.vars;
+            lent.insert("AIR_CLI_ACCESS".into(), token.into());
+            freeze(&mut request).unwrap();
+            assert_eq!(accepted, descriptor(&request, "").unwrap());
+            assert!(!request.env.contains_key("AIR_CLI_ACCESS"));
+        }
+    }
+
     #[tokio::test]
     async fn approved_execution_rejects_mutation_and_can_never_be_consumed_twice() {
         let dir = tempfile::tempdir().unwrap();

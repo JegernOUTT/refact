@@ -99,4 +99,33 @@ describe("worktree cards", () => {
       }),
     ).toBeEnabled();
   });
+  test("a worktree that Refact did not create can be used but not merged or deleted", async () => {
+    const onSelect = vi.fn();
+    const { user } = render(
+      <WorktreeCard
+        worktree={{ ...meta, kind: "adopted" }}
+        selected={false}
+        onSelect={onSelect}
+        onDiff={vi.fn()}
+        onMerge={vi.fn()}
+        onDelete={vi.fn()}
+      />,
+    );
+    for (const name of [
+      "Merge worktree feature/selected",
+      "Delete or discard worktree feature/selected",
+    ]) {
+      expect(screen.getByRole("button", { name })).toBeDisabled();
+    }
+    expect(screen.getByText("Not created by Refact")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", {
+        name: "View worktree diff feature/selected",
+      }),
+    ).toBeEnabled();
+    await user.click(
+      screen.getByRole("button", { name: "Select worktree feature/selected" }),
+    );
+    expect(onSelect).toHaveBeenCalledOnce();
+  });
 });

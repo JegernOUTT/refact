@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -265,6 +265,24 @@ pub enum ExecEnvPolicy {
     Exact,
 }
 
+/// What a command gets on top of its environment without anyone seeing the values: `Debug`,
+/// approvals and process records leave them out, and its output shows `***` instead.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ExecLentEnv {
+    pub vars: BTreeMap<String, String>,
+    /// They come first in the `PATH` of the command.
+    pub path: Vec<PathBuf>,
+}
+
+impl std::fmt::Debug for ExecLentEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExecLentEnv")
+            .field("vars", &self.vars.keys())
+            .field("path", &self.path)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecAuditMeta {
     pub source: String,
@@ -283,6 +301,8 @@ pub struct ExecSpawnRequest {
     pub cwd: Option<PathBuf>,
     pub env: HashMap<String, String>,
     pub env_policy: ExecEnvPolicy,
+    /// Not part of what an approval binds.
+    pub lent_env: ExecLentEnv,
     pub audit: Option<ExecAuditMeta>,
     pub mode: ExecMode,
     pub tty: bool,
@@ -296,6 +316,8 @@ pub struct ExecSpawnRequest {
     pub output_limits: ExecOutputLimits,
     pub short_description: Option<String>,
     pub abort_flag: Option<Arc<AtomicBool>>,
+    /// The process is stopped once this folder is gone, so that it does not create it again.
+    pub bound_to: Option<PathBuf>,
     pub output_progress_tx: Option<tokio::sync::mpsc::UnboundedSender<ExecOutputChunk>>,
     pub notify_chat_on_spawn: bool,
     /// Return the existing process receipt after its registry-owned monitor is attached.
@@ -324,6 +346,7 @@ impl ExecSpawnRequest {
             env_policy: ExecEnvPolicy::Scrubbed {
                 passthrough: Vec::new(),
             },
+            lent_env: ExecLentEnv::default(),
             audit: None,
             mode,
             tty: false,
@@ -337,6 +360,7 @@ impl ExecSpawnRequest {
             output_limits: ExecOutputLimits::default(),
             short_description: None,
             abort_flag: None,
+            bound_to: None,
             output_progress_tx: None,
             notify_chat_on_spawn: false,
             return_after_monitor_attach: false,
@@ -444,6 +468,11 @@ impl ExecSpawnRequest {
 
     pub fn with_abort_flag(mut self, abort_flag: Arc<AtomicBool>) -> Self {
         self.abort_flag = Some(abort_flag);
+        self
+    }
+
+    pub fn bound_to(mut self, folder: impl Into<PathBuf>) -> Self {
+        self.bound_to = Some(folder.into());
         self
     }
 

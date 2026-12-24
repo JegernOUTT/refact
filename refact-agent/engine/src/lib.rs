@@ -43,6 +43,7 @@ pub mod client_state;
 pub mod daemon_auth;
 pub mod daemon_link;
 pub mod desktop;
+pub mod editor_link;
 pub mod event_bus;
 pub mod event_bus_core;
 pub mod feeds;

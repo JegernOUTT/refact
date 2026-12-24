@@ -16,6 +16,7 @@ import com.intellij.util.SystemProperties
 import com.intellij.util.ui.FormBuilder
 import com.intellij.util.ui.UIUtil
 import com.smallcloud.refactai.RefactAIBundle
+import com.smallcloud.refactai.acp.AirSettingsRow
 import java.awt.event.ActionEvent
 import java.awt.event.ActionListener
 import java.awt.event.KeyEvent
@@ -154,6 +155,8 @@ class AppSettingsComponent {
             addLabeledComponent(JBLabel("Customization").apply {
                 isVisible = openCustomizationButton.isVisible
             }, openCustomizationButton, (UIUtil.DEFAULT_VGAP * 1.5).toInt(), false)
+
+            addLabeledComponent(JBLabel(RefactAIBundle.message("air.label")), AirSettingsRow().component, UIUtil.LARGE_VGAP)
 
             addComponent(experimentalCheckBox, UIUtil.LARGE_VGAP)
             addComponent(

@@ -547,6 +547,7 @@ pub struct GlobalContext {
     pub exec_registry: Arc<ExecRegistry>,
     pub tool_jobs: Arc<crate::tool_jobs::JobRuntime>,
     pub desktop: Arc<crate::desktop::Desktop>,
+    pub editor_links: Arc<crate::editor_link::EditorLinks>,
     pub feeds: Arc<crate::feeds::registry::Registry>,
     pub feed_archive: Arc<crate::feeds::archive::Archive>,
     pub automation: Arc<crate::automation::Workflows>,
@@ -1805,6 +1806,7 @@ pub async fn create_global_context(
         lsp_tcp_client_count: Arc::new(AtomicUsize::new(0)),
         exec_registry: Arc::new(ExecRegistry::new()),
         desktop: Default::default(),
+        editor_links: Default::default(),
         feeds: Default::default(),
         feed_archive: Default::default(),
         automation: Default::default(),
@@ -2673,6 +2675,7 @@ pub mod tests {
             // Output logs spill into this context's cache directory, never the user's.
             exec_registry: Arc::new(ExecRegistry::with_spill_root(cache_dir.join("exec"))),
             desktop: Default::default(),
+            editor_links: Default::default(),
             feeds: Default::default(),
             feed_archive: Default::default(),
             automation: Default::default(),

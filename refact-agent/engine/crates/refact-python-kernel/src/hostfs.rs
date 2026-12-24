@@ -66,6 +66,9 @@ pub fn virtual_path(path: &Path, platform: Platform) -> String {
         }
     }
 }
+/// The largest file of which an original is kept.
+pub const MAX_CAPTURE_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
 #[derive(Clone, Debug)]
 pub struct HostFsConfig {
     pub deny_write: PathDenyRules,
@@ -94,7 +97,7 @@ impl Default for HostFsConfig {
             deny_read: PathDenyRules::default(),
             filename_filter: None,
             capture_dir: None,
-            max_capture_file_bytes: 2 * 1024 * 1024,
+            max_capture_file_bytes: MAX_CAPTURE_FILE_BYTES,
             max_capture_run_bytes: 32 * 1024 * 1024,
             max_scan_bytes: 256 * 1024 * 1024,
             replace_hook: None,
@@ -921,7 +924,9 @@ impl HostFs {
                 .open(&target)
             {
                 Ok(file) => return Ok((target, file)),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    n = rand::random::<u32>() as usize
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -974,10 +979,17 @@ impl HostFs {
         }
     }
     fn capture_entry(&mut self, p: &Path) -> io::Result<()> {
-        if fs::symlink_metadata(p).is_ok_and(|m| m.is_symlink()) {
-            return Ok(());
+        if !fs::symlink_metadata(p).is_ok_and(|m| m.is_symlink()) {
+            return self.capture(p);
         }
-        self.capture(p)
+        if self.captured.insert(p.to_path_buf()) {
+            self.events.push(KernelEvent::WriteCapture {
+                run_id: String::new(),
+                path: p.to_string_lossy().into_owned(),
+                original: WriteOriginal::Link,
+            });
+        }
+        Ok(())
     }
     fn write(&mut self, p: &Path, data: &[u8], append: bool) -> io::Result<()> {
         let contained = self.check(p, Access::Content)?;
@@ -1221,6 +1233,13 @@ impl HostFs {
                                 self.check_write(parent, Access::Create, WriteOperation::Mkdir)?;
                             }
                         }
+                    }
+                    let levels = if a.parents { usize::MAX } else { 1 };
+                    let new = p.ancestors().take(levels);
+                    for folder in new.take_while(|folder| !folder.exists()) {
+                        self.capture(folder)?;
+                    }
+                    if a.parents {
                         fs::create_dir_all(p)?;
                     } else {
                         match fs::create_dir(p) {
@@ -1251,6 +1270,13 @@ impl HostFs {
                 self.capture_entry(p)?;
                 self.capture_entry(&dst)?;
                 fs::rename(p, &dst)?;
+                if dst.is_dir() {
+                    // The names in it stand for something else now, which nobody looked at yet.
+                    self.captured.retain(|path| {
+                        let inside = |folder: &Path| path != folder && path.starts_with(folder);
+                        !inside(p) && !inside(&dst)
+                    });
+                }
                 self.events.push(KernelEvent::Renamed {
                     run_id: String::new(),
                     src: p.to_string_lossy().into_owned(),

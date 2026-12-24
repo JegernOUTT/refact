@@ -115,6 +115,27 @@ pub async fn build_exec_request(
     })
 }
 
+/// Ends a command with the worktree in which it runs, if somebody else created that one: they may
+/// remove it at any time, and the command would create it again.
+pub fn bind_to_worktree(
+    request: ExecSpawnRequest,
+    scope: Option<&crate::worktrees::scope::ExecutionScope>,
+) -> ExecSpawnRequest {
+    let root = scope
+        .filter(|scope| scope.worktree().is_adopted())
+        .map(|scope| scope.checkout_root())
+        .filter(|root| {
+            request
+                .cwd
+                .as_ref()
+                .is_some_and(|cwd| cwd.starts_with(root))
+        });
+    match root {
+        Some(root) => request.bound_to(root),
+        None => request,
+    }
+}
+
 fn policy_input_error(message: &str) -> ExecPolicyError {
     ExecPolicyError {
         message: message.to_string(),

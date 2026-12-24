@@ -23,6 +23,7 @@ use crate::scratchpads::scratchpad_utils::HasRagResults;
 use refact_chat_api::FrozenRequestPrefix;
 use refact_chat_history::history_patch::tool_prerun_calls;
 use refact_chat_history::trajectory_ops::COMPRESSION_REPORT_ROLE;
+use refact_core::chat_types::{AT_COMMAND_RESULT_EXTRA_KEY, REBUILT_SUMMARY_EXTRA_KEY};
 use refact_tool_api::{build_registry_from_names, ToolAliasRegistry, ToolDesc};
 use super::tools::execute_tools;
 use super::types::ThreadParams;
@@ -229,42 +230,33 @@ fn last_system_message(messages: &[ChatMessage]) -> Option<ChatMessage> {
     messages.iter().rev().find(|m| m.role == "system").cloned()
 }
 
-pub(super) fn review_context_tail_start(messages: &[ChatMessage]) -> usize {
-    messages
+/// Compaction writes user messages as well, and they quote the commands of earlier ones.
+fn may_hold_commands(message: &ChatMessage) -> bool {
+    let is_summary = [REBUILT_SUMMARY_EXTRA_KEY, "legacy_summary_context"]
         .iter()
-        .rposition(|message| {
-            message.role != "event"
-                || message
-                    .extra
-                    .get("event")
-                    .and_then(|event| event.get("source"))
-                    .and_then(Value::as_str)
-                    != Some("review.context")
-        })
-        .map_or(0, |index| index + 1)
+        .any(|key| message.extra.contains_key(*key));
+    message.role == "user" && !is_summary
 }
 
-fn detach_trailing_review_context(messages: &mut Vec<ChatMessage>) -> Vec<ChatMessage> {
-    messages.split_off(review_context_tail_start(messages))
+/// The notice that a child agent begins with. What stands before it is no prompt.
+fn is_startup_notice(message: &ChatMessage) -> bool {
+    message.extra.get("event").is_some_and(|event| {
+        event["source"] == crate::agents::push::NOTICE_SPAWN
+            && event["payload"].get("agent_id").is_none()
+    })
 }
 
-fn narrow_at_command_scan(messages: &mut Vec<ChatMessage>, append_only: bool) -> Vec<ChatMessage> {
-    // The separate append-only base retains these notices in their exact provider positions.
-    if append_only {
-        if messages.last().is_some_and(|message| {
-            message.role == "cd_instruction"
-                && message.tool_call_id == super::prompts::TOOL_AVAILABILITY_MARKER
-        }) {
-            messages.pop();
-        }
-        if messages
-            .last()
-            .is_some_and(crate::ext::skill_activation::is_skill_update)
-        {
-            messages.pop();
-        }
-    }
-    detach_trailing_review_context(messages)
+/// The first message whose @-commands have not run. The engine puts rows of its own behind the
+/// messages that open a turn, so only a reply, a tool's result or a mark says that they have.
+fn first_unexpanded(messages: &[ChatMessage]) -> usize {
+    let done = messages.iter().rposition(|message| {
+        matches!(message.role.as_str(), "assistant" | "tool" | "diff")
+            || message.extra.contains_key(AT_COMMAND_RESULT_EXTRA_KEY)
+            || is_startup_notice(message)
+    });
+    let start = done.map_or(0, |index| index + 1);
+    let first = messages[start..].iter().position(may_hold_commands);
+    first.map_or(messages.len(), |index| start + index)
 }
 
 pub struct PreparedChat {
@@ -617,24 +609,23 @@ pub(super) async fn prepare_chat_passthrough_with_model(
     // 4. Run @-commands
     let (mut messages, ran_at_commands) = if options.allow_at_commands {
         let mut messages = messages;
-        let append_base = options.append_only_history.then(|| messages.clone());
-        let review_context = narrow_at_command_scan(&mut messages, options.append_only_history);
         let first_at_result = has_rag_results.in_json.len();
-        // Expand only the new user tail. Including earlier results in the attachment
+        // Expand only the new user messages. Including earlier results in the attachment
         // budget would change already-sent artifact references on every append.
-        let user_start = messages
-            .iter()
-            .rposition(|m| m.role != "user")
-            .map_or(0, |i| i + 1);
-        let (mut at_results, _, ran_at_commands) = run_at_commands_locally(
-            ccx.clone(),
-            t.tokenizer.clone(),
-            sampling_parameters.max_new_tokens,
-            messages.split_off(user_start),
-            &mut has_rag_results,
+        let start = first_unexpanded(&messages);
+        let prompts = messages[start..].iter().filter(|m| may_hold_commands(m));
+        let (mut at_results, _, ran_at_commands) = crate::editor_link::in_chat(
+            meta.chat_id.clone(),
+            run_at_commands_locally(
+                ccx.clone(),
+                t.tokenizer.clone(),
+                sampling_parameters.max_new_tokens,
+                prompts.cloned().collect(),
+                &mut has_rag_results,
+            ),
         )
         .await;
-        if append_base.is_some() {
+        if options.append_only_history {
             at_results.retain(|m| matches!(m.role.as_str(), "context_file" | "plain_text"));
         }
         crate::privacy::filename_filter::check_messages(&gcx, &at_results, &model_record.base.id)
@@ -647,21 +638,25 @@ pub(super) async fn prepare_chat_passthrough_with_model(
             effective_n_ctx,
         )
         .await?;
+        for message in at_results.iter_mut().filter(|m| m.role != "user") {
+            let mark = AT_COMMAND_RESULT_EXTRA_KEY.into();
+            message.extra.insert(mark, true.into());
+        }
         let results = &mut has_rag_results.in_json;
         results.truncate(first_at_result);
         results.extend(at_results.iter().map(|message| serde_json::json!(message)));
-        if let Some(mut base) = append_base {
+        if options.append_only_history {
             // Match append_prepared_context exactly. ContextFile has transient
             // ranking fields that are omitted from the persisted representation.
             for value in &results[first_at_result..] {
-                base.push(serde_json::from_value(value.clone()).map_err(|e| e.to_string())?);
+                messages.push(serde_json::from_value(value.clone()).map_err(|e| e.to_string())?);
             }
-            (base, ran_at_commands)
         } else {
+            let engine_rows = messages.split_off(start);
             messages.extend(at_results);
-            messages.extend(review_context);
-            (messages, ran_at_commands)
+            messages.extend(engine_rows.into_iter().filter(|m| !may_hold_commands(m)));
         }
+        (messages, ran_at_commands)
     } else {
         (messages, false)
     };
@@ -1344,117 +1339,367 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn review_context_tail_does_not_reexpand_users_across_boundaries() {
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("tracked");
-        std::fs::write(&path, "original\n").unwrap();
-        let ccx = AtCommandsContext::new(
-            gcx,
-            8192,
-            1,
-            false,
-            vec![],
-            "review-tail-boundaries".into(),
-            None,
-            String::new(),
-            None,
-            None,
-        )
-        .await;
-        assert!(ccx.at_commands.contains_key("@file"));
-        let ccx = Arc::new(AMutex::new(ccx));
-        let review = crate::chat::internal_roles::event(
-            crate::chat::internal_roles::EventSubkind::SystemNotice,
-            "review.context",
-            json!({"id": "review"}),
-            "Review context",
-        );
-        let other = crate::chat::internal_roles::event(
-            crate::chat::internal_roles::EventSubkind::SystemNotice,
-            "exec.registry",
-            json!({}),
-            "Other event",
-        );
-        let mut assistant = review.clone();
-        assistant.role = "assistant".into();
-        let mut tool = review.clone();
-        tool.role = "tool".into();
-        for boundary in [
-            assistant,
-            tool,
-            other,
-            ChatMessage::new("event".into(), "unattributed event".into()),
-        ] {
-            let original = vec![
-                ChatMessage::new("user".into(), format!("Review @file {}", path.display())),
-                review.clone(),
-                boundary,
-                review.clone(),
-                review.clone(),
-            ];
-            let mut prefix = original.clone();
-            let tail = detach_trailing_review_context(&mut prefix);
-            assert_eq!(tail.len(), 2);
-            assert_eq!(prefix.len(), 3);
-            let mut rag = HasRagResults::new();
-            let (mut expanded, produced, ran_at_commands) =
-                run_at_commands_locally(ccx.clone(), None, 1024, prefix, &mut rag).await;
-            assert!(!produced);
-            assert!(!ran_at_commands);
-            assert!(rag.in_json.is_empty());
-            expanded.extend(tail);
-            assert_eq!(
-                serde_json::to_value(expanded).unwrap(),
-                serde_json::to_value(original).unwrap()
+    /// A chat in a project of its own.
+    struct Chat {
+        _dir: tempfile::TempDir,
+        app: AppState,
+        ccx: Arc<AMutex<AtCommandsContext>>,
+        root: std::path::PathBuf,
+        session: crate::chat::types::ChatSession,
+        sent: Vec<ChatMessage>,
+    }
+
+    impl Chat {
+        async fn new() -> Self {
+            let (dir, app, ccx) = crate::tools::tool_python::tests::fixture().await;
+            Self {
+                root: dir.path().join("project"),
+                _dir: dir,
+                app,
+                ccx,
+                session: crate::chat::types::ChatSession::new("python-test".into()),
+                sent: Vec::new(),
+            }
+        }
+
+        fn file(&self, name: &str, text: &str) -> String {
+            let path = self.root.join(name);
+            std::fs::write(&path, text).unwrap();
+            path.to_string_lossy().into_owned()
+        }
+
+        fn says(&mut self, role: &str, text: impl Into<String>) {
+            let message = ChatMessage::new(role.into(), text.into());
+            self.session.append_admitted_input(message);
+        }
+
+        fn queued(&mut self, source: &str, message: ChatMessage) {
+            use refact_core::chat_types::{PendingDelivery, PushMode};
+            let delivery = PendingDelivery::new(vec![message], PushMode::Append, source, false);
+            for message in delivery.stamp_messages() {
+                self.session.append_admitted_input(message);
+            }
+        }
+
+        /// What the engine puts behind the message that opens a turn.
+        fn engine_rows(&mut self) {
+            use crate::chat::internal_roles::{event, EventSubkind};
+            let notice = |source, text| event(EventSubkind::SystemNotice, source, json!({}), text);
+            self.queued(
+                "chat.work_context",
+                notice("coordination.work", "Work update"),
             );
+            let mut knowledge = ChatMessage {
+                role: "context_file".into(),
+                tool_call_id: "knowledge_enrichment".into(),
+                content: serde_json::from_value(json!([{
+                    "file_name": "/knowledge/card.md", "file_content": "A card",
+                    "line1": 1, "line2": 1,
+                }]))
+                .unwrap(),
+                ..Default::default()
+            };
+            let identity = json!({"identity": "card"});
+            knowledge
+                .extra
+                .insert("knowledge_enrichment".into(), identity);
+            self.queued("chat.knowledge", knowledge);
+            self.queued("review.context", notice("review.context", "Review context"));
+            let finished = json!({"agent_id": "bgagent", "config_name": "subagent"});
+            let report = event(
+                EventSubkind::SystemNotice,
+                crate::agents::push::NOTICE_SPAWN,
+                finished,
+                "A child has finished",
+            );
+            self.queued(crate::agents::push::NOTICE_COMPLETION, report);
+            let mut skills = ChatMessage::new("cd_instruction".into(), "New skills".into());
+            skills.tool_call_id = refact_chat_api::skill_notice::MARKER.into();
+            self.session.append_admitted_input(skills);
+            let tools = crate::chat::prompts::tool_availability_notice(&Default::default());
+            self.session.append_admitted_input(tools);
+        }
+
+        /// Makes a request the way a generation does. Returns what it adds to the chat.
+        async fn request(&mut self) -> Result<Vec<ChatMessage>, String> {
+            let model = ChatModelRecord {
+                base: crate::caps::BaseModelRecord {
+                    id: "model".into(),
+                    n_ctx: 32_768,
+                    ..Default::default()
+                },
+                supports_tools: true,
+                ..Default::default()
+            };
+            let meta = ChatMeta {
+                chat_id: "python-test".into(),
+                ..Default::default()
+            };
+            let options = ChatPrepareOptions {
+                prepend_system_prompt: false,
+                allow_tool_prerun: false,
+                append_only_history: true,
+                ..Default::default()
+            };
+            let known = self.session.messages.len();
+            let prepared = prepare_chat_passthrough_with_model(
+                self.app.gcx.clone(),
+                self.ccx.clone(),
+                &HasTokenizerAndEot::new(None),
+                self.session.messages.clone(),
+                &ThreadParams::default(),
+                "model",
+                &model,
+                "agent",
+                vec![],
+                &meta,
+                &mut SamplingParameters::default(),
+                &options,
+            )
+            .await?;
+            let PrepareOutcome::Ready(prepared) = prepared else {
+                panic!("unexpected pending request")
+            };
+            let sent = prepared.llm_request.messages;
+            // A row gets its id when it is saved. No provider sees it.
+            let bytes = |messages: &[ChatMessage]| {
+                let mut messages = messages.to_vec();
+                messages.iter_mut().for_each(|row| row.message_id.clear());
+                serde_json::to_string(&messages).unwrap()
+            };
+            assert_eq!(bytes(&sent[..self.sent.len()]), bytes(&self.sent));
+            crate::chat::generation::append_prepared_context(
+                &mut self.session,
+                &prepared.rag_results,
+            );
+            let saved = self.session.messages[known..].to_vec();
+            let contents = |messages: &[ChatMessage]| {
+                let contents = messages.iter().map(|message| message.content.clone());
+                contents.collect::<Vec<_>>()
+            };
+            assert_eq!(contents(&sent[known..]), contents(&saved));
+            self.sent = sent;
+            Ok(saved)
         }
     }
 
+    fn attached(rows: &[ChatMessage]) -> Vec<&crate::call_validation::ContextFile> {
+        let files = rows.iter().filter_map(|row| match &row.content {
+            ChatContent::ContextFiles(files) => Some(files),
+            _ => None,
+        });
+        files.flatten().collect()
+    }
+
+    fn names(rows: &[ChatMessage]) -> Vec<&str> {
+        let files = attached(rows).into_iter();
+        files.map(|file| file.file_name.as_str()).collect()
+    }
+
+    /// The row that tells what is missing, for the model and the user.
+    fn shortfall(rows: &[ChatMessage]) -> String {
+        let told: Vec<_> = rows
+            .iter()
+            .filter(|row| row.extra.contains_key("error_info"))
+            .collect();
+        let [row] = told.as_slice() else {
+            panic!("{told:?} in {rows:?}")
+        };
+        assert_eq!(row.role, "plain_text");
+        let title = row.extra["error_info"]["title"].as_str().unwrap();
+        assert_eq!(title, "Not everything in the message could be attached");
+        row.content.content_text_only()
+    }
+
     #[tokio::test]
-    async fn trailing_availability_keeps_review_at_file_visible_to_scratch_parser() {
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("tracked");
-        std::fs::write(&path, "reviewable content\n").unwrap();
-        let ccx = Arc::new(AMutex::new(
-            AtCommandsContext::new(
-                gcx,
-                8192,
-                1,
-                false,
-                vec![],
-                "notice-at-command".into(),
-                None,
-                String::new(),
-                None,
-                None,
-            )
-            .await,
-        ));
-        let review = crate::chat::internal_roles::event(
-            crate::chat::internal_roles::EventSubkind::SystemNotice,
-            "review.context",
-            json!({"id": "review"}),
-            "Review context",
+    async fn a_mention_is_attached_once_whatever_the_engine_puts_behind_the_message() {
+        let mut chat = Chat::new().await;
+        let [a, b, c] = ["a.md", "b.md", "c.md"].map(|name| chat.file(name, "text\n"));
+        chat.says("user", format!("Read @file {a}"));
+        chat.engine_rows();
+        assert_eq!(names(&chat.request().await.unwrap()), [&a]);
+
+        assert!(chat.request().await.unwrap().is_empty(), "on a retry");
+        let saved = serde_json::to_vec(&chat.session.messages).unwrap();
+        chat.session.messages = serde_json::from_slice(&saved).unwrap();
+        assert!(chat.request().await.unwrap().is_empty(), "after a restart");
+
+        let call = crate::tools::tool_python::tests::call("call", "print(1)", false);
+        chat.session.append_admitted_input(ChatMessage {
+            role: "assistant".into(),
+            tool_calls: Some(vec![call]),
+            ..Default::default()
+        });
+        chat.session.append_admitted_input(ChatMessage {
+            role: "tool".into(),
+            tool_call_id: "call".into(),
+            content: ChatContent::SimpleText("1".into()),
+            ..Default::default()
+        });
+        assert!(
+            chat.request().await.unwrap().is_empty(),
+            "later in the turn"
         );
-        let notice = super::super::prompts::tool_availability_notice(&Default::default());
-        let wire_base = vec![
-            ChatMessage::new("user".into(), format!("Review @file {}", path.display())),
-            review.clone(),
-            notice.clone(),
-        ];
-        let mut scratch = wire_base.clone();
-        let detached = narrow_at_command_scan(&mut scratch, true);
-        assert_eq!(detached.len(), 1);
-        assert_eq!(detached[0].message_id, review.message_id);
-        let mut rag = HasRagResults::new();
-        let (_, produced, parsed) =
-            run_at_commands_locally(ccx, None, 1024, scratch, &mut rag).await;
-        assert!(parsed && produced);
-        assert!(!rag.in_json.is_empty());
-        assert_eq!(wire_base.last().unwrap().tool_call_id, notice.tool_call_id);
+
+        chat.says("assistant", "Done");
+        chat.says("user", format!("And @file {b}"));
+        chat.engine_rows();
+        chat.says("user", format!("and @file {c}"));
+        chat.engine_rows();
+        assert_eq!(names(&chat.request().await.unwrap()), [&b, &c]);
+        assert!(chat.request().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_command_that_the_engine_quotes_does_not_run() {
+        let mut chat = Chat::new().await;
+        let file = chat.file("a.md", "text\n");
+        let quote = || ChatMessage::new("user".into(), format!("The user wrote @file {file}"));
+        // A child agent begins with the instructions of its parent and the notice of its task.
+        chat.session.append_admitted_input(quote());
+        chat.session
+            .append_admitted_input(crate::chat::internal_roles::event(
+                crate::chat::internal_roles::EventSubkind::SystemNotice,
+                crate::agents::push::NOTICE_SPAWN,
+                json!({"config_name": "subagent"}),
+                "Your task",
+            ));
+        for key in [REBUILT_SUMMARY_EXTRA_KEY, "legacy_summary_context"] {
+            let mut summary = quote();
+            summary.extra.insert(key.into(), json!({}));
+            chat.session.append_admitted_input(summary);
+        }
+        chat.queued("engine.chats.send", quote());
+        chat.engine_rows();
+        assert!(chat.request().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_withheld_file_is_named_and_the_chat_goes_on() {
+        let mut chat = Chat::new().await;
+        let open = chat.file("open.md", "open\n");
+        let secret = chat.file("keys.env", "TOKEN=abc\n");
+        let zone = refact_privacy::Zone {
+            name: "secrets".into(),
+            patterns: vec!["*.env".into()],
+            send_to: vec!["another provider".into()],
+        };
+        let policy = refact_privacy::PrivacyPolicy {
+            zones: vec![zone],
+            ..Default::default()
+        };
+        crate::privacy::save_privacy_policy(chat.app.gcx.clone(), policy)
+            .await
+            .unwrap();
+        chat.says("user", format!("Compare @file {secret} and @file {open}"));
+        let added = chat.request().await.unwrap();
+        assert_eq!(names(&added), [&open]);
+        let told = shortfall(&added);
+        assert!(told.starts_with(&format!("⚠️ `@file {secret}`")), "{told}");
+        assert!(told.contains("privacy rules do not allow"), "{told}");
+
+        chat.says("assistant", "Only one of them is here");
+        chat.says("user", "Go on without it");
+        assert!(chat.request().await.unwrap().is_empty());
+        let sent = serde_json::to_string(&chat.sent).unwrap();
+        assert!(!sent.contains("TOKEN=abc"), "{sent}");
+    }
+
+    #[tokio::test]
+    async fn a_command_that_fails_is_told_once_and_the_others_run() {
+        let mut chat = Chat::new().await;
+        let file = chat.file("a.md", "text\n");
+        chat.says(
+            "user",
+            format!("See @file no/such.md, @tree no/such/, @file :3-9 and @file {file}, please"),
+        );
+        let added = chat.request().await.unwrap();
+        assert_eq!(names(&added), [&file]);
+        let told = shortfall(&added);
+        let lines: Vec<_> = told.lines().collect();
+        assert_eq!(lines.len(), 3, "{told}");
+        let missing = r#"⚠️ `@file no/such.md`: cannot find "no/such.md""#;
+        assert_eq!(lines[0], missing);
+        let folder = r#"⚠️ `@tree`: The path "no/such/" does not exist."#;
+        assert!(lines[1].starts_with(folder), "{told}");
+        assert_eq!(lines[2], r#"⚠️ `@file :3-9`: cannot find ":3-9""#);
+        assert!(chat.request().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_file_above_the_limit_of_cat_is_not_read() {
+        let limit = crate::runtime_settings::current().cat_max_file_bytes as u64;
+        let mut chat = Chat::new().await;
+        let file = chat.file("big.log", "");
+        let log = std::fs::File::options().write(true).open(&file).unwrap();
+        log.set_len(limit + 1).unwrap();
+        for range in ["", ":1-2"] {
+            chat.says("user", format!("Read @file {file}{range}"));
+            let added = chat.request().await.unwrap();
+            assert_eq!(added.len(), 1, "{added:?}");
+            let told = shortfall(&added);
+            assert!(told.contains("cat_max_file_bytes"), "{told}");
+            chat.says("assistant", "Too large");
+        }
+        log.set_len(3).unwrap();
+        chat.says("user", format!("Read @file {file}"));
+        assert_eq!(names(&chat.request().await.unwrap()), [&file]);
+    }
+
+    #[tokio::test]
+    async fn a_mentioned_file_has_the_text_that_the_editor_of_the_chat_shows() {
+        use crate::editor_link::tests::Editor;
+        let mut chat = Chat::new().await;
+        let [a, b] = ["a.md", "b.md"].map(|name| chat.file(name, "on disk\n"));
+        let editor = Editor::open(&chat.app.gcx, "python-test", &chat.root);
+        editor.types(a.as_ref(), "not saved\n");
+        editor.types(b.as_ref(), "");
+        chat.says("user", format!("Read @file {a} and @file {b}"));
+        let added = chat.request().await.unwrap();
+        let texts: Vec<_> = attached(&added)
+            .into_iter()
+            .map(|file| (file.file_name.as_str(), file.file_content.as_str()))
+            .collect();
+        assert_eq!(texts, [(a.as_str(), "   1 | not saved\n")]);
+        let notes: String = added
+            .iter()
+            .filter(|row| row.role == "plain_text")
+            .map(|row| row.content.content_text_only())
+            .collect();
+        assert!(
+            notes.contains(&format!("{a} differs between Zed")),
+            "{notes}"
+        );
+        assert!(notes.contains(&format!("{b} is empty")), "{notes}");
+
+        editor.disconnects().await;
+        chat.says("assistant", "Read");
+        chat.says("user", format!("Read @file {a}"));
+        let added = chat.request().await.unwrap();
+        assert_eq!(attached(&added)[0].file_content, "   1 | on disk\n");
+    }
+
+    #[tokio::test]
+    async fn an_editor_that_does_not_answer_holds_a_mention_up_only_briefly() {
+        use crate::editor_link::tests::Editor;
+        let mut chat = Chat::new().await;
+        let file = chat.file("a.md", "on disk\n");
+        let mut editor = Editor::open(&chat.app.gcx, "python-test", &chat.root);
+        editor.stops_answering_reads();
+        chat.says("user", format!("Read @file {file}"));
+        let request = chat.request();
+        tokio::pin!(request);
+        tokio::select! {
+            _ = &mut request => panic!("nobody asked the editor"),
+            _ = editor.is_asked_again(0) => {}
+        }
+        // From here on time passes only while everybody waits.
+        tokio::time::pause();
+        let added = request.await.unwrap();
+        assert_eq!(attached(&added)[0].file_content, "   1 | on disk\n");
+        let note = added.iter().find(|row| row.role == "plain_text").unwrap();
+        let note = note.content.content_text_only();
+        assert!(note.contains("The file on disk is shown instead"), "{note}");
     }
 
     #[tokio::test]

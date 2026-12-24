@@ -263,6 +263,7 @@ fn source_str(source: &CommandSource) -> String {
         CommandSource::AdditionalSkills {
             ..
         } => "additional_skills".into(),
+        CommandSource::LentByEditor(_) => "editor".into(),
     }
 }
 
@@ -279,6 +280,7 @@ fn source_label_str(source: &CommandSource) -> String {
         CommandSource::AdditionalSkills {
             path, ..
         } => format!("Additional skills ({})", path.display()),
+        CommandSource::LentByEditor(_) => "Editor".into(),
     }
 }
 
@@ -295,6 +297,7 @@ fn scope_str(source: &CommandSource) -> String {
         CommandSource::AdditionalSkills {
             project, ..
         } => if project.is_some() { "local" } else { "global" }.into(),
+        CommandSource::LentByEditor(_) => "chat".into(),
     }
 }
 
@@ -307,6 +310,7 @@ fn is_read_only(source: &CommandSource) -> bool {
             | CommandSource::InstalledPlugin(_)
             | CommandSource::GlobalAgents
             | CommandSource::ProjectAgents(_)
+            | CommandSource::LentByEditor(_)
             | CommandSource::AdditionalSkills { .. }
     )
 }

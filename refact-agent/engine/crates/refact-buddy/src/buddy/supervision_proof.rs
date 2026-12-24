@@ -397,7 +397,12 @@ fn registered_worktree(
         let registry: crate::worktrees::types::WorktreeRegistry =
             serde_json::from_slice(&raw).map_err(|e| format!("worktree registry invalid: {e}"))?;
         let source_workspace_root = registry.source_workspace_root;
-        for record in registry.records {
+        // An adopted worktree is never the isolated one, and its folder may be gone.
+        let own = registry
+            .records
+            .into_iter()
+            .filter(|record| !record.meta.is_adopted());
+        for record in own {
             let registered_root = dunce::canonicalize(&record.meta.root)
                 .map(|p| dunce::simplified(&p).to_path_buf())
                 .map_err(|e| format!("registered worktree root unavailable: {e}"))?;
@@ -943,6 +948,19 @@ pub(crate) mod tests {
         fn drop(&mut self) {
             invalidate(&self.mandate_id).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn an_adopted_worktree_that_is_gone_does_not_hide_the_isolated_one() {
+        let fx = fixture(&["src/a.rs"]).await;
+        let tree = fx.source.with_file_name("robin");
+        git(&fx.source, &["worktree", "add", tree.to_str().unwrap()]);
+        let service = WorktreeService::new(fx.cache_dir.clone(), fx.source.clone()).unwrap();
+        service.adopt_worktree(&tree).await.unwrap();
+        std::fs::remove_dir_all(&tree).unwrap();
+        let (_, source) = registered_worktree(&fx.cache_dir, &fx.root, Some(&fx.chat_id)).unwrap();
+        assert_eq!(source, fx.source);
+        invalidate(&fx.mandate_id).unwrap();
     }
 
     #[test]

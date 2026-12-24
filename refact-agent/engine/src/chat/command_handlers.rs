@@ -7,7 +7,7 @@ use crate::chat::generation::{
 use crate::chat::handlers::instant_settings::{
     published_caps, verify_session_locked, PinnedOrdinary, SendPin,
 };
-use crate::chat::{browser_decisions, delivery, session, trajectories, types};
+use crate::chat::{browser_decisions, delivery, prompt_run, session, trajectories, types};
 use crate::chat::collaboration::history::{EditLock, HistoryEdit};
 use crate::ext::hooks::HookEvent;
 use crate::ext::hooks_runner::{
@@ -337,6 +337,7 @@ pub(super) async fn handle_selected_command(
             reject_guard(&mut session, &request.client_request_id, error.into());
             return QueueCommandOutcome::Continue;
         }
+        session.retire_stopped_execution();
         if !is_guarded_retry(&request.command) {
             latch_turn_origin(&mut session, &request);
         }
@@ -711,6 +712,7 @@ pub(super) async fn handle_selected_command(
         ChatCommand::ToolDecisions {
             decisions,
             admitted_pause,
+            ..
         } => Box::pin(handle_tool_decisions(&context, decisions, admitted_pause)).await,
         ChatCommand::IdeToolResult {
             tool_call_id,
@@ -877,7 +879,7 @@ async fn handle_set_goal(
             if let Err(error) =
                 crate::tasks::goal::commit_session_task_goal(app.gcx.clone(), &session_arc).await
             {
-                emit_goal_command_error(&mut *session_arc.lock().await, error);
+                emit_goal_command_error(&mut *session_arc.lock().await, &context.request_id, error);
                 return QueueCommandOutcome::Finished;
             }
             maybe_save_trajectory_background(app.clone(), session_arc.clone())
@@ -885,7 +887,7 @@ async fn handle_set_goal(
         Err(error) => {
             warn!("SetGoal command rejected: {}", error);
             let mut session = session_arc.lock().await;
-            emit_goal_command_error(&mut session, error);
+            emit_goal_command_error(&mut session, &context.request_id, error);
         }
     }
     QueueCommandOutcome::Finished
@@ -906,7 +908,7 @@ async fn handle_set_goal_budget(
             if let Err(error) =
                 crate::tasks::goal::commit_session_task_goal(app.gcx.clone(), &session_arc).await
             {
-                emit_goal_command_error(&mut *session_arc.lock().await, error);
+                emit_goal_command_error(&mut *session_arc.lock().await, &context.request_id, error);
                 return QueueCommandOutcome::Finished;
             }
             maybe_save_trajectory_background(app.clone(), session_arc.clone())
@@ -914,7 +916,7 @@ async fn handle_set_goal_budget(
         Err(error) => {
             warn!("SetGoalBudget command rejected: {}", error);
             let mut session = session_arc.lock().await;
-            emit_goal_command_error(&mut session, error);
+            emit_goal_command_error(&mut session, &context.request_id, error);
         }
     }
     QueueCommandOutcome::Finished
@@ -943,7 +945,7 @@ async fn handle_update_goal(
             if let Err(error) =
                 crate::tasks::goal::commit_session_task_goal(app.gcx.clone(), &session_arc).await
             {
-                emit_goal_command_error(&mut *session_arc.lock().await, error);
+                emit_goal_command_error(&mut *session_arc.lock().await, &context.request_id, error);
                 return QueueCommandOutcome::Finished;
             }
             maybe_save_trajectory_background(app.clone(), session_arc.clone())
@@ -951,7 +953,7 @@ async fn handle_update_goal(
         Err(error) => {
             warn!("UpdateGoal command rejected: {}", error);
             let mut session = session_arc.lock().await;
-            emit_goal_command_error(&mut session, error);
+            emit_goal_command_error(&mut session, &context.request_id, error);
         }
     }
     QueueCommandOutcome::Finished
@@ -992,7 +994,7 @@ async fn handle_adopted_goal_control(
         Ok(_) => maybe_save_trajectory_background(context.app.clone(), session_arc.clone()),
         Err(error) => {
             warn!("Adopted goal control rejected: {}", error);
-            emit_goal_command_error(&mut *session_arc.lock().await, error);
+            emit_goal_command_error(&mut *session_arc.lock().await, &context.request_id, error);
         }
     }
     Some(QueueCommandOutcome::Finished)
@@ -1021,7 +1023,7 @@ async fn handle_goal_control(context: &QueueCommandContext, action: String) -> Q
             if let Err(error) =
                 crate::tasks::goal::commit_session_task_goal(app.gcx.clone(), &session_arc).await
             {
-                emit_goal_command_error(&mut *session_arc.lock().await, error);
+                emit_goal_command_error(&mut *session_arc.lock().await, &context.request_id, error);
                 return QueueCommandOutcome::Finished;
             }
             if control["action"] == "resume"
@@ -1047,7 +1049,7 @@ async fn handle_goal_control(context: &QueueCommandContext, action: String) -> Q
         Err(error) => {
             warn!("GoalControl command rejected: {}", error);
             let mut session = session_arc.lock().await;
-            emit_goal_command_error(&mut session, error);
+            emit_goal_command_error(&mut session, &context.request_id, error);
         }
     }
     QueueCommandOutcome::Finished
@@ -1427,6 +1429,56 @@ fn leave_attention_questions(app: &AppState, questions: Vec<(String, Vec<String>
     }
 }
 
+/// The questions and the message held for a browser decision that a stop withdrew.
+pub(crate) struct OpenDecisions {
+    attention_questions: Vec<(String, Vec<String>)>,
+    changed: bool,
+}
+
+impl OpenDecisions {
+    pub(crate) fn withdraw(app: &AppState, session: &mut ChatSession) -> Self {
+        let attention_questions = pending_attention_questions(app, session);
+        let questions = session.cancel_pending_questions();
+        if questions {
+            // Nothing else tells the clients what is still open.
+            let snapshot = session.snapshot();
+            session.emit(snapshot);
+        }
+        let browser = withdraw_browser_message(session);
+        Self {
+            attention_questions,
+            changed: questions || browser,
+        }
+    }
+
+    /// Call it without the chat's lock. True when the chat has to be saved.
+    pub(crate) fn finish(self, app: &AppState) -> bool {
+        leave_attention_questions(app, self.attention_questions);
+        self.changed
+    }
+}
+
+pub(crate) fn withdraw_browser_message(session: &mut ChatSession) -> bool {
+    let Some(pending) =
+        browser_decisions::cancel_pending_browser_message(&mut session.pending_browser_message)
+    else {
+        return false;
+    };
+    if let Some(pin) = session
+        .settings
+        .get_mut()
+        .unwrap()
+        .take_browser(&pending.pending_message_id)
+    {
+        session.publish_send_event(refact_chat_api::SendEvent::SubmissionCancelled {
+            request_id: pin.request_id.clone(),
+            reason: "send_interrupted".into(),
+        });
+    }
+    session.mark_persisted_runtime_changed();
+    true
+}
+
 async fn handle_abort(context: &QueueCommandContext) -> QueueCommandOutcome {
     let app = context.app.clone();
     let session_arc = context.session_arc.clone();
@@ -1435,37 +1487,16 @@ async fn handle_abort(context: &QueueCommandContext) -> QueueCommandOutcome {
     // The registry stops under the chat's lock: a feed wake waiting on it is refused.
     let stopped = crate::feeds::delivery::stop_task(&app, &mut session);
     session.abort_stream();
+    session.forget_early_stop();
     if session.planner_paused() || session.planner_pause_pending_tools {
         session.planner_pause_pending_tools = false;
         session.clear_pending_tool_calls_for_interruption();
     }
-    let attention_questions = pending_attention_questions(&app, &session);
-    let questions_cancelled = session.cancel_pending_questions();
-    let cancelled_browser =
-        browser_decisions::cancel_pending_browser_message(&mut session.pending_browser_message);
-    if let Some(pending) = &cancelled_browser {
-        if let Some(pin) = session
-            .settings
-            .get_mut()
-            .unwrap()
-            .take_browser(&pending.pending_message_id)
-        {
-            session.publish_send_event(refact_chat_api::SendEvent::SubmissionCancelled {
-                request_id: pin.request_id.clone(),
-                reason: "send_interrupted".into(),
-            });
-        }
-        session.mark_persisted_runtime_changed();
-    }
+    let decisions = OpenDecisions::withdraw(&app, &mut session);
     let goal_stopped = session.stop_goal_on_manual_abort();
     drop(session);
     crate::feeds::delivery::finish_stop_task(&app, stopped).await;
-    leave_attention_questions(&app, attention_questions);
-    if goal_stopped
-        || questions_cancelled
-        || cancelled_browser.is_some()
-        || session_arc.lock().await.trajectory_dirty
-    {
+    if decisions.finish(&app) || goal_stopped || session_arc.lock().await.trajectory_dirty {
         maybe_save_trajectory_background(app.clone(), session_arc.clone());
     }
     QueueCommandOutcome::Finished
@@ -1555,7 +1586,11 @@ async fn handle_answer_questions(
                     context.author.as_ref(),
                 );
                 let staged_at = std::time::Instant::now();
-                session.append_admitted_input(message);
+                if crate::agents::approval::is_user_approval(&tool_call_id) {
+                    session.append_admitted_input(message);
+                } else {
+                    session.append_answer(&resolution_id, message);
+                }
                 crate::chat::decision_receipts::transition(
                     &mut session,
                     &resolution_id,
@@ -2038,6 +2073,11 @@ async fn handle_branch_from_chat(
     let session_arc = context.session_arc.clone();
     if let Err(e) = trajectories::validate_trajectory_id(&source_chat_id) {
         warn!("BranchFromChat: invalid source_chat_id: {}", e);
+        reject_guard(
+            &mut *session_arc.lock().await,
+            &context.request_id,
+            "The chat to branch from has an invalid id".into(),
+        );
         return QueueCommandOutcome::Continue;
     }
     let _transition = match crate::chat::worktree_lifecycle::try_transition_lock(&session_arc) {
@@ -2138,6 +2178,12 @@ async fn handle_branch_from_chat(
                 "BranchFromChat: up_to_message_id '{}' not found in source chat",
                 up_to_message_id
             );
+            drop(source_session);
+            reject_guard(
+                &mut *session_arc.lock().await,
+                &context.request_id,
+                "The message to branch from is not in the source chat".into(),
+            );
             return QueueCommandOutcome::Continue;
         }
         crate::chat::trajectory_ops::demote_goal_ownership_for_branch(&mut msgs);
@@ -2222,10 +2268,12 @@ async fn handle_branch_from_chat(
             );
             return QueueCommandOutcome::Continue;
         }
-        let Some(validated) =
+        let validated =
             add_thread_worktree_reference(app.clone(), &target_thread.id, &target_thread, worktree)
-                .await
-        else {
+                .await;
+        // A chat whose worktree is gone can be read, and moved elsewhere. So can its copy.
+        let gone = Some(worktree).filter(|worktree| !worktree.root.exists());
+        let Some(validated) = validated.or_else(|| gone.cloned()) else {
             reject_guard(
                 &mut *session_arc.lock().await,
                 &context.request_id,
@@ -2340,6 +2388,7 @@ async fn handle_branch_from_chat(
         for msg in messages_to_copy {
             session.add_message(msg);
         }
+        session.close_tool_calls_left_in_original();
     }
     maybe_save_trajectory_background(app.clone(), session_arc.clone());
     match crate::python_tool::workspace::PythonWorkspace::fork(&app, &source_chat_id, &before.id)
@@ -2486,7 +2535,9 @@ async fn handle_browser_context_decision(
         .inspect(|pending| {
             let settings = session.settings.get_mut().unwrap();
             if let Some(pin) = settings.take_browser(&pending.pending_message_id) {
+                let prompt = pin.request_id.clone();
                 settings.begin_preparation(request_id, pin);
+                session.claim_prompt(&prompt);
             }
         });
         (pending, scope)
@@ -2512,7 +2563,12 @@ async fn handle_browser_context_decision(
         match crate::ext::skill_activation::resolve_chat_pin(&app, &session_arc, pin).await {
             Ok(skill) => Some(skill),
             Err(error) => {
-                reject_unappended_send(&mut *session_arc.lock().await, request_id, error);
+                let mut session = session_arc.lock().await;
+                session.note_prompt_failure(
+                    PromptOutcome::with_code(PromptOutcomeKind::NotStarted, prompt_run::NOT_SENT)
+                        .explained(error.clone()),
+                );
+                reject_unappended_send(&mut session, request_id, error);
                 return QueueCommandOutcome::Continue;
             }
         }
@@ -2552,7 +2608,7 @@ async fn handle_browser_context_decision(
                 "This message lost its admitted Send settings (for example after a restart); resend it".into(),
             );
             session.mark_persisted_runtime_changed();
-            session.set_runtime_state(SessionState::Idle, None);
+            session.idle_unless_waiting_for_work();
             drop(session);
             maybe_save_trajectory_background(app, session_arc);
             return QueueCommandOutcome::Continue;
@@ -2567,7 +2623,7 @@ async fn handle_browser_context_decision(
                     format!("Browser decision was not applied: {reason}"),
                 );
                 session.mark_persisted_runtime_changed();
-                session.set_runtime_state(SessionState::Idle, None);
+                session.idle_unless_waiting_for_work();
                 return QueueCommandOutcome::Continue;
             }
         };
@@ -2698,7 +2754,7 @@ async fn handle_deliver_messages(
             if let Err(error) =
                 crate::tasks::goal::commit_session_task_goal(app.gcx.clone(), &session_arc).await
             {
-                emit_goal_command_error(&mut *session_arc.lock().await, error);
+                emit_goal_command_error(&mut *session_arc.lock().await, &context.request_id, error);
                 return QueueCommandOutcome::Finished;
             }
             maybe_save_trajectory_background(app.clone(), session_arc.clone());
@@ -2706,7 +2762,7 @@ async fn handle_deliver_messages(
         Err(error) => {
             warn!("DeliverMessages rejected: {}", error);
             let mut session = session_arc.lock().await;
-            emit_goal_command_error(&mut session, error);
+            emit_goal_command_error(&mut session, &context.request_id, error);
         }
     }
     QueueCommandOutcome::Finished
@@ -2910,6 +2966,7 @@ async fn handle_user_message(
     {
         let mut session = context.session_arc.lock().await;
         let cancelled = matches!(reason, PromptSendFailure::Cancelled)
+            || session.claimed_prompt_stopped()
             || pin.hook_cancellation.is_cancelled()
             || session.user_interrupt_flag.load(Ordering::Acquire);
         let reason = reason.message();
@@ -3149,6 +3206,9 @@ fn verify_preparing_send(
         })
         .and_then(|_| scope.check(&context.app, session, pin))
         .and_then(|_| {
+            if session.claimed_prompt_stopped() {
+                return Err("Send was interrupted");
+            }
             session
                 .settings
                 .lock()
@@ -3162,6 +3222,13 @@ fn verify_preparing_send(
 }
 
 fn report_appended_send_failure(session: &mut ChatSession, reason: &str) {
+    if session.claimed_prompt_stopped() {
+        return;
+    }
+    session.note_prompt_failure(
+        PromptOutcome::with_code(PromptOutcomeKind::NotStarted, prompt_run::NOT_SENT)
+            .explained(reason),
+    );
     if let Some(id) = session.turn_progress().map(|p| p.turn_id.get()) {
         session.advance_turn_progress(id, refact_chat_api::TurnProgressStage::Blocked);
     }
@@ -3174,7 +3241,7 @@ fn report_appended_send_failure(session: &mut ChatSession, reason: &str) {
         session.compression_reason,
     );
     session.emit(event);
-    session.set_runtime_state(types::SessionState::Idle, None);
+    session.idle_unless_waiting_for_work();
 }
 
 fn needs_explicit_prompt_expansion(content: &serde_json::Value) -> bool {
@@ -3612,6 +3679,7 @@ async fn park_browser_decision(
         .unwrap()
         .park_browser(pending.pending_message_id.clone(), pin);
     session.pending_browser_message = Some(pending);
+    session.park_prompt(request_id);
     session.mark_persisted_runtime_changed();
     session.emit(event);
     session.set_runtime_state(SessionState::WaitingUserInput, None);
@@ -4412,6 +4480,71 @@ mod queued_browser_tests {
                 && event["accepted"] == false;
         }
         assert!(refused);
+    }
+
+    /// One prompt waits for its timer, and the message of a second one is held back until the user
+    /// decides about its browser context.
+    #[tokio::test]
+    async fn giving_up_a_held_message_leaves_the_wait_of_another_prompt() {
+        use tower::ServiceExt;
+
+        for given_up in ["stopped", "interrupted", "restored"] {
+            let chat = format!("browser-beside-a-timer-{given_up}");
+            let (_dir, app, session_arc) = fixture(&chat).await;
+            session_arc.lock().await.pending_browser_message = Some(pending("browser", "second"));
+            park_test_browser_pin(&context(&app, &session_arc, "second"), "browser").await;
+            let timer = Some(Utc::now() + chrono::Duration::hours(1));
+            {
+                let mut session = session_arc.lock().await;
+                session.begin_prompt_for_test("first");
+                session.park_prompt("second-original");
+                session.wake_up_at = timer;
+                session.set_runtime_state(SessionState::WaitingUserInput, None);
+                let settings = session.settings.get_mut().unwrap();
+                match given_up {
+                    "interrupted" => {
+                        let (_, pin) = settings.browser.as_ref().unwrap();
+                        pin.hook_cancellation.cancel();
+                    }
+                    "restored" => settings.browser = None,
+                    _ => {}
+                }
+            }
+            if given_up == "stopped" {
+                let path = format!("/v1/chats/{chat}/queue/second-original?scope=prompt");
+                let request = hyper::Request::delete(path)
+                    .body(hyper::Body::empty())
+                    .unwrap();
+                let router = crate::http::routers::make_refact_http_server(app.clone());
+                let answer = router.oneshot(request).await.unwrap();
+                assert_eq!(answer.status(), hyper::StatusCode::OK);
+            } else {
+                handle_browser_context_decision(
+                    &context(&app, &session_arc, "decision"),
+                    "browser".into(),
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    None,
+                    None,
+                    None,
+                )
+                .await;
+            }
+            let mut session = session_arc.lock().await;
+            assert!(session.pending_browser_message.is_none(), "{given_up}");
+            assert_eq!(session.wake_up_at, timer, "{given_up}");
+            session.settle_prompts();
+            let rows = session.submission_projections();
+            let first = rows.iter().find(|row| row.request_id == "first").unwrap();
+            assert_eq!(
+                (first.waiting, &first.outcome),
+                (Some(refact_chat_api::PromptWait::Timer), &None),
+                "{given_up}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -24,6 +24,7 @@ fn delivery_now_ms() -> u64 {
         .unwrap_or(0)
 }
 use super::config::limits;
+use super::prompt_run;
 use super::trajectories::{task_context_from_task_meta, trajectory_meta_title, TrajectoryEvent};
 use super::types::session_idle_timeout;
 
@@ -169,6 +170,9 @@ impl std::fmt::Display for AutoSubGoalLaneRefusal {
 
 pub(crate) const TOOL_CALL_CUT_OFF_BY_RESTART: &str =
     "Tool call has no result: the engine stopped before it finished. It was not retried; any effects it had are unknown.";
+
+pub(crate) const TOOL_CALL_LEFT_IN_ORIGINAL: &str =
+    "Tool call has no result here: this chat is a copy that ends before it. The call may have run in the original chat, so check its effects before you call it again.";
 
 pub(crate) const TOOL_CALL_SKIPPED_BY_STOP: &str =
     "Tool call not run: the batch stopped before it started. Call it again if it is still needed.";
@@ -342,7 +346,8 @@ pub fn goal_snapshot_from_messages(
         .filter_map(|(index, message)| {
             crate::chat::goal_role::goal_version(message).map(|version| (index, version, message))
         })
-        .max_by_key(|(index, version, _)| (*version, *index))?;
+        .max_by_key(|(index, version, _)| (*version, *index))
+        .filter(|(_, _, message)| !crate::chat::goal_role::is_cleared(message))?;
     let _ = base_index;
     let meta = base.extra.get("goal");
     let prior = existing.filter(|goal| goal.version == version);
@@ -1275,10 +1280,23 @@ impl ChatSession {
         Ok(true)
     }
 
+    pub(crate) fn cancel_pending_question(&mut self, tool_call_id: &str) -> bool {
+        let Some(set) = self.pending_questions.iter_mut().find(|set| {
+            set.tool_call_id == tool_call_id && set.status == PendingQuestionStatus::Pending
+        }) else {
+            return false;
+        };
+        set.status = PendingQuestionStatus::Cancelled;
+        self.increment_version();
+        true
+    }
+
+    /// Of the chat's own agent. A child agent goes on, and what it asks is taken back with its request.
     pub fn cancel_pending_questions(&mut self) -> bool {
         let mut changed = false;
         for set in &mut self.pending_questions {
-            if set.status == PendingQuestionStatus::Pending {
+            let is_of_child = crate::agents::approval::is_user_approval(&set.tool_call_id);
+            if set.status == PendingQuestionStatus::Pending && !is_of_child {
                 set.status = PendingQuestionStatus::Cancelled;
                 changed = true;
             }
@@ -1335,6 +1353,23 @@ impl ChatSession {
         self.execution_cancellation.cancel();
     }
 
+    /// What stopped the last turn, or ended a job of it later, must not reach the next one, which is
+    /// prepared before it begins.
+    pub(super) fn retire_stopped_execution(&mut self) {
+        let is_stopped = self.execution_abort.load(Ordering::SeqCst)
+            || self.execution_cancellation.is_cancelled();
+        if self.turn_depth == 0 && is_stopped {
+            self.begin_execution_origin();
+        }
+    }
+
+    /// The user has stopped what runs. That closed its calls and set the chat's state, and nobody
+    /// would undo what came after it.
+    pub(super) fn is_run_stopped(&self) -> bool {
+        self.execution_abort.load(Ordering::Acquire)
+            && self.user_interrupt_flag.load(Ordering::Acquire)
+    }
+
     pub(super) fn command_queue_at_capacity(&self) -> bool {
         #[cfg(any(test, feature = "test-support"))]
         if let Some(capacity) = self.test_queue_capacity {
@@ -1387,6 +1422,7 @@ impl ChatSession {
             persistence_source: None,
             worker_restore_authority: WorkerRestoreAuthority::Current,
             persistence_binding: None,
+            deleted_elsewhere: false,
             runtime: RuntimeState::default(),
             planner_pause: None,
             planner_pause_revision: 0,
@@ -1605,6 +1641,7 @@ impl ChatSession {
             persistence_source: None,
             worker_restore_authority: WorkerRestoreAuthority::Current,
             persistence_binding: None,
+            deleted_elsewhere: false,
             messages,
             runtime,
             planner_pause: None,
@@ -1842,7 +1879,7 @@ impl ChatSession {
         self.mark_trajectory_dirty();
     }
 
-    fn mark_trajectory_dirty(&mut self) {
+    pub(crate) fn mark_trajectory_dirty(&mut self) {
         self.trajectory_version += 1;
         self.state_changed.notify_waiters();
         let was_dirty = self.trajectory_dirty;
@@ -3084,6 +3121,14 @@ impl ChatSession {
             && self.native_commands_in_flight.load(Ordering::SeqCst) == 0
             && !self.is_pending_wake_up()
             && self.command_queue.is_empty()
+            && self.open_prompt_viewers().is_none()
+    }
+
+    /// Set while somebody watches a chat with an open prompt: whoever waits for the prompt's
+    /// outcome is still served.
+    pub(super) fn open_prompt_viewers(&self) -> Option<&broadcast::Sender<Arc<serde_json::Value>>> {
+        (self.has_open_prompts() && self.ui_event_tx.receiver_count() > 0)
+            .then_some(&self.ui_event_tx)
     }
 
     pub fn is_runner_owned_subagent_view(&self) -> bool {
@@ -3259,6 +3304,7 @@ impl ChatSession {
         self.state_changed.notify_waiters();
         self.delivery_capacity.notify_waiters();
         self.publish_work_metadata();
+        self.finish_prompts_on_close();
         self.runtime.interruption = None;
         self.closed_flag.store(true, Ordering::Relaxed);
         for handle in self.post_turn_task_handles.drain(..) {
@@ -3813,6 +3859,12 @@ impl ChatSession {
             }
         );
         if !progress_only {
+            if self.review_readiness_pending.is_some()
+                && matches!(request.command, ChatCommand::UserMessage { .. })
+            {
+                // That attempt's turn goes on with the message, or without it if it is given up.
+                self.delivery_wake_sources.insert("queue-boundary");
+            }
             self.invalidate_review_readiness();
         }
         if request.priority && !progress_only {
@@ -3926,6 +3978,7 @@ impl ChatSession {
 
     pub(crate) fn append_admitted_input(&mut self, message: ChatMessage) {
         self.add_message_at_boundary(message);
+        self.note_prompt_appended();
     }
 
     fn add_message_at_boundary(&mut self, mut message: ChatMessage) {
@@ -3946,6 +3999,7 @@ impl ChatSession {
                     .get("goal")
                     .and_then(|goal| goal.get("tasks"))
                     .is_some());
+        let affects_goal_plan = crate::chat::goal_role::is_plan_delta(&message);
         let affects_goal = message_affects_goal_projection(&message);
         if affects_goal {
             if let Some(controls) = &mut self.task_goal_messages {
@@ -3977,6 +4031,8 @@ impl ChatSession {
         self.touch();
         if affects_goal_tasks {
             self.emit_snapshot();
+        } else if affects_goal_plan && self.task_goal_messages.is_none() {
+            self.emit_goal_status();
         }
     }
 
@@ -5478,6 +5534,7 @@ impl ChatSession {
 
             self.increment_version();
             self.touch();
+            self.note_prompt_history_changed();
             return Some(idx);
         }
         None
@@ -5503,6 +5560,7 @@ impl ChatSession {
             );
             self.increment_version();
             self.touch();
+            self.note_prompt_history_changed();
         }
     }
 
@@ -5613,6 +5671,7 @@ impl ChatSession {
         }
 
         self.runtime.state = state;
+        self.note_prompt_running();
         self.runtime.paused = state == SessionState::Paused;
         self.runtime.error = error.clone();
         self.runtime.queued_items = self.build_queued_items();
@@ -5647,6 +5706,7 @@ impl ChatSession {
         if state != SessionState::Paused && (was_paused || had_pause_reasons) {
             self.complete_confirmation_wait();
             self.runtime.pause_reasons.clear();
+            self.runtime.pause_id = None;
             self.runtime.auto_approved_tool_ids.clear();
             self.runtime.accepted_tool_ids.clear();
             self.runtime.paused_message_index = None;
@@ -5736,6 +5796,8 @@ impl ChatSession {
                 total_cache_read_tokens: None,
                 total_cache_creation_tokens: None,
                 total_cost_usd: None,
+                archived: None,
+                unused: Some(!self.messages.iter().any(super::unused::is_use)),
             };
             let _ = tx.send(event);
         }
@@ -5794,6 +5856,9 @@ impl ChatSession {
                 && !(self.wait_tool_window_active && self.has_pending_tool_result_window()))
                 || matches!(self.command_queue[index].command, ChatCommand::Abort {}))
         {
+            if !matches!(self.command_queue[index].command, ChatCommand::Abort {}) {
+                self.stop_prompts(prompt_run::cancelled(prompt_run::SUPERSEDED));
+            }
             self.abort_stream();
             self.clear_pending_tool_calls_for_interruption();
         }
@@ -5882,6 +5947,9 @@ impl ChatSession {
                 && !(self.wait_tool_window_active && self.has_pending_tool_result_window()))
                 || matches!(request.command, ChatCommand::Abort {}))
         {
+            if !matches!(request.command, ChatCommand::Abort {}) {
+                self.stop_prompts(prompt_run::cancelled(prompt_run::SUPERSEDED));
+            }
             self.abort_stream();
             self.clear_pending_tool_calls_for_interruption();
         }
@@ -5966,10 +6034,12 @@ impl ChatSession {
             })
             .collect();
         self.runtime.pause_reasons = reasons.clone();
+        self.runtime.pause_id = Some(Uuid::new_v4().to_string());
         self.runtime.auto_approved_tool_ids = auto_approved_ids;
         self.runtime.accepted_tool_ids.clear();
         self.runtime.paused_message_index = message_index;
         self.emit(ChatEvent::PauseRequired {
+            pause_id: self.runtime.pause_id.clone(),
             reasons,
         });
         self.set_runtime_state(SessionState::Paused, None);
@@ -5979,7 +6049,7 @@ impl ChatSession {
         if self.runtime.interruption.is_some() || self.runner_lease.is_some() {
             return None;
         }
-        if self.yield_to_queued_commands_at_boundary() {
+        if self.yield_next_step() || self.prompt_turn_stopped() {
             return None;
         }
         if self.planner_pause_at_boundary() {
@@ -6000,6 +6070,7 @@ impl ChatSession {
         self.delivery_wake_sources.remove("queue-boundary");
         self.abort_flag.store(false, Ordering::SeqCst);
         self.user_interrupt_flag.store(false, Ordering::SeqCst);
+        self.begin_prompt_step();
         let message_id = Uuid::new_v4().to_string();
         self.draft_message = Some(ChatMessage {
             message_id: message_id.clone(),
@@ -6193,6 +6264,10 @@ impl ChatSession {
         self.stream_started_at = None;
         if let Some(mut draft) = self.draft_message.take() {
             let should_keep_draft = has_displayable_assistant_content(&draft);
+            self.note_prompt_reply(
+                finish_reason.as_deref(),
+                should_keep_draft.then_some(&draft),
+            );
 
             self.emit(ChatEvent::StreamFinished {
                 message_id: draft.message_id.clone(),
@@ -6335,7 +6410,11 @@ impl ChatSession {
             draft
                 .extra
                 .insert("_ui_only".into(), serde_json::Value::Bool(true));
-            if !draft.content.content_text_only().is_empty() {
+            if draft.content.content_text_only().is_empty() {
+                self.emit(ChatEvent::MessageRemoved {
+                    message_id: draft.message_id,
+                });
+            } else {
                 self.add_message(draft);
             }
         }
@@ -6430,6 +6509,7 @@ impl ChatSession {
         }
         self.preserve_interrupted_recovery_output();
         let notice = self.add_recovery_notice(code, delivery, message);
+        self.note_prompt_undelivered(code, delivery, message);
         self.drop_turn_settings();
         self.set_runtime_state(SessionState::Idle, None);
         self.queue_notify.notify_one();
@@ -6641,12 +6721,19 @@ impl ChatSession {
         self.task_agent_error = Some(error);
     }
 
+    /// Stop: the current turn, goal pursuit and every Send that still waits in the queue.
     pub(crate) fn apply_priority_abort(&mut self) {
+        self.settings.get_mut().unwrap().cancel_prompt_hooks();
+        self.apply_turn_abort();
+    }
+
+    /// Stop, except that the Sends in the queue still run.
+    pub(crate) fn apply_turn_abort(&mut self) {
         let active_action = self.turn_depth != 0
             || self.runtime.state == refact_chat_api::SessionState::ExecutingTools
             || self.draft_message.is_some();
         self.interrupt_run(true);
-        if !active_action {
+        if !active_action && !self.stopped_early() {
             // The synchronous abort endpoint can be called between actions. Its response means
             // that cancellation is complete, so it cannot remain latched onto a later turn.
             self.abort_flag.store(false, Ordering::SeqCst);
@@ -6669,8 +6756,9 @@ impl ChatSession {
             self.abort_flag.load(Ordering::SeqCst),
             self.user_interrupt_flag.load(Ordering::SeqCst),
         );
+        self.settings.get_mut().unwrap().cancel_prompt_hooks();
         self.interrupt_run(false);
-        if between_runs {
+        if between_runs && !self.stopped_early() {
             // No turn ends to clear these again, and stopping a run never holds goal pursuit.
             self.abort_flag.store(latched.0, Ordering::SeqCst);
             self.user_interrupt_flag.store(latched.1, Ordering::SeqCst);
@@ -6678,7 +6766,6 @@ impl ChatSession {
     }
 
     fn interrupt_run(&mut self, suppress_wakes: bool) {
-        self.settings.get_mut().unwrap().cancel_prompt_hooks();
         if let Some(budget) = &self.recovery_budget {
             budget.cancel();
         }
@@ -6795,6 +6882,7 @@ impl ChatSession {
     }
 
     pub fn abort_stream(&mut self) {
+        self.stop_prompts(prompt_run::cancelled(prompt_run::STOPPED));
         self.invalidate_instant_enrichment();
         self.invalidate_review_readiness();
         self.advance_current_turn_progress(refact_chat_api::TurnProgressStage::Cancelled);
@@ -6827,6 +6915,10 @@ impl ChatSession {
 
     pub(crate) fn close_tool_calls_cut_off_by_restart(&mut self) -> usize {
         self.close_pending_tool_calls(TOOL_CALL_CUT_OFF_BY_RESTART)
+    }
+
+    pub(crate) fn close_tool_calls_left_in_original(&mut self) {
+        self.close_pending_tool_calls(TOOL_CALL_LEFT_IN_ORIGINAL);
     }
 
     pub(crate) fn close_tool_calls_skipped_by_stop(
@@ -6933,6 +7025,8 @@ impl ChatSession {
                 total_cache_read_tokens: None,
                 total_cache_creation_tokens: None,
                 total_cost_usd: None,
+                archived: None,
+                unused: Some(!self.messages.iter().any(super::unused::is_use)),
             };
             let _ = tx.send(event);
         }
@@ -7050,6 +7144,7 @@ impl ChatSession {
                 // so the caller can publish exactly one non-idle/idle transition.
             } else {
                 self.emit(ChatEvent::PauseRequired {
+                    pause_id: self.runtime.pause_id.clone(),
                     reasons: self.runtime.pause_reasons.clone(),
                 });
                 let event = self.runtime_update_event(
@@ -8110,6 +8205,7 @@ mod tests {
             policy: Vec::new(),
             aliases: refact_tool_api::build_registry_from_names(&names),
             mode_scope: None,
+            chat_mcp: None,
         })
     }
 
@@ -10135,6 +10231,83 @@ mod tests {
             );
         }
 
+        /// How the goal is told to the clients when `update` lands, with the text of its plan.
+        fn announced(
+            session: &mut ChatSession,
+            update: Vec<ChatMessage>,
+        ) -> Vec<(&'static str, String)> {
+            let mut events = session.subscribe();
+            let delivery = PendingDelivery::new(update, PushMode::Append, "test", false);
+            session.enqueue_delivery(delivery).unwrap();
+            std::iter::from_fn(|| events.try_recv().ok())
+                .filter_map(|json| {
+                    let envelope: EventEnvelope = serde_json::from_str(&json).unwrap();
+                    let (kind, goal) = match envelope.event {
+                        ChatEvent::Snapshot {
+                            goal, ..
+                        } => ("snapshot", goal),
+                        ChatEvent::RuntimeUpdated {
+                            goal_projection: Some(projection),
+                            ..
+                        } => ("status", projection.goal),
+                        _ => return None,
+                    };
+                    let plan = goal.and_then(|goal| goal.plan).unwrap_or_default();
+                    Some((kind, plan.content))
+                })
+                .collect()
+        }
+
+        fn plan_update(session: &ChatSession, plan: serde_json::Value) -> Vec<ChatMessage> {
+            let plan = serde_json::from_value(plan).unwrap();
+            crate::chat::goal_role::prepare_goal_update(session, None, Some(&plan), "test").unwrap()
+        }
+
+        #[test]
+        fn a_change_of_the_plan_is_announced_at_once_whatever_the_goal_does() {
+            for status in [GoalStatus::Active, GoalStatus::Paused] {
+                let mut session = make_session();
+                install(&mut session);
+                session.goal_set_status(status);
+
+                let update = plan_update(&session, json!({"content": "1. Look"}));
+                let told = announced(&mut session, update);
+                assert_eq!(told, [("status", "1. Look".to_string())], "{status:?}");
+
+                let update = plan_update(&session, json!({"note": "2. Fix"}));
+                let told = announced(&mut session, update);
+                let [("status", plan)] = &told[..] else {
+                    panic!("{status:?}: {told:?}");
+                };
+                assert!(
+                    plan.contains("1. Look") && plan.contains("2. Fix"),
+                    "{plan}"
+                );
+                assert_eq!(session.goal.as_ref().unwrap().status, status);
+            }
+        }
+
+        #[test]
+        fn a_change_of_the_goal_is_announced_only_once() {
+            let mut session = make_session();
+            install(&mut session);
+            let goal = session.messages[0].message_id.clone();
+            let update = plan_update(&session, json!({"content": "1. Look"}));
+            announced(&mut session, update);
+
+            let tasks = json!({"target": "tasks", "goal_id": goal, "tasks": []});
+            let tasks = crate::chat::internal_roles::goal_delta("test", tasks, "");
+            let told = announced(&mut session, vec![tasks]);
+            assert_eq!(told, [("snapshot", "1. Look".to_string())]);
+
+            // The commit of the task has told it already.
+            session.task_goal_messages = Some(session.messages.clone());
+            let update = plan_update(&session, json!({"note": "2. Fix"}));
+            assert!(announced(&mut session, update).is_empty());
+            let plan = session.goal.as_ref().unwrap().plan.as_ref().unwrap();
+            assert!(plan.content.contains("2. Fix"), "{}", plan.content);
+        }
+
         #[test]
         fn rebuild_preserves_live_stop_over_pinned_meta() {
             let mut session = make_session();
@@ -11552,6 +11725,30 @@ mod tests {
         assert!(found_removed);
     }
 
+    /// Otherwise clients keep a message that the chat does not have.
+    #[test]
+    fn an_interrupted_answer_without_text_is_removed() {
+        let mut session = make_session();
+        let mut rx = session.subscribe();
+        session.start_stream();
+        session.preserve_interrupted_recovery_output();
+        assert!(session.messages.is_empty());
+        let (mut begun, mut removed) = (Vec::new(), Vec::new());
+        while let Ok(json) = rx.try_recv() {
+            match serde_json::from_str::<EventEnvelope>(&json).map(|envelope| envelope.event) {
+                Ok(ChatEvent::StreamStarted {
+                    message_id,
+                }) => begun.push(message_id),
+                Ok(ChatEvent::MessageRemoved {
+                    message_id,
+                }) => removed.push(message_id),
+                _ => {}
+            }
+        }
+        assert_eq!(begun.len(), 1);
+        assert_eq!(removed, begun);
+    }
+
     #[test]
     fn test_finish_stream_with_error_trims_empty_draft() {
         let mut session = make_session();
@@ -12344,6 +12541,7 @@ mod tests {
             tool_call_id: "tc2".into(),
             integr_config_path: None,
         });
+        session.runtime.pause_id = Some("asked".into());
         session.set_runtime_state(SessionState::Paused, None);
         let mut rx = session.subscribe();
         let before = session.last_activity;
@@ -12371,8 +12569,11 @@ mod tests {
                     saw_runtime_updated = true;
                 }
                 ChatEvent::PauseRequired {
+                    pause_id,
                     reasons,
                 } => {
+                    // The rest of the same ask.
+                    assert_eq!(pause_id.as_deref(), Some("asked"));
                     assert_eq!(reasons.len(), 1);
                     assert_eq!(reasons[0].tool_call_id, "tc2");
                     saw_pause_required = true;

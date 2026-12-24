@@ -1,5 +1,9 @@
 //! Exact approval of automation revisions. Command automations additionally require a human receipt.
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
@@ -137,17 +141,28 @@ pub(crate) async fn runtime(
     let project = tokio::fs::canonicalize(&rt.root)
         .await
         .map_err(|e| e.to_string())?;
-    if let Some(scope) = scope {
-        if tokio::fs::canonicalize(scope)
-            .await
-            .map_err(|e| e.to_string())?
-            != project
-        {
-            return Err("automation project does not match execution scope".into());
-        }
-    }
+    check_chat_folder(scope.as_deref(), &project).await?;
     Ok((app, chat_id, project, rt.generic.clone()))
 }
+
+/// Automations belong to the project and run there, whichever chat manages them.
+pub(crate) async fn check_chat_folder(scope: Option<&Path>, project: &Path) -> Result<(), String> {
+    let Some(folder) = scope else {
+        return Ok(());
+    };
+    let folder = tokio::fs::canonicalize(folder)
+        .await
+        .map_err(|e| e.to_string())?;
+    if folder == project {
+        return Ok(());
+    }
+    Err(format!(
+        "Automations run in the project {}, but this chat works in {}. Schedule a prompt or a command for this chat instead (action=create), or manage automations from a chat that works in the project.",
+        project.display(),
+        folder.display()
+    ))
+}
+
 fn check(
     rt: &super::generic_runtime::GenericAutomationRuntime,
     args: &ApprovalArgs,

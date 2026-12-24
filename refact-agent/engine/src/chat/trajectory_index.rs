@@ -476,6 +476,9 @@ pub struct TrajectoryIndexEntry {
     pub model: String,
     pub mode: String,
     pub message_count: usize,
+    /// Absent in an entry of an older engine, and in the journal until the entry is hydrated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unused: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub authors: Vec<refact_chat_api::ChatAuthor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -657,6 +660,7 @@ fn encode_journal_record(mut payload: TrajectoryIndexJournalPayload) -> Result<V
         entry.recovery_state = None;
         entry.recovery_projection_version = 0;
         entry.recovery_projection_error = false;
+        entry.unused = None;
     }
     let checksum = journal_payload_checksum(&payload)?;
     let record = TrajectoryIndexJournalRecord {
@@ -3609,6 +3613,7 @@ pub(crate) fn entry_from_owned_trajectory_value(
         .map_err(|e| format!("Failed to parse trajectory {:?}: {e}", path))?;
     let metrics = crate::chat::trajectories::TrajectoryMetrics {
         authors: super::author::saved_authors(&data.messages),
+        used: data.messages.iter().any(super::unused::is_use_saved),
         line_changes: calculate_line_changes_from_messages(&data.messages),
         task_progress: calculate_task_progress_from_messages(&data.messages),
         token_totals: calculate_token_totals_from_messages(&data.messages),
@@ -3783,6 +3788,7 @@ fn entry_from_trajectory_metadata(
         model: data.model,
         mode: data.mode,
         message_count,
+        unused: Some(!metrics.used),
         authors: metrics.authors.clone(),
         parent_id,
         link_type,
@@ -3830,6 +3836,18 @@ struct TrajectoryRecoveryProjection {
     id: String,
     #[serde(default)]
     recovery: Option<serde_json::Value>,
+    #[serde(default)]
+    messages: Vec<MessageKind>,
+}
+
+#[derive(Deserialize)]
+struct MessageKind {
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    tool_call_id: Option<String>,
+    #[serde(default)]
+    event: Option<serde_json::Value>,
 }
 
 fn hydrate_unchanged_recovery_projection(
@@ -3859,6 +3877,13 @@ fn hydrate_unchanged_recovery_projection(
     hydrated.recovery_state = recovery_state;
     hydrated.recovery_projection_error = recovery_projection_error;
     hydrated.recovery_projection_version = RECOVERY_PROJECTION_VERSION;
+    hydrated.unused = Some(projection.messages.iter().all(|message| {
+        super::unused::is_setup_note(
+            message.role.as_deref(),
+            message.tool_call_id.as_deref(),
+            message.event.as_ref(),
+        )
+    }));
     Some(hydrated)
 }
 
@@ -5036,6 +5061,8 @@ pub fn meta_from_entry(entry: &TrajectoryIndexEntry) -> TrajectoryMeta {
         total_cache_creation_tokens: entry.total_cache_creation_tokens,
         total_cost_usd: entry.total_cost_usd,
         alias: None,
+        unused: entry.unused.unwrap_or(entry.message_count == 0),
+        archived: false,
         source,
     }
 }
@@ -6849,6 +6876,43 @@ mod tests {
             replay.records[0].upserts[0].work_ref.is_none(),
             "journal replay without a reference must remain unresolved"
         );
+    }
+
+    #[tokio::test]
+    async fn a_replayed_entry_learns_again_whether_its_chat_was_used() {
+        let note = |id| json!({"role":"cd_instruction","content":"note","tool_call_id":id});
+        let event = |kind| json!({"role":"event","content":"note","event":{"subkind":kind}});
+        for (note, unused) in [
+            (note("worktree_enabled"), true),
+            (note(""), false),
+            (event("mode_switch"), true),
+            (event("system_notice"), false),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path();
+            let path = write_trajectory(dir, "chat", "Chat", "agent").await;
+            let mut saved: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&path).await.unwrap()).unwrap();
+            saved["messages"] = json!([note]);
+            fs::write(&path, saved.to_string()).await.unwrap();
+            let entry = entry_for_path(dir, &path).await;
+            assert_eq!(entry.unused, Some(unused));
+            let bytes = encode_journal_record(TrajectoryIndexJournalPayload {
+                seq: 1,
+                writer_id: "new".into(),
+                ts_ms: 1,
+                updated_at: "now".into(),
+                upserts: vec![entry],
+                removes: vec![],
+                skipped: None,
+            })
+            .unwrap();
+            let replay = scan_trajectory_index_journal(&bytes).unwrap();
+            let replayed = &replay.records[0].upserts[0];
+            assert_eq!(replayed.unused, None, "older engines verify the journal");
+            let hydrated = hydrate_unchanged_recovery_projection(dir, replayed).unwrap();
+            assert_eq!(hydrated.unused, Some(unused));
+        }
     }
 
     #[tokio::test]

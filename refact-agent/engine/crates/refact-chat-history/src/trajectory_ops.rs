@@ -2,7 +2,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
-use refact_core::chat_types::{ChatContent, ChatMessage, ContextFile};
+use refact_core::chat_types::{
+    ChatContent, ChatMessage, ContextFile, AT_COMMAND_RESULT_EXTRA_KEY, DELIVERY_EXTRA_KEY,
+    REBUILT_SUMMARY_EXTRA_KEY,
+};
 use refact_core::provider_types::ImageTokenMode;
 
 use refact_chat_api::diagnostics::is_never_model_visible;
@@ -143,7 +146,12 @@ fn preserve_hidden_role_extra(msg: &ChatMessage) -> serde_json::Map<String, serd
         "plan" => preserve_extra_key(&msg.extra, "plan"),
         "goal" => preserve_extra_key(&msg.extra, "goal"),
         "event" => preserve_extra_key(&msg.extra, "event"),
-        "user" => preserve_extra_key(&msg.extra, "author"),
+        "user" => {
+            let mut extra = preserve_extra_key(&msg.extra, "author");
+            // It tells that a script wrote the text, whose @-commands are literal.
+            extra.extend(preserve_extra_key(&msg.extra, DELIVERY_EXTRA_KEY));
+            extra
+        }
         "diff" | "tool" => preserve_extra_key(&msg.extra, "edit_result"),
         COMPRESSION_REPORT_ROLE => preserve_extra_key(&msg.extra, "compression_report"),
         "assistant" => preserve_assistant_compression_extra(msg),
@@ -154,6 +162,10 @@ fn preserve_hidden_role_extra(msg: &ChatMessage) -> serde_json::Map<String, serd
     }
     if let Some(source) = msg.extra.get("launch_context_source") {
         extra.insert("launch_context_source".to_string(), source.clone());
+    }
+    // Without them the @-commands of earlier messages would run again.
+    for key in [AT_COMMAND_RESULT_EXTRA_KEY, REBUILT_SUMMARY_EXTRA_KEY] {
+        extra.extend(preserve_extra_key(&msg.extra, key));
     }
     extra
 }
@@ -1876,6 +1888,35 @@ mod tests {
             selected[0].extra["launch_context_source"],
             message.extra["launch_context_source"]
         );
+    }
+
+    #[test]
+    fn copies_keep_what_decides_whether_at_commands_run() {
+        let marked = |role: &str, key: &str, mark: serde_json::Value| {
+            let mut message = ChatMessage::new(role.into(), "@file a.md".into());
+            message.extra.insert(key.into(), mark);
+            message
+        };
+        let result = marked(
+            "context_file",
+            AT_COMMAND_RESULT_EXTRA_KEY,
+            serde_json::json!(true),
+        );
+        let summary = marked("user", REBUILT_SUMMARY_EXTRA_KEY, serde_json::json!({}));
+        let source = serde_json::json!({"source": "engine.chats.send"});
+        let script = marked("user", DELIVERY_EXTRA_KEY, source);
+        let extras = |messages: &[ChatMessage]| {
+            let extras = messages.iter().map(|message| message.extra.clone());
+            extras.collect::<Vec<_>>()
+        };
+        let mut chat = vec![result, summary, script];
+        let known = extras(&chat);
+        for message in &mut chat {
+            message.extra.insert("transient".into(), true.into());
+        }
+        assert_eq!(extras(&sanitize_messages_for_new_thread(&chat)), known);
+        sanitize_messages_for_model_switch(&mut chat);
+        assert_eq!(extras(&chat), known);
     }
 
     #[test]

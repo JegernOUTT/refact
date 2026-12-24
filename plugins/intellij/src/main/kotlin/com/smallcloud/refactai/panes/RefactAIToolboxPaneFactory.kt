@@ -152,7 +152,7 @@ class RefactAIToolboxPaneFactory : ToolWindowFactory {
     }
 
     companion object {
-        private val panesKey = Key.create<ChatPanes>("refact.panes")
+        internal val panesKey = Key.create<ChatPanes>("refact.panes")
         fun chatForProject(project: Project): ChatPanes? {
             val tw = ToolWindowManager.getInstance(project).getToolWindow("Refact")
             return tw?.contentManager?.contents?.firstOrNull()?.getUserData(panesKey)

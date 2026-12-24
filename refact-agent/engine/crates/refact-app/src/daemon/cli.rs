@@ -2195,7 +2195,7 @@ async fn restart_daemon(json_output: bool, out: &mut dyn Write) -> Result<i32, C
         .await
         .map_err(|error| CliError::runtime(error.to_string()))?
     {
-        match client::ping_daemon(&info).await {
+        match client::upgrade_target_status(&info).await {
             DaemonPingStatus::Alive => {
                 client::shutdown_daemon(&info, "restart")
                     .await
@@ -2237,7 +2237,7 @@ async fn stop_daemon(json_output: bool, out: &mut dyn Write) -> Result<i32, CliE
     else {
         return print_daemon_not_running(json_output, out, "missing");
     };
-    match client::ping_daemon(&info).await {
+    match client::upgrade_target_status(&info).await {
         DaemonPingStatus::Alive => {}
         DaemonPingStatus::NotRunning {
             ..
@@ -4108,6 +4108,75 @@ mod tests {
         let mut out = Vec::new();
         assert_eq!(stop_daemon(false, &mut out).await.unwrap(), 0);
         assert_eq!(String::from_utf8(out).unwrap(), "daemon stopped\n");
+        assert_eq!(task.await.unwrap(), 0);
+    }
+
+    /// A daemon from before the event bus is running. Once it is told to stop, `next` is there in
+    /// its place.
+    async fn publish_pre_bus_daemon(
+        next: Option<DaemonInfo>,
+    ) -> tokio_util::task::AbortOnDropHandle<()> {
+        use axum::routing::{get, post};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let old = DaemonInfo {
+            pid: 4242,
+            version: "8.6.4".into(),
+            ..daemon_info(listener.local_addr().unwrap().port())
+        };
+        let status = json!({"pid": old.pid, "version": old.version});
+        let path = crate::daemon::paths::daemon_json_path();
+        crate::daemon::state::write_daemon_info_atomic(&path, &old)
+            .await
+            .unwrap();
+        let app = axum::Router::new()
+            .route(
+                "/daemon/v1/status",
+                get(move || async move { axum::Json(status) }),
+            )
+            .route(
+                "/daemon/v1/shutdown",
+                post(move || async move {
+                    match next {
+                        Some(next) => crate::daemon::state::write_daemon_info_atomic(&path, &next)
+                            .await
+                            .unwrap(),
+                        None => tokio::fs::remove_file(&path).await.unwrap(),
+                    }
+                    axum::Json(json!({"success": true}))
+                }),
+            );
+        let server = axum::Server::from_tcp(listener)
+            .unwrap()
+            .serve(app.into_make_service());
+        tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            let _ = server.await;
+        }))
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(daemon)]
+    async fn a_daemon_from_before_the_event_bus_can_be_stopped_and_restarted() {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let config_dir = tempfile::tempdir().unwrap();
+        let Some(_guard) = EnvGuard::set(cache_dir.path(), config_dir.path()) else {
+            return;
+        };
+        let _old = publish_pre_bus_daemon(None).await;
+        let mut out = Vec::new();
+        assert_eq!(stop_daemon(false, &mut out).await.unwrap(), 0);
+        assert_eq!(String::from_utf8(out).unwrap(), "daemon stopped\n");
+
+        let (info, task) = start_test_daemon(&cache_dir).await;
+        let _old = publish_pre_bus_daemon(Some(info.clone())).await;
+        let mut out = Vec::new();
+        assert_eq!(restart_daemon(false, &mut out).await.unwrap(), 0);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!("daemon restarted: pid {}, port {}\n", info.pid, info.port)
+        );
+        client::shutdown_daemon(&info, "test").await.unwrap();
         assert_eq!(task.await.unwrap(), 0);
     }
 

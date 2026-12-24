@@ -42,6 +42,8 @@ import {
   type WorkspaceRoots,
 } from "./pythonDisplay";
 import { callsTokens } from "./scriptDisplayHelpers";
+import { visibleText } from "./safeText";
+import { useOverflow } from "./useOverflow";
 import styles from "./PythonTool.module.css";
 
 /**
@@ -101,7 +103,7 @@ export function ClampedText({
 /**
  * Full text in a scrollable block of bounded height; nothing is hidden behind
  * a click. Used for what an approval would run. When the text is taller than
- * the block, a muted line says how many lines there are in total.
+ * the block, a muted line says so, because its scrollbar may be out of sight.
  */
 export function ScrollText({
   text,
@@ -116,18 +118,26 @@ export function ScrollText({
     () => clampLines(text, visibleLines),
     [text, visibleLines],
   );
+  const shown = useMemo(() => visibleText(text), [text]);
+  const block = useRef<HTMLPreElement>(null);
+  const overflows = useOverflow(block, shown);
+  const scrolls = total.clipped || overflows;
   return (
     <div className={styles.clamped}>
       <pre
+        ref={block}
         className={classNames(styles.pre, styles.scrollPre)}
+        role="group"
         aria-label={label}
-        tabIndex={total.clipped ? 0 : undefined}
+        tabIndex={scrolls ? 0 : undefined}
       >
-        {text}
+        {shown}
       </pre>
-      {total.clipped && (
+      {scrolls && (
         <span className={styles.scrollNote}>
-          {total.total} lines · scroll to see all
+          {total.clipped
+            ? `${total.total} lines · scroll to see all`
+            : "Scroll to see all"}
         </span>
       )}
     </div>

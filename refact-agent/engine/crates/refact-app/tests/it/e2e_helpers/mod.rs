@@ -161,6 +161,15 @@ impl DaemonProcess {
         bus
     }
 
+    /// Waits for the end of a daemon that was told to go.
+    #[cfg(target_os = "linux")]
+    pub async fn ended(mut self) {
+        tokio::time::timeout(SHUTDOWN_OBSERVATION, self.child.wait())
+            .await
+            .expect("the daemon does not end")
+            .expect("reap owned daemon");
+    }
+
     pub async fn shutdown(mut self) {
         let _ = self
             .post_json("/daemon/v1/shutdown", json!({"reason": "test"}))

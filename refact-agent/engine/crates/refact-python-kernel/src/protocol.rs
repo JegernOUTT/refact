@@ -482,8 +482,12 @@ mod tests {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WriteOriginal {
     Missing,
-    File { capture_path: String },
+    File {
+        capture_path: String,
+    },
     TooLarge,
+    /// A symbolic link. Nobody looked at what it points to.
+    Link,
 }
 
 fn is_empty_object(value: &Value) -> bool {

@@ -59,11 +59,13 @@ function prose(text: string, startsLine: boolean): string {
 }
 
 function questionPreview(text: string): string {
+  // Prose, and then for each code block its fence, its text and the prose behind it.
   return text
-    .split(/```(?:[\w-]+\n)?([\s\S]*?)```/)
-    .map((part, index) =>
-      index % 2 === 1 ? ` ${part} ` : prose(part, index === 0),
-    )
+    .split(/(`{3,})(?:[\w-]+\n)?([\s\S]*?)\1/)
+    .map((part, index) => {
+      if (index % 3 === 1) return "";
+      return index % 3 === 2 ? ` ${part} ` : prose(part, index === 0);
+    })
     .join("")
     .replace(/\s+/g, " ")
     .trim()

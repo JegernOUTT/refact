@@ -33,6 +33,7 @@ pub mod http {
         pub mod v1 {
             pub use refact_lsp::http::routers::v1::*;
 
+            pub(crate) mod chat_mcp_leases;
             pub mod mcp_config_sharing;
             pub(crate) mod mcp_interactions;
             pub(crate) mod mcp_marketplace;

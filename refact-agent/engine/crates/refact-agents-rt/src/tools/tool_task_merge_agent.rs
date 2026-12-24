@@ -834,7 +834,10 @@ async fn merge_registered_task_worktree(
     } else {
         (task_meta.base_branch, task_meta.base_commit)
     };
-    let target_branch = base_branch.clone().ok_or("Task has no base branch set")?;
+    let target_branch = base_branch.clone().ok_or_else(|| {
+        let reason = registered.meta.no_merge_target();
+        format!("{reason} `merge_agent` takes no `target_branch`, so ask the user to merge it.")
+    })?;
     let diff = crate::worktrees::git::diff_for_path(
         &registered.meta.root,
         base_commit.as_deref(),

@@ -315,17 +315,58 @@ pub struct WorktreeRegistryRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(from = "StoredRegistry", into = "StoredRegistry")]
 pub struct WorktreeRegistry {
-    #[serde(default = "default_registry_schema_version")]
     pub schema_version: u32,
+    pub source_workspace_root: PathBuf,
+    pub project_hash: String,
+    pub records: Vec<WorktreeRegistryRecord>,
+}
+
+/// The registry's file. Versions that do not know adopted worktrees refuse the whole registry for
+/// one record outside its directory, so those records have a list that such versions do not read.
+#[derive(Serialize, Deserialize)]
+struct StoredRegistry {
+    #[serde(default = "default_registry_schema_version")]
+    schema_version: u32,
     #[serde(
         serialize_with = "serialize_path",
         deserialize_with = "deserialize_path"
     )]
-    pub source_workspace_root: PathBuf,
-    pub project_hash: String,
+    source_workspace_root: PathBuf,
+    project_hash: String,
     #[serde(default)]
-    pub records: Vec<WorktreeRegistryRecord>,
+    records: Vec<WorktreeRegistryRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    adopted: Vec<WorktreeRegistryRecord>,
+}
+
+impl From<StoredRegistry> for WorktreeRegistry {
+    fn from(mut stored: StoredRegistry) -> Self {
+        stored.records.append(&mut stored.adopted);
+        Self {
+            schema_version: stored.schema_version,
+            source_workspace_root: stored.source_workspace_root,
+            project_hash: stored.project_hash,
+            records: stored.records,
+        }
+    }
+}
+
+impl From<WorktreeRegistry> for StoredRegistry {
+    fn from(registry: WorktreeRegistry) -> Self {
+        let (adopted, records) = registry
+            .records
+            .into_iter()
+            .partition(|record| record.meta.is_adopted());
+        Self {
+            schema_version: registry.schema_version,
+            source_workspace_root: registry.source_workspace_root,
+            project_hash: registry.project_hash,
+            records,
+            adopted,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

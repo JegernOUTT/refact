@@ -15,8 +15,8 @@ use crate::at_commands::at_file::return_one_candidate_or_a_good_error;
 use crate::call_validation::{ChatContent, ChatMessage, ContextEnum};
 use crate::exec::types::normalize_workspace_path;
 use crate::exec::command_policy::{
-    build_exec_request, prepare_managed_cache, CommandKind, CommandPolicyInput, ExecSource,
-    ManagedCacheDecision,
+    bind_to_worktree, build_exec_request, prepare_managed_cache, CommandKind, CommandPolicyInput,
+    ExecSource, ManagedCacheDecision,
 };
 use crate::exec::{
     sanitize_short_description, ExecOutputChunk, ExecOutputStream, ExecOwnerMeta,
@@ -378,6 +378,7 @@ impl Tool for ToolShell {
         if tty {
             request = request.with_pty_size(TOOL_PTY_ROWS, TOOL_PTY_COLS);
         }
+        request = bind_to_worktree(request, execution_scope.as_ref());
         if !parsed.run_in_background {
             request = request.with_abort_flag(abort_flag.clone());
             if let Some(timeout) = timeout {
@@ -491,6 +492,7 @@ impl Tool for ToolShell {
         request.execution_guard = Some(scope_guard.clone());
         request = request.with_abort_flag(abort_flag);
         request.return_after_monitor_attach = !parsed.run_in_background;
+        request.lent_env = crate::wiring::integrations::chat_command_env(&ccx).await;
         let mut result = match exec_registry.spawn(request).await {
             Ok(result) => result,
             Err(error) => {

@@ -11,7 +11,11 @@ import { useAppearance } from "../../hooks/useAppearance";
 import { MermaidBlock } from "./MermaidBlock";
 import { SvgBlock } from "./SvgBlock";
 import { ArtifactBlock } from "./ArtifactBlock";
-import { ARTIFACT_LANGUAGES, DIAGRAM_LANGUAGES } from "./renderUtils";
+import {
+  ARTIFACT_LANGUAGES,
+  DIAGRAM_LANGUAGES,
+  stripShikiBackground,
+} from "./renderUtils";
 
 export type MarkdownControls = {
   onCopyClick: (str: string) => void;
@@ -202,13 +206,6 @@ function extractCodeContent(html: string): string {
     return codeMatch[1];
   }
   return html.replace(/<\/?pre[^>]*>/gi, "").replace(/<\/?code[^>]*>/gi, "");
-}
-
-function stripShikiBackground(html: string): string {
-  return html
-    .replace(/style="[^"]*background-color:[^;"]*;?/gi, 'style="')
-    .replace(/style="[^"]*background:[^;"]*;?/gi, 'style="')
-    .replace(/style="\s*"/g, "");
 }
 
 export const ShikiCodeBlock = React.memo(_ShikiCodeBlock);

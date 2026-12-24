@@ -13,6 +13,9 @@ pub mod schedule;
 pub mod source_authorization;
 pub mod store;
 pub mod types;
+// Without private permissions, as on Windows, there is no store for the jobs.
+#[cfg(all(test, unix))]
+mod worktree_tests;
 
 pub use cron_expr::{CronSchedule, human_schedule, next_run_ms as cron_next_run_ms, parse_cron};
 pub use runner::{runner_change_notify, session_cron_store, CronRunner, spawn, spawn_if_enabled};

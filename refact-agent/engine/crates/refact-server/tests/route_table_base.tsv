@@ -146,6 +146,9 @@
 /chats/x/commands	missing	404	
 /chats/x/history	missing	404	
 /chats/x/history/message	missing	404	
+/chats/x/mcp-leases	missing	404	
+/chats/x/mcp-leases/x/release	missing	404	
+/chats/x/mcp-leases/x/renew	missing	404	
 /chats/x/memory-enrichment/preview	missing	404	
 /chats/x/messages/x	missing	404	
 /chats/x/queue/x	missing	404	
@@ -641,6 +644,9 @@
 /v1/browser/project/chats/x/commands	missing	404	
 /v1/browser/project/chats/x/history	missing	404	
 /v1/browser/project/chats/x/history/message	missing	404	
+/v1/browser/project/chats/x/mcp-leases	missing	404	
+/v1/browser/project/chats/x/mcp-leases/x/release	missing	404	
+/v1/browser/project/chats/x/mcp-leases/x/renew	missing	404	
 /v1/browser/project/chats/x/memory-enrichment/preview	missing	404	
 /v1/browser/project/chats/x/messages/x	missing	404	
 /v1/browser/project/chats/x/queue/x	missing	404	
@@ -1107,6 +1113,9 @@
 /v1/chats/x/commands	routed	405	POST
 /v1/chats/x/history	routed	405	GET,HEAD
 /v1/chats/x/history/message	routed	405	GET,HEAD
+/v1/chats/x/mcp-leases	routed	405	POST
+/v1/chats/x/mcp-leases/x/release	routed	405	POST
+/v1/chats/x/mcp-leases/x/renew	routed	405	POST
 /v1/chats/x/memory-enrichment/preview	routed	405	POST
 /v1/chats/x/messages/x	routed	405	GET,HEAD
 /v1/chats/x/queue/x	routed	405	DELETE,PATCH
@@ -1489,6 +1498,9 @@
 /v1/scheduler/credentials/chats/x/commands	missing	404	
 /v1/scheduler/credentials/chats/x/history	missing	404	
 /v1/scheduler/credentials/chats/x/history/message	missing	404	
+/v1/scheduler/credentials/chats/x/mcp-leases	missing	404	
+/v1/scheduler/credentials/chats/x/mcp-leases/x/release	missing	404	
+/v1/scheduler/credentials/chats/x/mcp-leases/x/renew	missing	404	
 /v1/scheduler/credentials/chats/x/memory-enrichment/preview	missing	404	
 /v1/scheduler/credentials/chats/x/messages/x	missing	404	
 /v1/scheduler/credentials/chats/x/queue/x	missing	404	

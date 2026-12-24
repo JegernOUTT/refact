@@ -12,7 +12,9 @@ use itertools::Itertools;
 use tokenizers::Tokenizer;
 use tracing::info;
 
-use crate::ext::config_dirs::{CommandSource, get_skill_roots, skill_execution_scope};
+use crate::ext::config_dirs::{
+    get_chat_skill_roots, get_skill_roots, skill_execution_scope, CommandSource,
+};
 use crate::ext::slash_commands::SlashCommand;
 use crate::ext::skills::{SkillIndex, resolve_skills};
 use crate::wiring::integrations::mcp_skills;
@@ -93,13 +95,15 @@ async fn load_slash_commands_and_skills(
     app: AppState,
     chat_id: Option<&str>,
 ) -> (Vec<SlashCommand>, Vec<SkillIndex>) {
-    let scope = match chat_id.filter(|id| !id.is_empty()) {
-        Some(chat_id) => skill_execution_scope(&app, chat_id).await,
-        None => None,
-    };
     // Only the legacy workspace-wide command catalog is cached. Skill indices and
     // resolver diagnostics stay local to the request's server-resolved scope.
-    let roots = get_skill_roots(app.clone(), scope.as_ref()).await;
+    let roots = match chat_id.filter(|id| !id.is_empty()) {
+        Some(chat_id) => {
+            let scope = skill_execution_scope(&app, chat_id).await;
+            get_chat_skill_roots(app.clone(), scope.as_ref(), chat_id).await
+        }
+        None => get_skill_roots(app.clone(), None).await,
+    };
     let skills = resolve_skills(&roots).await.available_indices();
     (load_cached_slash_commands(app).await, skills)
 }
@@ -117,6 +121,7 @@ fn source_label(source: &CommandSource) -> String {
         CommandSource::AdditionalSkills {
             ..
         } => "additional_skills".to_string(),
+        CommandSource::LentByEditor(_) => "editor".to_string(),
     }
 }
 

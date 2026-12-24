@@ -1195,6 +1195,7 @@ mod tests {
                     tty: true,
                     status: "running".into(),
                     started_at: 1_700_000_000_000,
+                    tool_call_id: None,
                 },
             });
             session.emit(ChatEvent::Ack {

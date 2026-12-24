@@ -286,6 +286,23 @@ mod tests {
         assert!(goal_delta_events(&session).is_empty());
     }
 
+    /// A version that knows no cleared goals rebuilds one from the row. Its monitor starts turns
+    /// for an active goal only.
+    #[test]
+    fn an_older_version_reads_a_cleared_goal_as_a_stopped_one() {
+        let mut session = ChatSession::new("cleared".into());
+        session.install_goal("agent", "Ship safely", true, Default::default());
+        let row = session.messages.last_mut().unwrap();
+        assert!(mark_cleared(row));
+        let goal = row.extra.get_mut("goal").unwrap();
+        goal.as_object_mut().unwrap().remove("cleared");
+        let rebuilt = crate::chat::goal_snapshot_from_messages(&session.messages, None).unwrap();
+        assert_eq!(
+            (rebuilt.active, rebuilt.status),
+            (false, refact_chat_api::GoalStatus::Stopped)
+        );
+    }
+
     #[test]
     fn rebuilt_legacy_goal_update_does_not_replay_imported_controls() {
         let mut session = ChatSession::new("planner-update".into());

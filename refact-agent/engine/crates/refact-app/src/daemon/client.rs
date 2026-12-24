@@ -4,12 +4,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::Duration;
+use refact_acp::components::mcp::AirCli;
 use refact_runtime_api::event_bus::Identity;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::daemon::chat_client::ChatClientError;
 use crate::daemon::state::DaemonInfo;
 
 pub(crate) use refact_core::semver::compare_versions;
@@ -20,12 +22,18 @@ pub(crate) use refact_core::semver::compare_versions;
 /// loopback port nobody listens on by resending the SYN, and reports WSAECONNREFUSED only
 /// after about two seconds; other systems report it at once.
 #[cfg(windows)]
-const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(not(windows))]
-const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const CONTROL_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
 const CONTROL_READINESS_TIMEOUT: Duration = Duration::from_secs(125);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
+/// One daemon may have to end before the next one starts.
+const ATTACH_TIMEOUT: Duration = Duration::from_secs(30);
+const SHUTDOWN_RECHECK: Duration = Duration::from_secs(1);
+/// A daemon that restarts itself has already started the next one, which waits for the lock and
+/// tries it every 250 ms.
+const SUCCESSOR_WAIT: Duration = Duration::from_secs(3);
 const DAEMON_NO_UPGRADE_ENV: &str = "REFACT_DAEMON_NO_UPGRADE";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,37 +156,39 @@ impl DaemonPingStatus {
 }
 
 pub async fn ping_daemon(info: &DaemonInfo) -> DaemonPingStatus {
-    let client = reqwest::Client::builder()
-        .connect_timeout(CONTROL_CONNECT_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .build();
-    let Ok(client) = client else {
-        return DaemonPingStatus::Error {
-            message: "failed to create daemon bus client".into(),
-        };
-    };
-    let url = format!(
-        "{}/daemon/v1/event-bus",
-        super::chat_client::daemon_base_url(info)
-    );
-    match super::chat_client::bus_hello(&client, &url, info.auth_token.as_deref()).await {
-        Ok(hello) => match hello.identity {
-            Identity::Daemon {
-                launch_nonce,
-                project_id: None,
-                ..
-            } if launch_nonce == info.launch_nonce => DaemonPingStatus::Alive,
-            _ => DaemonPingStatus::Error {
-                message: "daemon event-bus identity does not match discovery record".into(),
-            },
-        },
+    match greet_daemon(info).await {
+        Ok(()) => DaemonPingStatus::Alive,
         Err(error) if error.is_connect_refused() => DaemonPingStatus::NotRunning {
             message: error.to_string(),
         },
         Err(error) => DaemonPingStatus::Error {
             message: error.to_string(),
         },
+    }
+}
+
+/// Checks that the daemon of the discovery record answers on its event bus.
+async fn greet_daemon(info: &DaemonInfo) -> Result<(), ChatClientError> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(CONTROL_CONNECT_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .map_err(|_| ChatClientError::Http("failed to create daemon bus client".into()))?;
+    let url = format!(
+        "{}/daemon/v1/event-bus",
+        super::chat_client::daemon_base_url(info)
+    );
+    let hello = super::chat_client::bus_hello(&client, &url, info.auth_token.as_deref()).await?;
+    match hello.identity {
+        Identity::Daemon {
+            launch_nonce,
+            project_id: None,
+            ..
+        } if launch_nonce == info.launch_nonce => Ok(()),
+        _ => Err(ChatClientError::Event(
+            "daemon event-bus identity does not match discovery record".into(),
+        )),
     }
 }
 
@@ -279,7 +289,8 @@ async fn legacy_daemon_matches(info: &DaemonInfo) -> bool {
         .is_ok_and(|status| status.pid == info.pid && status.version.trim() == info.version.trim())
 }
 
-async fn upgrade_target_status(info: &DaemonInfo) -> DaemonPingStatus {
+/// Like [`ping_daemon`], but a daemon from before the event bus is alive too.
+pub(super) async fn upgrade_target_status(info: &DaemonInfo) -> DaemonPingStatus {
     let status = ping_daemon(info).await;
     if matches!(status, DaemonPingStatus::Error { .. })
         && info.launch_nonce.is_none()
@@ -681,6 +692,134 @@ where
     }).await.map_err(|_| "daemon did not become ready before timeout".to_owned())?
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AttachError {
+    NotRunning,
+    /// It runs, but is older than the event bus.
+    TooOld {
+        version: String,
+    },
+    Unhealthy(String),
+    StartFailed(String),
+}
+
+enum RunningDaemon {
+    Ready(DaemonInfo),
+    ShuttingDown,
+    None,
+}
+
+async fn running_daemon(path: &Path) -> Result<RunningDaemon, AttachError> {
+    let Some(info) = read_daemon_json_path(path)
+        .await
+        .map_err(|error| AttachError::Unhealthy(error.to_string()))?
+    else {
+        return Ok(RunningDaemon::None);
+    };
+    match greet_daemon(&info).await {
+        Ok(()) => Ok(RunningDaemon::Ready(info)),
+        Err(error) if error.is_connect_refused() => Ok(RunningDaemon::None),
+        Err(ChatClientError::Status {
+            status: 503, ..
+        }) => Ok(RunningDaemon::ShuttingDown),
+        Err(ChatClientError::Status {
+            status: 404, ..
+        }) if legacy_daemon_matches(&info).await => Err(AttachError::TooOld {
+            version: info.version,
+        }),
+        Err(error) => Err(AttachError::Unhealthy(error.to_string())),
+    }
+}
+
+/// The user's daemon, whatever its version. Starts one in the user's normal configuration when none
+/// runs and `allow_start` is set. Never stops or replaces a daemon, nor gets ahead of one that
+/// restarts itself: that one would lose the options and the environment the user started it with.
+/// `was_running` tells that the caller has met a daemon before.
+pub(crate) async fn attach_or_start_daemon(
+    allow_start: bool,
+    was_running: bool,
+) -> Result<DaemonInfo, AttachError> {
+    attach_or_start_with(allow_start, was_running, || {
+        spawn_daemon(Some(&uuid::Uuid::new_v4().to_string()), Some(NO_TAKEOVER))
+    })
+    .await
+}
+
+async fn attach_or_start_with(
+    allow_start: bool,
+    was_running: bool,
+    mut start: impl FnMut() -> Result<tokio::process::Child, String>,
+) -> Result<DaemonInfo, AttachError> {
+    let path = crate::daemon::paths::daemon_json_path();
+    let mut leaving = match running_daemon(&path).await? {
+        RunningDaemon::Ready(info) => return Ok(info),
+        RunningDaemon::None if !allow_start => return Err(AttachError::NotRunning),
+        RunningDaemon::None => was_running,
+        RunningDaemon::ShuttingDown => true,
+    };
+    let (_watcher, mut revisions) = watch_discovery_file(&path)
+        .await
+        .map_err(AttachError::StartFailed)?;
+    let mut child = None;
+    let wait = async {
+        loop {
+            match running_daemon(&path).await {
+                Ok(RunningDaemon::Ready(info)) => return Ok(info),
+                Ok(RunningDaemon::ShuttingDown) => leaving = true,
+                // It closes its connections before it is gone.
+                Err(AttachError::Unhealthy(_)) if leaving => {}
+                Err(error) => return Err(error),
+                Ok(RunningDaemon::None) if child.is_some() => {}
+                Ok(RunningDaemon::None) if leaving => {
+                    leaving = changed_within(&mut revisions, SUCCESSOR_WAIT).await;
+                    continue;
+                }
+                Ok(RunningDaemon::None) if !allow_start => return Err(AttachError::NotRunning),
+                Ok(RunningDaemon::None) => {
+                    child = Some(start().map_err(AttachError::StartFailed)?);
+                }
+            }
+            let Some(running) = child.as_mut() else {
+                changed_within(&mut revisions, SHUTDOWN_RECHECK).await;
+                continue;
+            };
+            tokio::select! {
+                _ = changed_within(&mut revisions, STARTUP_TIMEOUT) => {}
+                status = running.wait() => {
+                    match status {
+                        // Another daemon holds the lock: it publishes its address soon, or goes.
+                        Ok(status) if status.success() => {
+                            child = None;
+                            leaving = true;
+                        }
+                        Ok(status) => return Err(AttachError::StartFailed(format!(
+                            "the daemon ended during its start ({status}); see {}",
+                            crate::daemon::paths::daemon_log_path().display()
+                        ))),
+                        Err(error) => return Err(AttachError::StartFailed(error.to_string())),
+                    }
+                }
+            }
+        }
+    };
+    tokio::time::timeout(ATTACH_TIMEOUT, wait)
+        .await
+        .unwrap_or_else(|_| {
+            Err(AttachError::StartFailed(
+                "the daemon did not become ready in time".into(),
+            ))
+        })
+}
+
+async fn changed_within(
+    revisions: &mut tokio::sync::watch::Receiver<u64>,
+    limit: Duration,
+) -> bool {
+    tokio::time::timeout(limit, revisions.changed())
+        .await
+        .is_ok()
+}
+
 async fn watch_discovery_file(
     path: &Path,
 ) -> Result<
@@ -727,32 +866,33 @@ fn concerns_discovery_file(event: &notify::Event, discovery_path: &Path) -> bool
 }
 
 pub(super) const LOCAL_START: &str = "REFACT_DAEMON_LOCAL_START";
+/// Makes a starting daemon exit instead of replacing an older one that runs.
+pub(super) const NO_TAKEOVER: &str = "REFACT_DAEMON_NO_TAKEOVER";
 
 pub(super) async fn start_local_daemon() -> Result<DaemonInfo, String> {
     ensure_daemon_running_with_starter(Some(uuid::Uuid::new_v4().to_string()), |nonce| {
-        spawn_daemon(nonce, true)
+        spawn_daemon(nonce, Some(LOCAL_START)).map(Some)
     })
     .await
 }
 
 fn spawn_detached_daemon(nonce: Option<&str>) -> Result<Option<tokio::process::Child>, String> {
-    spawn_daemon(nonce, false)
+    spawn_daemon(nonce, None).map(Some)
 }
 
 fn spawn_daemon(
     nonce: Option<&str>,
-    local_only: bool,
-) -> Result<Option<tokio::process::Child>, String> {
-    let exe =
-        std::env::current_exe().map_err(|error| format!("failed to find current exe: {error}"))?;
-    let mut command = Command::new(exe);
+    switch: Option<&str>,
+) -> Result<tokio::process::Child, String> {
+    let mut command = Command::new(crate::daemon::state::resolve_current_executable()?);
     command
         .arg("daemon")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    if local_only {
-        command.env(LOCAL_START, "1");
+    AirCli::withhold_from(&mut command);
+    if let Some(switch) = switch {
+        command.env(switch, "1");
     }
     if let Some(nonce) = nonce {
         command.env("REFACT_DAEMON_LAUNCH_NONCE", nonce);
@@ -762,7 +902,6 @@ fn spawn_daemon(
     configure_detached(&mut command);
     tokio::process::Command::from(command)
         .spawn()
-        .map(Some)
         .map_err(|error| format!("failed to spawn daemon: {error}"))
 }
 
@@ -780,7 +919,7 @@ fn configure_detached(command: &mut Command) {
 }
 
 #[cfg(windows)]
-fn isolate_launcher_pipes() -> std::io::Result<()> {
+pub(crate) fn isolate_launcher_pipes() -> std::io::Result<()> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
     use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE};
@@ -1547,5 +1686,201 @@ mod tests {
         post_shutdown(&info, "test").await.unwrap();
         let handle = handle_slot.lock().unwrap().take().unwrap();
         assert_eq!(handle.await.unwrap(), 0);
+    }
+
+    /// A daemon that greets on its event bus, or answers `status` there, and counts shutdowns.
+    struct Running {
+        info: DaemonInfo,
+        shutdowns: Arc<Mutex<usize>>,
+        greeted: Arc<tokio::sync::Notify>,
+        _server: tokio_util::task::AbortOnDropHandle<()>,
+    }
+
+    async fn running(version: &str, status: u16) -> Running {
+        use axum::response::IntoResponse;
+        use axum::routing::{get, post};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut info = daemon_info(listener.local_addr().unwrap().port(), None);
+        info.version = version.to_owned();
+        info.executable_sha256 = Some("0".repeat(64));
+        let shutdowns = Arc::new(Mutex::new(0));
+        let counter = shutdowns.clone();
+        let greeted = Arc::new(tokio::sync::Notify::new());
+        let greeting = greeted.clone();
+        let identity = serde_json::json!({"pid": info.pid, "version": version});
+        let app = axum::Router::new()
+            .route(
+                "/daemon/v1/event-bus",
+                get(move || async move {
+                    greeting.notify_one();
+                    match status {
+                        200 => hello_fixture(),
+                        other => axum::http::StatusCode::from_u16(other)
+                            .unwrap()
+                            .into_response(),
+                    }
+                }),
+            )
+            .route(
+                "/daemon/v1/status",
+                get(move || async move { axum::Json(identity) }),
+            )
+            .route(
+                "/daemon/v1/shutdown",
+                post(move || async move { *counter.lock().unwrap() += 1 }),
+            );
+        let server = axum::Server::from_tcp(listener)
+            .unwrap()
+            .serve(app.into_make_service());
+        Running {
+            info,
+            shutdowns,
+            greeted,
+            _server: tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+                let _ = server.await;
+            })),
+        }
+    }
+
+    async fn publish(info: &DaemonInfo) {
+        let path = crate::daemon::paths::daemon_json_path();
+        crate::daemon::state::write_daemon_info_atomic(&path, info)
+            .await
+            .unwrap();
+    }
+
+    fn never_start() -> Result<tokio::process::Child, String> {
+        panic!("a daemon must not be started")
+    }
+
+    #[tokio::test]
+    #[serial(daemon)]
+    async fn attaching_uses_a_running_daemon_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = EnvGuard::set(dir.path(), dir.path());
+        for version in ["0.0.1", refact_lsp::version::VERSION, "999.0.0"] {
+            let daemon = running(version, 200).await;
+            publish(&daemon.info).await;
+            let info = attach_or_start_with(true, false, never_start)
+                .await
+                .unwrap();
+            assert_eq!(info, daemon.info);
+            assert_eq!(*daemon.shutdowns.lock().unwrap(), 0, "{version}");
+        }
+        let too_old = running("0.0.1", 404).await;
+        publish(&too_old.info).await;
+        assert_eq!(
+            attach_or_start_with(true, false, never_start).await,
+            Err(AttachError::TooOld {
+                version: "0.0.1".into()
+            })
+        );
+        let broken = running("0.0.1", 500).await;
+        publish(&broken.info).await;
+        assert!(matches!(
+            attach_or_start_with(true, false, never_start).await,
+            Err(AttachError::Unhealthy(_))
+        ));
+        assert_eq!(*too_old.shutdowns.lock().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    #[serial(daemon)]
+    async fn without_a_daemon_none_is_started_unless_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = EnvGuard::set(dir.path(), dir.path());
+        let not_running = Err(AttachError::NotRunning);
+        assert_eq!(
+            attach_or_start_with(false, false, never_start).await,
+            not_running
+        );
+        let (port, _reservation) = crate::daemon::test_support::refused_loopback_port();
+        publish(&daemon_info(port, None)).await;
+        assert_eq!(
+            attach_or_start_with(false, false, never_start).await,
+            not_running
+        );
+    }
+
+    #[tokio::test]
+    #[serial(daemon)]
+    async fn a_daemon_that_restarts_itself_is_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = EnvGuard::set(dir.path(), dir.path());
+        let path = crate::daemon::paths::daemon_json_path();
+        let next = running(refact_lsp::version::VERSION, 200).await;
+        // It looks for the lock only now and then.
+        let takes_over = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            publish(&next.info).await;
+        };
+        for allow_start in [true, false] {
+            let old = running(refact_lsp::version::VERSION, 503).await;
+            publish(&old.info).await;
+            let restart = async {
+                old.greeted.notified().await;
+                tokio::fs::remove_file(&path).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                publish(&next.info).await;
+            };
+            let attach = attach_or_start_with(allow_start, false, never_start);
+            let (attached, ()) = tokio::join!(attach, restart);
+            assert_eq!(attached.unwrap(), next.info);
+        }
+
+        tokio::fs::remove_file(&path).await.unwrap();
+        let attach = attach_or_start_with(true, true, never_start);
+        let (attached, ()) = tokio::join!(attach, takes_over);
+        assert_eq!(attached.unwrap(), next.info);
+
+        // None comes, so the user stopped it.
+        tokio::fs::remove_file(&path).await.unwrap();
+        let start = || Err("started".to_owned());
+        assert_eq!(
+            attach_or_start_with(true, true, start).await,
+            Err(AttachError::StartFailed("started".into()))
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial(daemon)]
+    async fn a_start_that_loses_the_lock_attaches_to_the_winner() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = EnvGuard::set(dir.path(), dir.path());
+        let exits_with = |code: &str| {
+            tokio::process::Command::new("sh")
+                .args(["-c", &format!("exit {code}")])
+                .spawn()
+                .map_err(|error| error.to_string())
+        };
+        let winner = running(refact_lsp::version::VERSION, 200).await;
+        let mut starts = 0;
+        let (started, start) = tokio::sync::oneshot::channel();
+        let mut started = Some(started);
+        let attach = attach_or_start_with(true, false, || {
+            starts += 1;
+            if let Some(started) = started.take() {
+                started.send(()).unwrap();
+            }
+            exits_with("0")
+        });
+        let announce = async {
+            start.await.unwrap();
+            publish(&winner.info).await;
+        };
+        let (attached, ()) = tokio::join!(attach, announce);
+        assert_eq!(attached.unwrap(), winner.info);
+        assert!(starts >= 1);
+
+        tokio::fs::remove_file(crate::daemon::paths::daemon_json_path())
+            .await
+            .unwrap();
+        assert!(matches!(
+            attach_or_start_with(true, false, || exits_with("3")).await,
+            Err(AttachError::StartFailed(reason)) if reason.contains("daemon.log")
+        ));
     }
 }

@@ -2833,6 +2833,26 @@ MSG_ID:2
     }
 
     #[test]
+    fn a_cleared_goal_is_not_transferred() {
+        let mut goal = refact_chat_api::internal_roles::goal(
+            "agent",
+            1,
+            "Ship safely",
+            None,
+            true,
+            GoalBudget::default(),
+        );
+        let transferred = |goal: &ChatMessage| {
+            let messages = std::slice::from_ref(goal);
+            transfer_goal_ownership(messages, None, &[], "source", "target", "agent", 5)
+                .transferred()
+        };
+        assert!(transferred(&goal));
+        assert!(refact_chat_api::goal_role::mark_cleared(&mut goal));
+        assert!(!transferred(&goal));
+    }
+
+    #[test]
     fn pinned_plan_message_passes_reconstruction_validation() {
         for mode in ["agent", "ultra_agent", "", "  "] {
             let mut plan = make_pinned_plan_message("# Plan\n- step", 1000, mode);

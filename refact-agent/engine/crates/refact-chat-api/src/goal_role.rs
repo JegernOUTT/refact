@@ -1,6 +1,6 @@
 use refact_core::chat_types::ChatMessage;
 
-use crate::GoalBudget;
+use crate::{GoalBudget, GoalStatus};
 use crate::internal_roles::{self, EVENT_ROLE, GOAL_ROLE};
 use crate::role_projection::{
     checkpoint_provenance, delta_revision, project_role_with_prefold, ApprovedBase, ProjectedDelta,
@@ -39,7 +39,7 @@ pub fn install_goal<S: GoalRoleSession + ?Sized>(
     active: bool,
     budget: GoalBudget,
 ) -> GoalInstallReport {
-    let previous = current_goal(session);
+    let previous = latest_goal(session);
     let version = previous
         .and_then(goal_version)
         .map_or(1, |version| version + 1);
@@ -52,10 +52,36 @@ pub fn install_goal<S: GoalRoleSession + ?Sized>(
     }
 }
 
-pub fn current_goal<S: GoalRoleSession + ?Sized>(session: &S) -> Option<&ChatMessage> {
+/// The goal installed last, also when it was cleared since.
+fn latest_goal<S: GoalRoleSession + ?Sized>(session: &S) -> Option<&ChatMessage> {
     versioned_goals(session)
         .max_by_key(|(index, version, _)| (*version, *index))
         .map(|(_, _, message)| message)
+}
+
+pub fn current_goal<S: GoalRoleSession + ?Sized>(session: &S) -> Option<&ChatMessage> {
+    latest_goal(session).filter(|message| !is_cleared(message))
+}
+
+/// Marks a goal row as removed. The row stays, because the model has seen it already. Versions
+/// that don't know the mark go by the other two fields: to them it is a stopped goal.
+pub fn mark_cleared(message: &mut ChatMessage) -> bool {
+    let Some(goal) = message
+        .extra
+        .get_mut("goal")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return false;
+    };
+    goal.insert("cleared".into(), true.into());
+    goal.insert("active".into(), false.into());
+    goal.insert("status".into(), serde_json::json!(GoalStatus::Stopped));
+    true
+}
+
+pub fn is_cleared(message: &ChatMessage) -> bool {
+    let goal = message.extra.get("goal");
+    goal.and_then(|goal| goal.get("cleared")) == Some(&serde_json::Value::Bool(true))
 }
 
 pub fn current_base_goal<S: GoalRoleSession + ?Sized>(session: &S) -> Option<&ChatMessage> {
@@ -272,6 +298,9 @@ impl crate::plan_role::PlanRoleSession for MessageGoals<'_> {
 
 pub fn import_legacy_plan(messages: &[ChatMessage]) -> Vec<ChatMessage> {
     let view = MessageGoals(messages);
+    if latest_goal(&view).is_some_and(is_cleared) {
+        return messages.to_vec();
+    }
     let base = current_base_goal(&view);
     if base.is_some_and(|base| base.extra["goal"].get("plan").is_some())
         || messages.iter().any(|m| {
@@ -510,6 +539,34 @@ mod tests {
             };
             self.events.push(serde_json::to_string(&envelope).unwrap());
         }
+    }
+
+    #[test]
+    fn a_cleared_goal_revives_neither_an_older_goal_nor_a_legacy_plan() {
+        let mut session = make_session();
+        session.add_message(internal_roles::plan("agent", 1, "Old plan", None));
+        for body in ["First", "Second"] {
+            install_goal(&mut session, "agent", body, true, GoalBudget::default());
+        }
+        let row = session.messages.last_mut().unwrap();
+        assert!(mark_cleared(row));
+        // All that versions without the mark go by.
+        let goal = &row.extra["goal"];
+        assert_eq!(
+            (&goal["active"], &goal["status"]),
+            (&serde_json::json!(false), &serde_json::json!("stopped"))
+        );
+        assert!(!mark_cleared(&mut session.messages[0]));
+        assert!(current_goal(&session).is_none());
+        assert!(current_goal_tasks(&session.messages).is_none());
+        assert_eq!(
+            import_legacy_plan(&session.messages).len(),
+            session.messages.len()
+        );
+
+        let report = install_goal(&mut session, "agent", "Third", true, GoalBudget::default());
+        assert_eq!(report.version, 3);
+        assert_eq!(goal_version(current_goal(&session).unwrap()), Some(3));
     }
 
     fn make_session() -> TestSession {

@@ -16,9 +16,8 @@ import {
   push,
   selectPages,
 } from "../features/Pages/pagesSlice";
-import { ideToolCallResponse, ideSwitchToThread } from "./useEventBusForIDE";
+import { ideToolCallResponse } from "./useEventBusForIDE";
 import { createAction } from "@reduxjs/toolkit";
-import { switchToThread } from "../features/Chat/Thread/actions";
 import { usePostUserAction } from "./usePostUserAction";
 import { isHostMessage } from "../utils/isHostMessage";
 import {
@@ -99,13 +98,6 @@ export function useEventBusForApp() {
 
       if (ideToolCallResponse.match(event.data)) {
         dispatch(event.data);
-      }
-
-      if (ideSwitchToThread.match(event.data)) {
-        if (!isPageInHistory({ pages: pagesRef.current }, "chat")) {
-          dispatch(push({ name: "chat" }));
-        }
-        dispatch(switchToThread({ id: event.data.payload.chatId }));
       }
 
       if (ideLogLines.match(event.data)) {

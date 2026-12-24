@@ -130,6 +130,19 @@ fn notify_changed(session: &ChatSession) {
     }
 }
 
+/// The model is acknowledging a refusal: its answer still belongs to the refused turn.
+pub(crate) fn refusal_acknowledgement_running(session: &ChatSession) -> bool {
+    session.native_decision_receipts.iter().any(|raw| {
+        let is = |key: &str, value: &str| raw.get(key).and_then(|v| v.as_str()) == Some(value);
+        is("status", "applied")
+            && is("followup", "dispatched")
+            && is(
+                "engine_identity",
+                crate::chat::native_decisions::native_engine_identity(),
+            )
+    })
+}
+
 pub fn recent_visible<'a>(
     session: &'a ChatSession,
     root: &'a str,

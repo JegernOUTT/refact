@@ -12,6 +12,7 @@ use crate::at_commands::at_commands::AtCommandsContext;
 use crate::call_validation::{ChatContent, ChatMessage, ContextEnum};
 use crate::chat::internal_roles::{event, EventSubkind};
 use crate::files_correction::get_active_project_path;
+use crate::scheduler::exec_action::cwd_to_save;
 use crate::scheduler::schedule::parse_schedule;
 use crate::scheduler::{
     delivery_kind, human_schedule_for_trigger as scheduler_human_schedule_for_trigger, next_run_ms,
@@ -20,6 +21,7 @@ use crate::scheduler::{
 };
 use refact_core::chat_types::PushMode;
 use crate::tools::tools_description::{ToolDesc, ToolSource, ToolSourceType};
+use crate::worktrees::types::WorktreeMeta;
 
 const ONE_YEAR_MS: u64 = 365 * 24 * 60 * 60 * 1000;
 
@@ -137,7 +139,13 @@ pub(crate) async fn execute_create(
     tool_call_id: &String,
     args: &HashMap<String, Value>,
 ) -> Result<(bool, Vec<ContextEnum>), String> {
-    let input = input_from_args(args)?;
+    let mut input = input_from_args(args)?;
+    let scope = ccx.lock().await.execution_scope.clone();
+    let worktree = scope.as_ref().map(|scope| scope.worktree());
+    if input.isolated {
+        check_isolated(worktree)?;
+    }
+    input.cwd = cwd_to_save(worktree, &input.delivery, input.cwd)?;
     let (app, chat_id, project_root, mode, model) = cron_tool_context(ccx).await;
     let runtime = runtime_for_project(
         project_root,
@@ -172,6 +180,18 @@ pub(crate) async fn execute_create(
             tool_call_id: tool_call_id.clone(),
             ..Default::default()
         })],
+    ))
+}
+
+/// An isolated job has no chat that would know a worktree: each run opens a new one, in the project.
+pub(crate) fn check_isolated(worktree: Option<&WorktreeMeta>) -> Result<(), String> {
+    let Some(worktree) = worktree else {
+        return Ok(());
+    };
+    Err(format!(
+        "An isolated job runs in the project {}, but this chat works in the worktree {}. Schedule it without `isolated`, so that it runs in this chat and its worktree, or from a chat that works in the project.",
+        worktree.source_workspace_root.display(),
+        worktree.root.display()
     ))
 }
 
@@ -409,22 +429,15 @@ async fn cron_tool_context(
     Option<String>,
     Option<String>,
 ) {
-    let (app, gcx, chat_id, scoped_root) = {
+    let (app, gcx, chat_id) = {
         let locked = ccx.lock().await;
         (
             locked.app.clone(),
             locked.global_context.clone(),
             locked.chat_id.clone(),
-            locked
-                .execution_scope
-                .as_ref()
-                .map(|scope| scope.effective_root().to_path_buf()),
         )
     };
-    let project_root = match scoped_root {
-        Some(root) => Some(root),
-        None => get_active_project_path(gcx.clone()).await,
-    };
+    let project_root = get_active_project_path(gcx.clone()).await;
     let session_arc = {
         let sessions = gcx.chat_sessions.read().await;
         sessions.get(&chat_id).cloned()
@@ -806,6 +819,56 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(1), notified)
             .await
             .unwrap();
+    }
+
+    /// The scheduler reads no other store, and a worktree may go away with its folder.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_worktree_chat_keeps_its_reminders_in_the_project() {
+        let project = crate::test_paths::tempdir();
+        let worktree = crate::test_paths::tempdir();
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![project.path().to_path_buf()];
+        let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
+        let meta = serde_json::from_value(json!({
+            "id": "wt-1", "kind": "chat", "root": worktree.path(), "enforce": true,
+            "source_workspace_root": project.path(), "repo_root": project.path(),
+        }))
+        .unwrap();
+        let ccx = Arc::new(AMutex::new(
+            AtCommandsContext::new_from_app(
+                app,
+                4096,
+                20,
+                false,
+                vec![],
+                "worktree-chat".to_string(),
+                None,
+                "model".to_string(),
+                None,
+                Some(meta),
+            )
+            .await,
+        ));
+        let created = execute_create(
+            ccx,
+            &"call".to_string(),
+            &args(&[
+                ("cron", json!("0 9 * * *")),
+                ("prompt", json!("Check the build")),
+                ("description", json!("Check build")),
+            ]),
+        )
+        .await
+        .unwrap();
+        let output: Value = serde_json::from_str(&tool_output_text(created)).unwrap();
+        assert_eq!(output["durable"], json!(true));
+
+        let store = crate::scheduler::active_durable_cron_store(gcx).await;
+        let kept = store.unwrap().unwrap().list().await;
+        let kept: Vec<_> = kept.into_iter().map(|job| json!(job.id)).collect();
+        assert_eq!(kept, [output["id"].clone()]);
+        assert!(!worktree.path().join(".refact").exists());
     }
 
     #[tokio::test]

@@ -1,3 +1,6 @@
+#[cfg(unix)]
+mod acp_setup;
+mod acp_wire;
 mod browser_common;
 mod browser_differentiators;
 mod browser_e2e;

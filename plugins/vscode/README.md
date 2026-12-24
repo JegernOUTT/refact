@@ -2,6 +2,11 @@
 
 This VS Code extension is part of the [JegernOUTT/refact](https://github.com/JegernOUTT/refact) monorepo.
 
+## Other editors
+
+VS Code has no built-in ACP client, so use this extension there. For JetBrains Air, Zed and Xcode, see
+[Refact as an ACP agent](../../docs/acp.md). Those chats also appear in this extension.
+
 ## Development
 
 ```bash

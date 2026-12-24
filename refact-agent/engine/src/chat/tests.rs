@@ -330,6 +330,7 @@ mod tests {
     #[test]
     fn test_chat_event_serialization_pause_required() {
         let event = ChatEvent::PauseRequired {
+            pause_id: Some("pause-1".into()),
             reasons: vec![PauseReason {
                 reason_type: "confirmation".to_string(),
                 tool_name: "shell".to_string(),

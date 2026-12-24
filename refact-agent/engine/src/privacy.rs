@@ -518,11 +518,8 @@ impl PolicyWorkspace {
     fn project_dir(&self, root: &Path) -> PathBuf {
         self.mappings
             .iter()
-            .find_map(|mapping| {
-                root.strip_prefix(&mapping.root)
-                    .ok()
-                    .map(|suffix| mapping.source_root.join(suffix))
-            })
+            .filter(|mapping| !mapping.is_served_itself(&self.roots))
+            .find_map(|mapping| mapping.in_main_checkout(root))
             .unwrap_or_else(|| root.to_path_buf())
     }
 
@@ -540,10 +537,11 @@ impl PolicyWorkspace {
             {
                 roots.extend(self.root_forms(root));
             }
-            roots.extend(self.mappings.iter().filter_map(|mapping| {
-                let suffix = project.strip_prefix(&mapping.source_root).ok()?;
-                Some(mapping.root.join(suffix))
-            }));
+            roots.extend(
+                self.mappings
+                    .iter()
+                    .filter_map(|mapping| mapping.in_worktree(project)),
+            );
             roots.sort();
             roots.dedup();
             refusals.push(filename_filter::Refusal {

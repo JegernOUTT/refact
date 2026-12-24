@@ -9,6 +9,7 @@ use tokio::sync::Mutex as AMutex;
 
 use crate::at_commands::at_commands::AtCommandsContext;
 use crate::call_validation::{ChatContent, ChatMessage, ContextEnum};
+use crate::exec::command_policy::bind_to_worktree;
 use crate::exec::{
     generate_short_description, sanitize_short_description, ExecMode, ExecOutputChunk,
     ExecOutputStream, ExecOwnerMeta, ExecReadResult, ExecReadinessProbe, ExecServiceLookup,
@@ -19,9 +20,13 @@ use crate::global_context::GlobalContext;
 use crate::integrations::integr_abstract::{
     IntegrationCommon, IntegrationConfirmation, IntegrationTrait,
 };
-use crate::integrations::integr_cmdline::{format_output, replace_args, CmdlineToolConfig};
+use crate::integrations::integr_cmdline::{
+    format_output, replace_args, workdir_in_worktree, CmdlineToolConfig,
+};
 use crate::postprocessing::pp_command_output::{output_mini_postprocessing, OutputFilter};
+use crate::tools::file_edit::auxiliary::active_execution_scope;
 use crate::tools::tools_description::{Tool, ToolDesc, ToolSource, ToolSourceType};
+use crate::worktrees::scope::ExecutionScope;
 
 const SERVICE_TRANSCRIPT_MAX_BYTES: usize = 2 * 1024 * 1024;
 
@@ -87,14 +92,16 @@ impl Tool for ToolService {
         if !["start", "restart", "stop", "status"].contains(&action.as_str()) {
             return Err("Tool call is invalid. Param 'action' must be one of 'start', 'restart', 'stop', 'status'. Try again".to_string());
         }
-        let (gcx, exec_registry, chat_id) = {
+        let (gcx, exec_registry, chat_id, execution_scope) = {
             let ccx_lock = ccx.lock().await;
             (
                 ccx_lock.app.gcx.clone(),
                 ccx_lock.app.runtime.exec_registry.clone(),
                 ccx_lock.chat_id.clone(),
+                ccx_lock.execution_scope.clone(),
             )
         };
+        let scope = active_execution_scope(execution_scope.as_ref());
         let workspace = crate::files_correction::get_active_project_path(gcx.clone())
             .await
             .map(|path| normalize_workspace_path(&path));
@@ -107,6 +114,7 @@ impl Tool for ToolService {
                     tool_call_id,
                     &chat_id,
                     workspace,
+                    scope,
                     &command,
                     &workdir,
                     &self.cfg,
@@ -127,6 +135,7 @@ impl Tool for ToolService {
                     tool_call_id,
                     &chat_id,
                     workspace,
+                    scope,
                     &command,
                     &workdir,
                     &self.cfg,
@@ -267,6 +276,7 @@ async fn start_service(
     tool_call_id: &str,
     chat_id: &str,
     workspace: Option<PathBuf>,
+    scope: Option<&ExecutionScope>,
     command: &str,
     workdir: &str,
     cfg: &CmdlineToolConfig,
@@ -285,7 +295,13 @@ async fn start_service(
         &mut error_log,
     )
     .await;
-    let resolved_workdir = resolve_workdir(gcx, workdir).await?;
+    let (resolved_workdir, workspace) = match scope {
+        Some(scope) => (
+            Some(workdir_in_worktree(scope, workdir)?),
+            Some(scope.effective_root().to_path_buf()),
+        ),
+        None => (resolve_workdir(gcx, workdir).await?, workspace),
+    };
     let owner = ExecOwnerMeta {
         chat_id: Some(chat_id.to_string()),
         tool_call_id: Some(tool_call_id.to_string()),
@@ -316,6 +332,7 @@ async fn start_service(
             wait_port: cfg.startup_wait_port,
         });
     }
+    let request = bind_to_worktree(request, scope);
     let result = exec_registry.spawn(request).await?;
     let read = exec_registry
         .read_complete(&result.snapshot.meta.process_id, 0, None)
@@ -356,10 +373,10 @@ async fn find_service(
     workspace: Option<&PathBuf>,
 ) -> Option<crate::exec::ExecProcessSnapshot> {
     let mut lookup = ExecServiceLookup::new(service_name.to_string());
+    // Since its start the chat may have moved into a worktree or out of one.
     if !chat_id.is_empty() {
         lookup = lookup.with_chat_id(chat_id.to_string());
-    }
-    if let Some(workspace) = workspace.cloned() {
+    } else if let Some(workspace) = workspace.cloned() {
         lookup = lookup.with_workspace(workspace);
     }
     exec_registry.find_service(lookup).await
@@ -475,7 +492,7 @@ fields:
     f_placeholder: "echo Hello World"
   command_workdir:
     f_type: string_long
-    f_desc: "The working directory for the command."
+    f_desc: "The working directory for the command. In a chat that works in a Git worktree, a directory of the project means the same one there."
     f_placeholder: "/path/to/workdir"
   description:
     f_type: string_long

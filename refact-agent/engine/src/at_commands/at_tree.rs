@@ -45,6 +45,11 @@ pub const MAX_FILES_HARD_CAP: usize = 1000;
 
 pub const MAX_TREE_PATHS: usize = 20_000;
 
+/// Larger files are listed without the number of their lines.
+const MAX_COUNTED_BYTES: u64 = 8 * 1024 * 1024;
+
+const LEFT_OUT: &str = "Hidden, ignored, generated and binary files are not listed.";
+
 pub fn sanitize_max_files(requested: usize) -> usize {
     requested.clamp(1, MAX_FILES_HARD_CAP)
 }
@@ -116,13 +121,20 @@ impl TreeNode {
 
     pub fn build(paths: &[PathBuf]) -> Self {
         let mut budget = BuildBudget::new(MAX_TREE_PATHS, None);
-        TreeNode::build_with_budget(paths, &mut budget)
+        TreeNode::build_with_budget(paths, &[], &mut budget)
     }
 
-    pub fn build_with_budget(paths: &[PathBuf], budget: &mut BuildBudget) -> Self {
+    /// What is left out depends on the names below `roots`, not on where these are.
+    pub fn build_with_budget(
+        paths: &[PathBuf],
+        roots: &[PathBuf],
+        budget: &mut BuildBudget,
+    ) -> Self {
         let mut root = TreeNode::new();
         for path in paths {
-            if should_skip_path(path) {
+            let below = roots.iter().filter_map(|root| path.strip_prefix(root).ok());
+            let below = below.min_by_key(|below| below.as_os_str().len());
+            if should_skip_path(below.unwrap_or(path)) {
                 continue;
             }
             if !budget.take_one() {
@@ -168,7 +180,7 @@ impl TreeNode {
                 node.source_path = Some(source_path.to_path_buf());
                 if let Ok(meta) = fs::metadata(source_path) {
                     node.file_size = Some(meta.len());
-                    if !is_binary_file(source_path) {
+                    if !is_binary_file(source_path) && meta.len() <= MAX_COUNTED_BYTES {
                         node.line_count = count_lines(source_path);
                     }
                 }
@@ -530,9 +542,11 @@ impl AtCommand for AtTree {
             .filter(|path| project_dirs.iter().any(|pd| path.starts_with(pd)))
             .collect();
 
+        // The rest belongs to the message.
+        let mut has_path = false;
         *args = args
             .iter()
-            .take_while(|arg| arg.text != "\n" || arg.text == "--ast")
+            .take_while(|arg| arg.text == "--ast" || !std::mem::replace(&mut has_path, true))
             .take(2)
             .cloned()
             .collect();
@@ -621,7 +635,7 @@ impl AtCommand for AtTree {
         } else {
             match args.iter().find(|x| x.text != "--ast") {
                 None => (
-                    TreeNode::build_with_budget(&filtered_paths, &mut build_budget),
+                    TreeNode::build_with_budget(&filtered_paths, &project_dirs, &mut build_budget),
                     true,
                 ),
                 Some(arg) => {
@@ -643,13 +657,27 @@ impl AtCommand for AtTree {
                         e
                     })?;
                     let start_dir = PathBuf::from(candidate);
-                    let paths: Vec<PathBuf> = filtered_paths
-                        .iter()
-                        .filter(|f| f.starts_with(&start_dir))
-                        .cloned()
-                        .collect();
+                    let is_below = |file: &PathBuf| file.starts_with(&start_dir);
+                    let indexed = gcx.documents_state.workspace_files.clone();
+                    let is_indexed = indexed.lock().unwrap().iter().any(is_below);
+                    let paths: Vec<PathBuf> = if is_indexed {
+                        filtered_paths.into_iter().filter(is_below).collect()
+                    } else {
+                        // The index has no hidden folders, for one.
+                        let listing = list_scoped_files_under_dir_limited(
+                            gcx.clone(),
+                            &start_dir,
+                            true,
+                            true,
+                            MAX_TREE_PATHS,
+                            Some(&abort_flag),
+                        )
+                        .await?;
+                        build_budget.truncated |= listing.truncated;
+                        listing.files
+                    };
                     (
-                        TreeNode::build_with_budget(&paths, &mut build_budget),
+                        TreeNode::build_with_budget(&paths, &[start_dir], &mut build_budget),
                         false,
                     )
                 }
@@ -673,12 +701,12 @@ impl AtCommand for AtTree {
             err
         })?;
 
-        let tree = if tree.is_empty() {
-            "tree(): directory is empty".to_string()
-        } else {
-            tree
+        let tree = match tree.trim_end() {
+            "" => "tree(): no files to list",
+            tree => tree,
         };
-        let tree = format!("{}{}", format_scope_notices(&scope_notices), tree);
+        let notices = format_scope_notices(&scope_notices);
+        let tree = format!("{notices}{tree}\n{LEFT_OUT}");
         Ok((
             vec![ContextEnum::ChatMessage(ChatMessage::new(
                 "plain_text".to_string(),
@@ -769,5 +797,145 @@ mod bounded_work_tests {
             0,
             "no paths should be enumerated once aborted"
         );
+    }
+}
+
+#[cfg(test)]
+mod listing_tests {
+    use super::*;
+    use crate::at_commands::execute_at::execute_at_commands_in_query;
+    use crate::global_context::GlobalContext;
+
+    struct Project {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        gcx: Arc<GlobalContext>,
+    }
+
+    impl Project {
+        /// `place` is where it lies in the test's folder.
+        async fn at(place: &str) -> Self {
+            let dir = crate::test_paths::tempdir();
+            let root = dir.path().join(place);
+            fs::create_dir_all(&root).unwrap();
+            let gcx = crate::global_context::tests::make_test_gcx().await;
+            *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
+            Self {
+                _dir: dir,
+                root,
+                gcx,
+            }
+        }
+
+        fn file(&self, name: &str, text: &str) -> PathBuf {
+            let path = self.root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, text).unwrap();
+            path
+        }
+
+        fn indexed_file(&self, name: &str, text: &str) {
+            let path = self.file(name, text);
+            let mut files = self.gcx.documents_state.workspace_files.lock().unwrap();
+            files.push(path);
+        }
+
+        /// The listing of a folder, or of the project.
+        async fn listing(&self, folder: Option<&str>) -> String {
+            let ccx = AtCommandsContext::new(
+                self.gcx.clone(),
+                32_768,
+                1,
+                false,
+                vec![],
+                "at-tree".into(),
+                None,
+                String::new(),
+                None,
+                None,
+            )
+            .await;
+            let mut query = match folder {
+                Some(folder) => format!("@tree {}", self.root.join(folder).display()),
+                None => "@tree".into(),
+            };
+            let ccx = Arc::new(AMutex::new(ccx));
+            let (found, members) = execute_at_commands_in_query(ccx, &mut query).await;
+            match found.as_slice() {
+                [ContextEnum::ChatMessage(message)] => message.content.content_text_only(),
+                _ => panic!("{found:?} {members:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn where_a_project_lies_does_not_empty_its_listings() {
+        for place in [".config/app", "build/app", "app"] {
+            let project = Project::at(place).await;
+            project.indexed_file("src/main.rs", "fn main() {}\n");
+            project.indexed_file("node_modules/dep.js", "dep\n");
+            project.indexed_file(".hidden/a.rs", "a\n");
+            for folder in [None, Some("src/"), Some("")] {
+                let listing = project.listing(folder).await;
+                assert!(listing.contains("main.rs"), "{place} {folder:?}: {listing}");
+                assert!(!listing.contains("dep.js"), "{place} {folder:?}: {listing}");
+                assert!(!listing.contains("a.rs"), "{place} {folder:?}: {listing}");
+                assert!(listing.ends_with(LEFT_OUT), "{listing}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_is_not_indexed_is_listed_from_disk() {
+        let project = Project::at("app").await;
+        project.indexed_file("src/main.rs", "fn main() {}\n");
+        let open = project.file(".github/workflows/ci.yml", "on: push\n");
+        project.file(".github/CODEOWNERS", "* @me\n");
+        project.file(".github/deploy.key", "secret\n");
+        // An editor of the user has it open, so there is one file that the engine knows.
+        let document = refact_core::ast_types::Document::new(&open);
+        project
+            .gcx
+            .documents_state
+            .memory_document_map
+            .lock()
+            .await
+            .insert(open, Arc::new(tokio::sync::RwLock::new(document)));
+        let policy = refact_privacy::PrivacyPolicy {
+            blocked: vec!["*.key".into()],
+            ..Default::default()
+        };
+        crate::privacy::save_privacy_policy(project.gcx.clone(), policy)
+            .await
+            .unwrap();
+        let listing = project.listing(Some(".github/")).await;
+        assert!(listing.contains("ci.yml"), "{listing}");
+        assert!(listing.contains("CODEOWNERS"), "{listing}");
+        assert!(!listing.contains("deploy.key"), "{listing}");
+        assert!(!listing.contains("main.rs"), "{listing}");
+    }
+
+    #[tokio::test]
+    async fn a_listing_without_files_does_not_call_the_folder_empty() {
+        let project = Project::at("app").await;
+        project.indexed_file("assets/logo.png", "png");
+        fs::create_dir(project.root.join("none")).unwrap();
+        for folder in ["assets", "none"] {
+            let listing = project.listing(Some(folder)).await;
+            assert_eq!(listing, format!("tree(): no files to list\n{LEFT_OUT}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_very_large_file_is_listed_without_reading_it() {
+        let project = Project::at("app").await;
+        project.indexed_file("logs/small.log", "one\ntwo\n");
+        project.indexed_file("logs/big.log", "");
+        let big = project.root.join("logs/big.log");
+        let big = fs::File::options().write(true).open(big).unwrap();
+        big.set_len(64 * 1024 * 1024).unwrap();
+        let listing = project.listing(Some("logs")).await;
+        assert!(listing.contains("small.log [8B] 2L\n"), "{listing}");
+        assert!(listing.contains("big.log [64.0M]\n"), "{listing}");
     }
 }

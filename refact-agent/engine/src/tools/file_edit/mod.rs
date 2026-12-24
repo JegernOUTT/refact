@@ -14,4 +14,6 @@ pub mod tool_update_textdoc_regex;
 pub mod undo_history;
 
 #[cfg(test)]
+mod linked_edit_tests;
+#[cfg(test)]
 mod stale_read_dedup_tests;

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use async_trait::async_trait;
 use refact_tool_api::coerce_args_to_schema;
@@ -102,23 +102,26 @@ fn mcp_result_type(content: &ChatContent) -> &'static str {
     }
 }
 
-fn mcp_metadata(tool: &ToolMCP, content: &ChatContent) -> Option<serde_json::Value> {
-    let schema = tool.mcp_tool.input_schema.as_ref();
+fn mcp_metadata(
+    config_path: &str,
+    mcp_tool: &McpTool,
+    content: &ChatContent,
+) -> Option<serde_json::Value> {
+    let schema = mcp_tool.input_schema.as_ref();
     let schema_hash = hex::encode(Sha256::digest(
         serde_json::to_vec(schema).unwrap_or_default(),
     ));
-    let config_path = PathBuf::from(&tool.config_path);
-    let server = config_path
+    let server = Path::new(config_path)
         .file_stem()
         .and_then(|name| name.to_str())
         .unwrap_or("unknown")
         .to_string();
-    if !mcp_metadata_name_is_safe(&server) || !mcp_metadata_name_is_safe(&tool.mcp_tool.name) {
+    if !mcp_metadata_name_is_safe(&server) || !mcp_metadata_name_is_safe(&mcp_tool.name) {
         return None;
     }
     Some(serde_json::json!({
         "server": server,
-        "tool": tool.mcp_tool.name.to_string(),
+        "tool": mcp_tool.name.to_string(),
         "status": "success",
         "schema_hash": &schema_hash[..16],
         "result_type": mcp_result_type(content),
@@ -145,14 +148,11 @@ fn mcp_failure_name(value: &str) -> &str {
     }
 }
 
-fn mcp_call_failure_receipt(
+pub(super) fn mcp_call_failure_receipt(
     config_path: &str,
     tool_name: &str,
     error: &rmcp::service::ServiceError,
 ) -> String {
-    let server = super::mcp_interactions::server_name_from_config_path(config_path);
-    let server = mcp_failure_name(&server);
-    let tool = mcp_failure_name(tool_name);
     let cause = match error {
         rmcp::service::ServiceError::TransportClosed => "Transport closed".to_string(),
         rmcp::service::ServiceError::TransportSend(_) => "Transport send failed".to_string(),
@@ -168,6 +168,17 @@ fn mcp_call_failure_receipt(
         }
         _ => "Unclassified MCP service failure".to_string(),
     };
+    mcp_unknown_outcome_receipt(config_path, tool_name, &cause)
+}
+
+pub(super) fn mcp_unknown_outcome_receipt(
+    config_path: &str,
+    tool_name: &str,
+    cause: &str,
+) -> String {
+    let server = super::mcp_interactions::server_name_from_config_path(config_path);
+    let server = mcp_failure_name(&server);
+    let tool = mcp_failure_name(tool_name);
     let receipt = format!(
         "MCP call failed (server '{server}', tool '{tool}'): {cause}. \
          Opaque error details withheld. External outcome is unknown; this is not a confirmed success. \
@@ -175,6 +186,199 @@ fn mcp_call_failure_receipt(
          reconnect it if needed. Verify external effects before explicitly deciding whether to retry."
     );
     refact_core::string_utils::safe_truncate(&receipt, MAX_MCP_FAILURE_BYTES).to_string()
+}
+
+/// The committed privacy rules for one call, asked directly before it is sent.
+pub(super) fn check_mcp_privacy(
+    gcx: &Arc<crate::global_context::GlobalContext>,
+    config_path: &str,
+    current_model: &str,
+    bypass: bool,
+    input_schema: &serde_json::Value,
+    json_args: &serde_json::Value,
+) -> Result<(), String> {
+    let mut explicit_paths = Vec::new();
+    explicit_argument_paths(input_schema, json_args, &mut explicit_paths);
+    let server_name = super::mcp_interactions::server_name_from_config_path(config_path);
+    let privacy = committed(gcx).map_err(|error| format!("Request not sent: {error}"))?;
+    // The same rules the catalog uses: unknown project rules refuse every MCP call.
+    let access = privacy
+        .access_policy()
+        .map_err(|error| format!("Request not sent: {error}"))?;
+    if !bypass
+        && !access.tool_access.providers.is_empty()
+        && (current_model.is_empty()
+            || !access.tool_access.mcp_allowed(
+                crate::tools::tools_list::provider_of_model(current_model),
+                &server_name,
+            ))
+    {
+        return Err(
+            "Request not sent: MCP access is restricted by the committed privacy policy".into(),
+        );
+    }
+    privacy
+        .audit(gcx, &mcp_destination(&server_name), explicit_paths)
+        .map_err(|error| format!("Request not sent: {error}"))
+}
+
+pub(super) fn mcp_result_content(
+    blocks: Vec<ContentBlock>,
+    supports_multimodality: bool,
+) -> ChatContent {
+    let mut elements = Vec::new();
+    for content in blocks {
+        match content {
+            ContentBlock::Text(text_content) => {
+                elements.push(MultimodalElement {
+                    m_type: "text".to_string(),
+                    m_content: text_content.text,
+                });
+            }
+            ContentBlock::Image(image_content) => {
+                if supports_multimodality {
+                    let mime_type = if image_content.mime_type.starts_with("image/") {
+                        image_content.mime_type
+                    } else {
+                        format!("image/{}", image_content.mime_type)
+                    };
+                    elements.push(MultimodalElement {
+                        m_type: mime_type,
+                        m_content: image_content.data,
+                    })
+                } else {
+                    elements.push(MultimodalElement {
+                        m_type: "text".to_string(),
+                        m_content:
+                            "Server returned an image, but model does not support multimodality"
+                                .to_string(),
+                    })
+                }
+            }
+            ContentBlock::Audio(audio_content) => elements.push(MultimodalElement {
+                m_type: "text".to_string(),
+                m_content: format!(
+                    "[Audio content: {}, {} bytes - audio playback not supported]",
+                    audio_content.mime_type,
+                    audio_content.data.len(),
+                ),
+            }),
+            ContentBlock::Resource(embedded) => {
+                let raw_text = match &embedded.resource {
+                    rmcp::model::ResourceContents::TextResourceContents {
+                        uri,
+                        mime_type,
+                        text,
+                        ..
+                    } => {
+                        format!(
+                            "[Resource: {} ({}) - {}]\n{}",
+                            uri,
+                            mime_type.as_deref().unwrap_or("unknown"),
+                            uri,
+                            text,
+                        )
+                    }
+                    rmcp::model::ResourceContents::BlobResourceContents {
+                        uri,
+                        mime_type,
+                        blob,
+                        ..
+                    } => {
+                        format!(
+                            "[Resource: {} ({}) - {} bytes blob]",
+                            uri,
+                            mime_type.as_deref().unwrap_or("unknown"),
+                            blob.len(),
+                        )
+                    }
+                    _ => "[unsupported resource]".to_owned(),
+                };
+                elements.push(MultimodalElement {
+                    m_type: "text".to_string(),
+                    m_content: raw_text,
+                });
+            }
+            ContentBlock::ResourceLink(resource) => {
+                elements.push(MultimodalElement {
+                    m_type: "text".to_string(),
+                    m_content: format!("[Resource link: {}]", resource.uri),
+                });
+            }
+            _ => elements.push(MultimodalElement {
+                m_type: "text".to_string(),
+                m_content: "[unsupported content]".to_string(),
+            }),
+        }
+    }
+
+    if elements.iter().all(|el| el.m_type == "text") {
+        ChatContent::SimpleText(
+            elements
+                .into_iter()
+                .map(|el| el.m_content)
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+        )
+    } else {
+        ChatContent::Multimodal(elements)
+    }
+}
+
+pub(super) fn mcp_result_message(
+    tool_call_id: &str,
+    config_path: &str,
+    mcp_tool: &McpTool,
+    content: ChatContent,
+    structured_content: Option<serde_json::Value>,
+) -> ChatMessage {
+    let mut message = ChatMessage {
+        role: "tool".to_string(),
+        content,
+        tool_calls: None,
+        tool_call_id: tool_call_id.to_string(),
+        ..Default::default()
+    };
+    attach_structured_content(&mut message, structured_content);
+    if let Some(metadata) = mcp_metadata(config_path, mcp_tool, &message.content) {
+        message.extra.insert("mcp".to_string(), metadata);
+    }
+    message
+}
+
+pub(super) fn mcp_tool_description(
+    model_name: &str,
+    config_path: &str,
+    mcp_tool: &McpTool,
+) -> ToolDesc {
+    let mut input_schema = mcp_tool.input_schema.as_ref().clone();
+    if !input_schema.contains_key("type") {
+        input_schema.insert("type".to_string(), serde_json::json!("object"));
+    }
+    ToolDesc {
+        name: model_name.to_string(),
+        display_name: mcp_tool.name.to_string(),
+        source: ToolSource {
+            source_type: ToolSourceType::Integration,
+            config_path: config_path.to_string(),
+        },
+        experimental: false,
+        allow_parallel: false,
+        description: mcp_tool
+            .description
+            .to_owned()
+            .unwrap_or_default()
+            .to_string(),
+        input_schema: serde_json::Value::Object(input_schema),
+        output_schema: mcp_tool
+            .output_schema
+            .as_ref()
+            .map(|schema| serde_json::Value::Object(schema.as_ref().clone())),
+        annotations: mcp_tool
+            .annotations
+            .as_ref()
+            .and_then(|a| serde_json::to_value(a).ok()),
+    }
 }
 
 pub struct ToolMCP {
@@ -344,29 +548,14 @@ impl Tool for ToolMCP {
         };
 
         let metrics = session_metrics.lock().await;
-        let mut explicit_paths = Vec::new();
-        explicit_argument_paths(&input_schema, &json_args, &mut explicit_paths);
-        let server_name = super::mcp_interactions::server_name_from_config_path(&self.config_path);
-        let privacy = committed(&gcx).map_err(|error| format!("Request not sent: {error}"))?;
-        // The same rules the catalog uses: unknown project rules refuse every MCP call.
-        let access = privacy
-            .access_policy()
-            .map_err(|error| format!("Request not sent: {error}"))?;
-        if !bypass
-            && !access.tool_access.providers.is_empty()
-            && (current_model.is_empty()
-                || !access.tool_access.mcp_allowed(
-                    crate::tools::tools_list::provider_of_model(&current_model),
-                    &server_name,
-                ))
-        {
-            return Err(
-                "Request not sent: MCP access is restricted by the committed privacy policy".into(),
-            );
-        }
-        privacy
-            .audit(&gcx, &mcp_destination(&server_name), explicit_paths)
-            .map_err(|error| format!("Request not sent: {error}"))?;
+        check_mcp_privacy(
+            &gcx,
+            &self.config_path,
+            &current_model,
+            bypass,
+            &input_schema,
+            &json_args,
+        )?;
         let mut call_params = CallToolRequestParams::new(self.mcp_tool.name.clone());
         if let serde_json::Value::Object(arguments) = json_args {
             call_params = call_params.with_arguments(arguments);
@@ -410,119 +599,19 @@ impl Tool for ToolMCP {
                     return Err(error_msg);
                 }
 
-                let structured_content = result.structured_content;
-                let mut elements = Vec::new();
-                for content in result.content {
-                    match content {
-                        ContentBlock::Text(text_content) => {
-                            elements.push(MultimodalElement {
-                                m_type: "text".to_string(),
-                                m_content: text_content.text,
-                            });
-                        }
-                        ContentBlock::Image(image_content) => {
-                            if model_supports_multimodality {
-                                let mime_type = if image_content.mime_type.starts_with("image/") {
-                                    image_content.mime_type
-                                } else {
-                                    format!("image/{}", image_content.mime_type)
-                                };
-                                elements.push(MultimodalElement {
-                                    m_type: mime_type,
-                                    m_content: image_content.data,
-                                })
-                            } else {
-                                elements.push(MultimodalElement {
-                                    m_type: "text".to_string(),
-                                    m_content: "Server returned an image, but model does not support multimodality".to_string(),
-                                })
-                            }
-                        }
-                        ContentBlock::Audio(audio_content) => elements.push(MultimodalElement {
-                            m_type: "text".to_string(),
-                            m_content: format!(
-                                "[Audio content: {}, {} bytes - audio playback not supported]",
-                                audio_content.mime_type,
-                                audio_content.data.len(),
-                            ),
-                        }),
-                        ContentBlock::Resource(embedded) => {
-                            let raw_text = match &embedded.resource {
-                                rmcp::model::ResourceContents::TextResourceContents {
-                                    uri,
-                                    mime_type,
-                                    text,
-                                    ..
-                                } => {
-                                    format!(
-                                        "[Resource: {} ({}) - {}]\n{}",
-                                        uri,
-                                        mime_type.as_deref().unwrap_or("unknown"),
-                                        uri,
-                                        text,
-                                    )
-                                }
-                                rmcp::model::ResourceContents::BlobResourceContents {
-                                    uri,
-                                    mime_type,
-                                    blob,
-                                    ..
-                                } => {
-                                    format!(
-                                        "[Resource: {} ({}) - {} bytes blob]",
-                                        uri,
-                                        mime_type.as_deref().unwrap_or("unknown"),
-                                        blob.len(),
-                                    )
-                                }
-                                _ => "[unsupported resource]".to_owned(),
-                            };
-                            elements.push(MultimodalElement {
-                                m_type: "text".to_string(),
-                                m_content: raw_text,
-                            });
-                        }
-                        ContentBlock::ResourceLink(resource) => {
-                            elements.push(MultimodalElement {
-                                m_type: "text".to_string(),
-                                m_content: format!("[Resource link: {}]", resource.uri),
-                            });
-                        }
-                        _ => elements.push(MultimodalElement {
-                            m_type: "text".to_string(),
-                            m_content: "[unsupported content]".to_string(),
-                        }),
-                    }
-                }
-
-                let content = if elements.iter().all(|el| el.m_type == "text") {
-                    ChatContent::SimpleText(
-                        elements
-                            .into_iter()
-                            .map(|el| el.m_content)
-                            .collect::<Vec<_>>()
-                            .join("\n\n"),
-                    )
-                } else {
-                    ChatContent::Multimodal(elements)
-                };
+                let content = mcp_result_content(result.content, model_supports_multimodality);
 
                 {
                     let mut m = session_metrics.lock().await;
                     m.record_call_success(&self.mcp_tool.name, call_start);
                 }
-                let mut message = ChatMessage {
-                    role: "tool".to_string(),
+                ContextEnum::ChatMessage(mcp_result_message(
+                    tool_call_id,
+                    &self.config_path,
+                    &self.mcp_tool,
                     content,
-                    tool_calls: None,
-                    tool_call_id: tool_call_id.clone(),
-                    ..Default::default()
-                };
-                attach_structured_content(&mut message, structured_content);
-                if let Some(metadata) = mcp_metadata(self, &message.content) {
-                    message.extra.insert("mcp".to_string(), metadata);
-                }
-                ContextEnum::ChatMessage(message)
+                    result.structured_content,
+                ))
             }
             Err(e) => {
                 let error_msg =
@@ -558,45 +647,7 @@ impl Tool for ToolMCP {
     }
 
     fn tool_description(&self) -> ToolDesc {
-        let input_schema = {
-            let mut map = self.mcp_tool.input_schema.as_ref().clone();
-            if !map.contains_key("type") {
-                map.insert("type".to_string(), serde_json::json!("object"));
-            }
-            serde_json::Value::Object(map)
-        };
-
-        let tool_name = self.model_name.clone();
-
-        let annotations = self
-            .mcp_tool
-            .annotations
-            .as_ref()
-            .and_then(|a| serde_json::to_value(a).ok());
-
-        ToolDesc {
-            name: tool_name,
-            display_name: self.mcp_tool.name.to_string(),
-            source: ToolSource {
-                source_type: ToolSourceType::Integration,
-                config_path: self.config_path.clone(),
-            },
-            experimental: false,
-            allow_parallel: false,
-            description: self
-                .mcp_tool
-                .description
-                .to_owned()
-                .unwrap_or_default()
-                .to_string(),
-            input_schema,
-            output_schema: self
-                .mcp_tool
-                .output_schema
-                .as_ref()
-                .map(|schema| serde_json::Value::Object(schema.as_ref().clone())),
-            annotations,
-        }
+        mcp_tool_description(&self.model_name, &self.config_path, &self.mcp_tool)
     }
 
     async fn command_to_match_against_confirm_deny(
@@ -898,7 +949,7 @@ mod tests {
         let tool = make_tool_mcp(serde_json::json!({"type": "object"}));
         let content = ChatContent::SimpleText("{\"ok\":true}".to_string());
 
-        let metadata = mcp_metadata(&tool, &content).unwrap();
+        let metadata = mcp_metadata(&tool.config_path, &tool.mcp_tool, &content).unwrap();
 
         assert_eq!(metadata["server"], "mcp_stdio_server");
         assert_eq!(metadata["tool"], "test_tool");
@@ -912,7 +963,12 @@ mod tests {
         let mut tool = make_tool_mcp(serde_json::json!({"type": "object"}));
         tool.mcp_tool.name = "get secret=token".into();
 
-        assert!(mcp_metadata(&tool, &ChatContent::SimpleText("ok".to_string())).is_none());
+        assert!(mcp_metadata(
+            &tool.config_path,
+            &tool.mcp_tool,
+            &ChatContent::SimpleText("ok".to_string())
+        )
+        .is_none());
     }
 
     #[derive(Clone)]

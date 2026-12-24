@@ -17,6 +17,7 @@ use std::sync::{
 };
 
 use refact_context_api::PathsAccess;
+use refact_core::chat_types::REBUILT_SUMMARY_EXTRA_KEY;
 
 use crate::call_validation::{ChatContent, ChatMessage};
 use crate::global_context::GlobalContext;
@@ -730,9 +731,9 @@ async fn reconstruct_context_inner(
     mark_reconstructed_messages(&mut messages);
     if let Some(summary) = messages
         .iter_mut()
-        .find(|message| message.extra.contains_key("reconstruction_summary"))
+        .find(|message| message.extra.contains_key(REBUILT_SUMMARY_EXTRA_KEY))
     {
-        summary.extra.insert("reconstruction_summary".into(), serde_json::json!({
+        summary.extra.insert(REBUILT_SUMMARY_EXTRA_KEY.into(), serde_json::json!({
             "generated_at": chrono::Utc::now().to_rfc3339(),
             "source_first_message_id": request.messages.first().map(|message| &message.message_id),
             "source_last_message_id": request.messages.last().map(|message| &message.message_id),
@@ -750,20 +751,15 @@ async fn reconstruct_context_inner(
 }
 
 fn mark_reconstructed_messages(messages: &mut [ChatMessage]) {
-    let mut marked_summary = false;
     for message in messages.iter_mut() {
         if !message.message_id.is_empty() {
             continue;
         }
         message.message_id = uuid::Uuid::new_v4().to_string();
-        if message.role == "user"
-            && !marked_summary
-            && !matches!(&message.content, ChatContent::ContextFiles(_))
-        {
-            marked_summary = true;
+        if message.role == "user" && !matches!(&message.content, ChatContent::ContextFiles(_)) {
             message
                 .extra
-                .insert("reconstruction_summary".into(), serde_json::json!({}));
+                .insert(REBUILT_SUMMARY_EXTRA_KEY.into(), serde_json::json!({}));
         }
     }
 }
@@ -811,6 +807,22 @@ pub async fn assemble_new_chat<T: PathsAccess + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_user_row_that_a_rebuild_writes_is_marked_as_its_summary() {
+        let mut kept = ChatMessage::new("user".into(), "A pending question".into());
+        kept.message_id = "kept".into();
+        let mut rows = vec![
+            ChatMessage::new("user".into(), "## Previous Conversation".into()),
+            ChatMessage::new("user".into(), "## Summary".into()),
+            kept,
+        ];
+        mark_reconstructed_messages(&mut rows);
+        let marked = rows
+            .iter()
+            .map(|row| row.extra.contains_key(REBUILT_SUMMARY_EXTRA_KEY));
+        assert_eq!(marked.collect::<Vec<_>>(), [true, true, false]);
+    }
 
     #[test]
     fn author_projection_reaches_the_actual_reconstruction_prompt() {

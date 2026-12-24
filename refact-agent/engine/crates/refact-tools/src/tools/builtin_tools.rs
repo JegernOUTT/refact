@@ -207,6 +207,7 @@ pub(crate) fn generic_builtin_tool_groups(config_path: String) -> Vec<ToolGroup>
     let knowledge_tools: Vec<Box<dyn Tool + Send>> = vec![
         Box::new(crate::tools::tool_activate_skill::ToolActivateSkill {
             config_path: config_path.clone(),
+            only_lent: false,
         }),
         Box::new(crate::tools::tool_knowledge::ToolGetKnowledge {
             config_path: config_path.clone(),

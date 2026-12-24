@@ -241,6 +241,7 @@ impl From<&BackgroundAgent> for BackgroundAgentSummary {
         Self {
             agent_id: record.agent_id.clone(),
             parent_chat_id: record.parent_chat_id.clone(),
+            parent_tool_call_id: record.parent_tool_call_id.clone(),
             child_chat_id: record.child_chat_id.clone(),
             kind: record.kind.as_str().to_string(),
             status: record.status.as_str().to_string(),

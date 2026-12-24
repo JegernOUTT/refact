@@ -91,17 +91,49 @@ pub(crate) async fn expand_skill_includes(
     Ok((lines.join("\n"), provenance))
 }
 
+pub(crate) const MAX_INDEXED: usize = 64;
+pub(crate) const MAX_INDEXED_LENT: usize = 32;
+const LENT_HEADING: &str = "\n## Skills lent by the user's editor\n";
+
 pub(crate) fn model_index_text(
     indices: &[&crate::ext::skills::SkillIndex],
 ) -> (String, Vec<String>) {
-    let mut offered = Vec::new();
     let mut text =
         "## Available skills\nHeaders only. For a relevant inactive skill and a free slot, call native `activate_skill` by exact name now. If no domain skill fits, use `await skill_search(query=...)` when available before inventing a workflow. Inspect candidates; use `skill_enable` for one-off work or `skill_install` for reusable project skills when writes are in scope.\n"
             .to_string();
+    let offered = push_headers(&mut text, indices, MAX_INDEXED, 12 * 1024);
+    (text, offered)
+}
+
+/// Appends the skills an editor lends. They have their own space, so that they take none from the
+/// others.
+pub(crate) fn push_lent_index(
+    text: &mut String,
+    indices: &[&crate::ext::skills::SkillIndex],
+) -> Vec<String> {
+    text.push_str(LENT_HEADING);
+    text.push_str("For this chat only. Only these skills tell which commands the editor's MCP tools take, so load the matching one with the native tool `activate_skill` before you call such a tool.\n");
+    let max_bytes = text.len() + 8 * 1024;
+    push_headers(text, indices, MAX_INDEXED_LENT, max_bytes)
+}
+
+/// How long the list may become with the skills of MCP servers, which follow the lent ones.
+pub(crate) fn max_index_bytes(index: &str) -> usize {
+    let lent = index.find(LENT_HEADING).map_or(0, |at| index.len() - at);
+    16 * 1024 + lent
+}
+
+fn push_headers(
+    text: &mut String,
+    indices: &[&crate::ext::skills::SkillIndex],
+    max_count: usize,
+    max_bytes: usize,
+) -> Vec<String> {
+    let mut offered = Vec::new();
     for skill in indices
         .iter()
         .filter(|s| !s.disable_model_invocation)
-        .take(64)
+        .take(max_count)
     {
         let hint = skill.when_to_use.as_deref().unwrap_or_default().trim();
         let mut description: String = skill.description.chars().take(320).collect();
@@ -117,11 +149,11 @@ pub(crate) fn model_index_text(
             skill.name,
             description.replace(['\r', '\n'], " ")
         );
-        if text.len() + line.len() > 12 * 1024 {
+        if text.len() + line.len() > max_bytes {
             break;
         }
         text.push_str(&line);
         offered.push(skill.name.clone());
     }
-    (text, offered)
+    offered
 }

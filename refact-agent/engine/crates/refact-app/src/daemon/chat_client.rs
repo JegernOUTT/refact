@@ -452,7 +452,7 @@ pub(crate) async fn bus_hello(
     open_bus(client, url, token).await.map(|(hello, _)| hello)
 }
 
-async fn open_bus(
+pub(super) async fn open_bus(
     client: &reqwest::Client,
     url: &str,
     token: Option<&str>,

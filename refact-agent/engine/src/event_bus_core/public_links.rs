@@ -16,6 +16,7 @@ mod tests;
 mod transcript;
 
 use store::Store;
+pub(crate) use transcript::saved_message;
 use transcript::{Message, Source};
 
 type Result<T> = std::result::Result<T, StatusCode>;

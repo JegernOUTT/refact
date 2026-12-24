@@ -17,6 +17,8 @@ pub enum CommandSource {
         path: PathBuf,
         project: Option<PathBuf>,
     },
+    /// A folder an editor lends to one chat.
+    LentByEditor(PathBuf),
 }
 
 #[derive(Debug, Clone)]

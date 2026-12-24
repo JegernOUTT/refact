@@ -129,6 +129,19 @@ pub struct ToolCatalogSnapshot {
     pub aliases: ToolAliasRegistry,
     /// The scope the catalog's mode resolved in; tool pools built from it use the same scope.
     pub mode_scope: Option<CatalogModeScope>,
+    /// The MCP servers an editor lent to the chat this catalog is for; tool pools built from it
+    /// contain the same servers' tools.
+    pub chat_mcp: Option<ChatMcpRef>,
+}
+
+/// The MCP servers lent to one chat at one moment. `revision` changes whenever they do and is
+/// never reused.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ChatMcpRef {
+    pub chat_id: String,
+    pub revision: u64,
+    /// Whether folders with skills come with them.
+    pub has_skills: bool,
 }
 
 /// Where a chat's mode definitions resolve: global modes only, or one project's.
@@ -303,6 +316,7 @@ pub trait ToolRegistry: Send + Sync {
             policy,
             aliases: build_registry_from_names(&names),
             mode_scope: None,
+            chat_mcp: None,
         })
     }
     /// Registries that do not support user-facing catalogs retain their policy ceiling.
@@ -330,9 +344,25 @@ pub trait ToolRegistry: Send + Sync {
         self.acquire_tool_catalog_with_intent(mode, model_id, execution_scope, intent)
             .await
     }
+    /// `acquire_tool_catalog_in_scope` for a turn of `chat_id`, with the tools of the MCP servers
+    /// an editor lent to that chat. Only the chat's own turns may ask for it.
+    async fn acquire_chat_tool_catalog(
+        &self,
+        chat_id: &str,
+        mode: &str,
+        model_id: Option<&str>,
+        execution_scope: Option<&str>,
+        intent: ToolCatalogIntent,
+        mode_scope: Option<&CatalogModeScope>,
+    ) -> Arc<ToolCatalogSnapshot> {
+        let _ = chat_id;
+        self.acquire_tool_catalog_in_scope(mode, model_id, execution_scope, intent, mode_scope)
+            .await
+    }
     /// Deferred result audit: do not serve a prior-publication snapshot.
     async fn current_tool_descriptor_in_scope(
         &self,
+        chat_id: &str,
         mode: &str,
         model_id: Option<&str>,
         intent: ToolCatalogIntent,

@@ -115,7 +115,7 @@ impl AtCommand for AtAstDefinition {
         match codegraph_opt {
             Some(service) => {
                 let defs = service.definitions(arg_symbol.text.as_str()).await?;
-                Ok(build_definition_context(gcx.clone(), &arg_symbol.text, &defs).await)
+                build_definition_context(gcx.clone(), &arg_symbol.text, &defs).await
             }
             None => Err("codegraph is not available".to_string()),
         }
@@ -130,21 +130,17 @@ async fn build_definition_context(
     gcx: Arc<crate::global_context::GlobalContext>,
     symbol_text: &str,
     defs: &[Arc<refact_core::ast_types::AstDefinition>],
-) -> (Vec<ContextEnum>, String) {
+) -> Result<(Vec<ContextEnum>, String), String> {
     let file_paths = defs.iter().map(|x| x.cpath.clone()).collect::<Vec<_>>();
     let short_file_paths = crate::files_correction::shortify_paths(gcx.clone(), &file_paths).await;
 
-    let text = if let Some(path0) = short_file_paths.get(0) {
-        if short_file_paths.len() > 1 {
-            format!("`{}` (defined in {} and other files)", symbol_text, path0)
-        } else {
-            format!("`{}` (defined in {})", symbol_text, path0)
-        }
+    let Some(path0) = short_file_paths.get(0) else {
+        return Err("definition not found in the project index".to_string());
+    };
+    let text = if short_file_paths.len() > 1 {
+        format!("`{}` (defined in {} and other files)", symbol_text, path0)
     } else {
-        format!(
-            "`{}` (definition not found in the project index)",
-            symbol_text
-        )
+        format!("`{}` (defined in {})", symbol_text, path0)
     };
 
     let mut result = vec![];
@@ -161,11 +157,24 @@ async fn build_definition_context(
             skip_pp: false,
         });
     }
-    (
+    Ok((
         result
             .into_iter()
             .map(ContextEnum::ContextFile)
             .collect::<Vec<ContextEnum>>(),
         text,
-    )
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_definition_that_the_index_does_not_have_is_an_error() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let found = build_definition_context(gcx, "Thing", &[]).await;
+        let reason = found.unwrap_err();
+        assert_eq!(reason, "definition not found in the project index");
+    }
 }

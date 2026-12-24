@@ -28,3 +28,6 @@ Open `http://127.0.0.1:8488` and authenticate with the token. The project is
 mounted at `/projects/workspace`; daemon state persists in the `refact-state`
 volume. Keep port 8488 behind a firewall or trusted reverse proxy when exposing
 it beyond the local machine.
+
+The container cannot be used as an agent in JetBrains Air, Zed or Xcode on the host, because the project has another
+path there. Install Refact on the host for that. See [Refact in ACP editors](../../docs/acp.md).

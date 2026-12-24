@@ -7,9 +7,11 @@ use tokio::sync::Mutex as AMutex;
 
 use crate::at_commands::at_commands::AtCommandsContext;
 use crate::call_validation::{ChatContent, ChatMessage, ContextEnum};
-use crate::ext::config_dirs::get_skill_roots;
+use crate::ext::config_dirs::{get_chat_skill_roots, get_skill_roots};
+use crate::ext::lent_skills;
+use crate::ext::skill_activation::{activate_resolved, find_skill};
 use crate::ext::skills::{builtin, validate_available_skill_id};
-use crate::wiring::integrations::mcp_skills;
+use crate::wiring::integrations::{is_own_chat_turn, mcp_skills};
 use crate::worktrees::scope::ExecutionScope;
 use refact_chat_api::SkillActivationOrigin;
 use crate::tools::tools_description::{
@@ -18,6 +20,16 @@ use crate::tools::tools_description::{
 
 pub struct ToolActivateSkill {
     pub config_path: String,
+    /// Set in a mode that does not list this tool. The chat has it for the skills its editor lends.
+    pub only_lent: bool,
+}
+
+const ONLY_LENT: &str = "Load a skill that the user's editor lends to this chat, by its `ide:` ID. For an active one, supply `resource` for one of its supporting text files. Skills do not grant tools or change approvals.";
+
+/// Whether a chat with these tools can load only the skills its editor lends.
+pub(crate) fn loads_only_lent(tools: &[ToolDesc]) -> bool {
+    let mut tools = tools.iter();
+    tools.any(|tool| tool.name == "activate_skill" && tool.description == ONLY_LENT)
 }
 
 const BUILTIN_LIST: &str = "builtin:catalog:capabilities";
@@ -58,9 +70,14 @@ impl Tool for ToolActivateSkill {
             },
             experimental: false,
             allow_parallel: false,
-            description: "Load a relevant skill by canonical ID. Use name='builtin:catalog:capabilities' for optional Refact guides; Python does not require a guide. For an already active MCP skill, supply `resource` for one of its listed supporting text files. MCP activation requires the user to type the slash command. Skills do not grant tools or change approvals.".into(),
+            description: if self.only_lent {
+                ONLY_LENT
+            } else {
+                "Load a relevant skill by canonical ID. Use name='builtin:catalog:capabilities' for optional Refact guides; Python does not require a guide. For an already active MCP or `ide:` skill, supply `resource` for one of its supporting text files. MCP activation requires the user to type the slash command. Skills do not grant tools or change approvals."
+            }
+            .into(),
             input_schema: json_schema_from_params(
-                &[("name", "string", "Canonical ID of the skill to activate"), ("arguments", "string", "Optional raw arguments for the local skill template"), ("resource", "string", "Listed URI or relative path of a supporting file of an active MCP skill")],
+                &[("name", "string", "Canonical ID of the skill to activate"), ("arguments", "string", "Optional raw arguments for the local skill template"), ("resource", "string", "Listed URI or relative path of a supporting file of an active MCP or `ide:` skill")],
                 &["name"],
             ),
             output_schema: None,
@@ -79,6 +96,9 @@ impl Tool for ToolActivateSkill {
             Some(v) => return Err(format!("argument `name` is not a string: {:?}", v)),
             None => return Err("argument `name` is missing".to_string()),
         };
+        if self.only_lent && name.contains(':') && !lent_skills::is_id(&name) {
+            return Err("Only skills lent by the editor can be loaded in this chat mode".into());
+        }
         if mcp_skills::is_id(&name) {
             let uri = args.get("resource").and_then(Value::as_str)
                 .ok_or("Ask the user to invoke the MCP skill by its slash command first; only resource reads are available here")?;
@@ -157,8 +177,39 @@ impl Tool for ToolActivateSkill {
                 })],
             ));
         }
-        if args.contains_key("resource") {
-            return Err("Resource reads are only available for active MCP skills".into());
+        let (app, chat_id, scope, model, own_turn) = {
+            let context = ccx.lock().await;
+            (
+                context.app.clone(),
+                context.chat_id.clone(),
+                context.execution_scope.clone(),
+                context.current_model.clone(),
+                is_own_chat_turn(&context, &context.chat_id),
+            )
+        };
+        if let Some(file) = args.get("resource") {
+            let file = file.as_str().ok_or("argument `resource` is not a string")?;
+            let session = app
+                .chat
+                .sessions
+                .committed_session(&chat_id)
+                .filter(|_| own_turn)
+                .ok_or("Only the chat itself can read the files of its editor's skills")?;
+            let (path, text) =
+                lent_skills::read_file(&app, &session, scope.as_ref(), &model, &name, file).await?;
+            return Ok((
+                false,
+                vec![ContextEnum::ChatMessage(ChatMessage {
+                    role: "tool".into(),
+                    content: ChatContent::SimpleText(text),
+                    tool_call_id: tool_call_id.clone(),
+                    extra: serde_json::Map::from_iter([(
+                        "result_sources".into(),
+                        serde_json::json!([path.to_string_lossy()]),
+                    )]),
+                    ..Default::default()
+                })],
+            ));
         }
         if name != BUILTIN_LIST {
             validate_available_skill_id(&name)
@@ -169,14 +220,6 @@ impl Tool for ToolActivateSkill {
             Some(Value::String(value)) => value.as_str(),
             None => "",
             _ => return Err("argument `arguments` is not a string".into()),
-        };
-        let (app, chat_id, scope) = {
-            let context = ccx.lock().await;
-            (
-                context.app.clone(),
-                context.chat_id.clone(),
-                context.execution_scope.clone(),
-            )
         };
         let session = app
             .chat
@@ -189,17 +232,23 @@ impl Tool for ToolActivateSkill {
             }
             return Ok(tool_message(tool_call_id, list_builtin_capabilities()));
         }
-        let roots = get_skill_roots(app.clone(), scope.as_ref()).await;
+        let mut roots = if own_turn {
+            get_chat_skill_roots(app.clone(), scope.as_ref(), &chat_id).await
+        } else {
+            get_skill_roots(app.clone(), scope.as_ref()).await
+        };
+        if self.only_lent {
+            roots.0.retain(|root| lent_skills::is_lent(&root.source));
+        }
         let projects = crate::ext::config_dirs::skill_project_dirs(&app, scope.as_ref()).await;
-        let activation = crate::ext::skill_activation::activate(
-            &roots,
-            &name,
-            SkillActivationOrigin::Model,
-            arguments,
-            &chat_id,
-            projects.last().map(|dir| dir.as_path()),
-        )
-        .await;
+        let project = projects.last().map(|dir| dir.as_path());
+        let activation = match find_skill(&roots, &name).await {
+            Ok(pack) => {
+                let origin = SkillActivationOrigin::Model;
+                activate_resolved(&pack, origin, arguments, &chat_id, project).await
+            }
+            Err(reason) => Err(reason),
+        };
         let mut live = session.lock().await;
         if live.closed
             || crate::worktrees::scope::ExecutionScope::from_thread(&live.thread) != scope
@@ -213,16 +262,17 @@ impl Tool for ToolActivateSkill {
                 return Err(reason.into());
             }
         };
+        let id = activated.pin.id.clone();
         let invocation = activated.requires_invocation();
         let changed = live.admit_skill_invocation(activated)?;
         Ok(tool_message(
             tool_call_id,
             if invocation {
-                format!("Skill '{name}' accepted for this reply.")
+                format!("Skill '{id}' accepted for this reply.")
             } else if changed {
-                format!("Skill '{name}' activated.")
+                format!("Skill '{id}' activated.")
             } else {
-                format!("Skill '{name}' is already active.")
+                format!("Skill '{id}' is already active.")
             },
         ))
     }
@@ -235,6 +285,7 @@ mod tests {
     fn test_activate_skill_not_parallel() {
         let tool = ToolActivateSkill {
             config_path: String::new(),
+            only_lent: false,
         };
         assert!(
             !tool.tool_description().allow_parallel,

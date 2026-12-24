@@ -11,6 +11,7 @@ pub use refact_lsp::host::logging::*;
 pub use refact_lsp::host::{lock, paths, resources};
 pub mod buddy_reconciliation;
 pub mod buddy_wake;
+pub(crate) mod bus_client;
 pub mod chat_client;
 pub mod cli;
 pub mod client;
@@ -37,6 +38,8 @@ pub mod state;
 pub mod supervisor;
 #[cfg(test)]
 mod test_support;
+#[cfg(test)]
+pub(crate) use test_support::refused_loopback_port;
 pub(crate) mod update_preview;
 pub mod web;
 
@@ -123,7 +126,9 @@ pub async fn run_daemon(foreground: bool, port: Option<u16>) {
         eprintln!("failed to resolve daemon account path: {error}");
         std::process::exit(1);
     });
-    let code = run_daemon_entry_with_paths(config, paths, foreground, true).await;
+    let replace_older = std::env::var_os(client::NO_TAKEOVER).is_none();
+    std::env::remove_var(client::NO_TAKEOVER);
+    let code = run_daemon_entry_with_paths(config, paths, foreground, true, replace_older).await;
     if code != 0 {
         std::process::exit(code);
     }
@@ -135,7 +140,7 @@ pub async fn run_daemon(foreground: bool, port: Option<u16>) {
 #[cfg(test)]
 pub(crate) async fn run_test_daemon(config: config::DaemonConfig, paths: RuntimePaths) -> i32 {
     crate::install_runtimes();
-    run_daemon_entry_with_paths(config, paths, false, false).await
+    run_daemon_entry_with_paths(config, paths, false, false, true).await
 }
 
 pub(crate) async fn run_daemon_entry_with_paths(
@@ -143,6 +148,7 @@ pub(crate) async fn run_daemon_entry_with_paths(
     paths: RuntimePaths,
     foreground: bool,
     install_signal_handlers: bool,
+    replace_older: bool,
 ) -> i32 {
     let _log_guard = setup_logging(&paths.daemon_log_path);
     let mut lock_file = match lock::open_lock(&paths.lock_path) {
@@ -164,6 +170,10 @@ pub(crate) async fn run_daemon_entry_with_paths(
         match lock::try_lock(&mut lock_file) {
             Ok(guard) => break guard,
             Err(error) if lock::is_already_locked(&error) => {
+                if !replace_older {
+                    print_already_running(&paths.daemon_json_path).await;
+                    return 0;
+                }
                 let now = std::time::Instant::now();
                 if relaunch_wait && now < lock_deadline {
                     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
@@ -571,7 +581,7 @@ async fn forward_signals(state: Arc<state::DaemonState>) {
     std::process::exit(130);
 }
 
-async fn wait_for_signal() {
+pub(crate) async fn wait_for_signal() {
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
         _ = wait_for_sigterm() => {}
@@ -1352,6 +1362,29 @@ mod tests {
         assert!(other.requests() > 0);
         assert!(other.shutdowns.lock().unwrap().is_empty());
         assert!(paths.daemon_json_path.exists());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_daemon_told_not_to_take_over_leaves_an_older_one_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::in_dir(dir.path());
+        let older = OlderDaemon::new(&paths, 4242, "0.0.1");
+        let (port, server) = older.serve_pre_bus_api().await;
+        write_pre_bus_daemon_json(&paths.daemon_json_path, 4242, port, "0.0.1");
+        let published = fs::read(&paths.daemon_json_path).unwrap();
+
+        let code = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_daemon_entry_with_paths(loopback_config(), paths.clone(), false, false, false),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(code, 0);
+        assert_eq!(older.requests(), 0);
+        assert!(older.shutdowns.lock().unwrap().is_empty());
+        assert_eq!(fs::read(&paths.daemon_json_path).unwrap(), published);
         server.abort();
     }
 

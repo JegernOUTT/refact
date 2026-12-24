@@ -513,6 +513,7 @@ async fn hook_fixture(command: &str) -> (NestedDispatcher, tempfile::TempDir, te
     *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
     crate::yaml_configs::customization_registry::tests::commit_project_registry(&gcx, &root).await;
     d.config.app = AppState::from_gcx(gcx).await;
+    d.config.ccx.lock().await.app = d.config.app.clone();
     std::fs::write(config.path().join("hooks.yaml"),format!("hooks:\n  PreToolUse:\n    - hooks:\n        - type: command\n          command: {command:?}\n")).unwrap();
     crate::ext::hooks_runner::clear_hook_cache_for_tests();
     register_fixture(&mut d, false);
@@ -529,6 +530,59 @@ async fn pretooluse_deny_raises_permission_error() {
         "PermissionError"
     )
     .contains("nested-denied"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial(permission_decision_hooks)]
+async fn hook_denial_sends_no_link_request() {
+    use crate::tools::file_edit::tool_update_textdoc::ToolUpdateTextDoc;
+
+    let (mut d, run, config) = hook_fixture("exit 2").await;
+    let root = dunce::canonicalize(run.path()).unwrap();
+    let file = root.join("a.rs");
+    std::fs::write(&file, "one\n").unwrap();
+    let edit_tool = || ToolUpdateTextDoc {
+        config_path: String::new(),
+    };
+    let function = &mut Arc::get_mut(&mut d.config.catalog).unwrap().functions[0];
+    function.tool_name = "update_textdoc".into();
+    function.input_schema = edit_tool().tool_description().input_schema;
+    d.config.app.tool_registry = Arc::new(
+        crate::app_state::AppToolRegistry::with_fixture_tool_factory(
+            d.config.app.gcx.clone(),
+            Arc::new(move || vec![Box::new(edit_tool()) as Box<dyn Tool + Send>]),
+        ),
+    );
+    set_mode_rule_for(&mut d, "update_textdoc", "allow").await;
+    d.config.thread.auto_approve_editing_tools = true;
+    d.config.max_nested_calls = 2;
+    let link = refact_lsp::editor_link::LinkRequest {
+        client: "Zed".into(),
+        roots: vec![root],
+        read: true,
+        write: true,
+    };
+    let links = &d.config.app.gcx.editor_links;
+    let mut editor = links.open(&d.config.chat_id, link).unwrap();
+    let args = json!({"path": file, "old_str": "one", "replacement": "two"});
+    let denied = d.dispatch(1, "fixture", args.clone(), None).await;
+    exception(denied, "PermissionError");
+    assert!(futures::poll!(Box::pin(editor.next())).is_pending());
+
+    std::fs::write(config.path().join("hooks.yaml"), "hooks: {}\n").unwrap();
+    crate::ext::hooks_runner::clear_hook_cache_for_tests();
+    let allowed = d.dispatch(2, "fixture", args, None);
+    tokio::pin!(allowed);
+    let frame = tokio::select! {
+        early = &mut allowed => panic!("{}", serde_json::to_string(&early.record).unwrap()),
+        frame = editor.next() => frame.unwrap(),
+    };
+    assert!(editor.send(frame).unwrap().contains("read_text"));
+    // Without its editor the chat works on disk.
+    drop(editor);
+    assert!(matches!(allowed.await.result, HostResult::Ok(_)));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "two\n");
 }
 
 #[cfg(unix)]

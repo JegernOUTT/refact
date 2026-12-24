@@ -243,6 +243,20 @@ describe("Buddy native decisions", () => {
     ).toBeTruthy();
   });
 
+  it("previews all of a command that contains a fence", async () => {
+    const text =
+      "It wants to run:\n\n````\necho '```'; make clean\n````\n\nFolder: `/src`";
+    const questions = [{ id: "command", type: "yes_no", text }];
+    const asked = { ...row, question: { ...question, questions } };
+    installNativeBuddyBus([
+      decisionsFrame({ ...snapshot, questions: [asked] }),
+      workFrame(),
+    ]);
+    renderNativeBuddy(<BuddyNativeDecisions compact />);
+    const preview = "It wants to run: echo '```'; make clean Folder: /src";
+    expect(await screen.findByText(preview)).toBeTruthy();
+  });
+
   it("sends a native answer once and waits for native resolution rather than HTTP queue acceptance", async () => {
     const commands: Record<string, unknown>[] = [];
     const bus = installNativeBuddyBus([decisionsFrame()]);

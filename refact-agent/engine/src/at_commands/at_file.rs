@@ -4,11 +4,9 @@ use regex::Regex;
 use tokio::sync::Mutex as AMutex;
 use std::sync::Arc;
 
-use crate::at_commands::at_commands::{
-    AtCommand, AtCommandsContext, AtParam, vec_context_file_to_context_tools,
-};
+use crate::at_commands::at_commands::{AtCommand, AtCommandsContext, AtParam};
 use crate::at_commands::execute_at::{AtCommandMember, correct_at_arg};
-use crate::files_in_workspace::get_file_text_from_memory_or_disk_for_model_context;
+use crate::files_in_workspace::{get_requested_file_text, prepare_model_file_read_context};
 use crate::call_validation::{ChatMessage, ContextFile, ContextEnum};
 use crate::files_correction::{
     canonicalize_normalized_path, correct_to_nearest_filename, correct_to_nearest_dir_path,
@@ -410,21 +408,37 @@ impl AtParam for AtParamFilePath {
     }
 }
 
+/// The lines of the file, after what the model should know about where they come from.
 pub async fn context_file_from_file_path(
     gcx: Arc<GlobalContext>,
+    model: String,
     file_path_hopefully_corrected: String,
-) -> Result<ContextFile, String> {
+) -> Result<Vec<ContextEnum>, String> {
     let mut line1 = 0;
     let mut line2 = 0;
     let mut file_path_no_colon = file_path_hopefully_corrected.clone();
     let colon_kind_mb = colon_lines_range_from_arg(&mut file_path_no_colon);
     let gradient_type = gradient_type_from_range_kind(&colon_kind_mb);
 
-    let file_content = get_file_text_from_memory_or_disk_for_model_context(
-        gcx.clone(),
-        &PathBuf::from(&file_path_no_colon),
-    )
-    .await?;
+    let path = PathBuf::from(&file_path_no_colon);
+    let read_context = prepare_model_file_read_context(gcx.clone(), model).await;
+    let max_bytes = crate::runtime_settings::current().cat_max_file_bytes;
+    let read = get_requested_file_text(gcx.clone(), &path, &read_context, max_bytes).await;
+    let read = read.map_err(|error| {
+        if error.contains("byte search limit") {
+            format!("the file exceeds cat_max_file_bytes ({max_bytes})")
+        } else {
+            error
+        }
+    })?;
+    let say = |text| ContextEnum::ChatMessage(ChatMessage::new("plain_text".to_string(), text));
+    let mut found: Vec<_> = read.note.into_iter().map(|note| say(note.text)).collect();
+    if read.from_editor && read.text.is_empty() {
+        // An empty context file would be filled from disk.
+        found.push(say(format!("{file_path_no_colon} is empty.")));
+        return Ok(found);
+    }
+    let file_content = read.text;
     let file_line_count = file_content.lines().count().max(1);
 
     if let Some(colon) = &colon_kind_mb {
@@ -456,7 +470,7 @@ pub async fn context_file_from_file_path(
         std::mem::swap(&mut line1, &mut line2);
     }
 
-    Ok(ContextFile {
+    found.push(ContextEnum::ContextFile(ContextFile {
         file_name: refact_core::chat_types::normalize_file_name(file_path_no_colon),
         file_content,
         line1,
@@ -466,7 +480,8 @@ pub async fn context_file_from_file_path(
         usefulness: 100.0,
         skip_pp: false,
         file_rev: None,
-    })
+    }));
+    Ok(found)
 }
 
 #[async_trait]
@@ -484,13 +499,14 @@ impl AtCommand for AtFile {
         if let Some(scope) = ccx.lock().await.execution_scope.clone() {
             scope.ensure_active_root()?;
         }
-        let (gcx, top_n, is_preview, execution_scope) = {
+        let (gcx, top_n, is_preview, execution_scope, model) = {
             let ccx_lock = ccx.lock().await;
             (
                 ccx_lock.global_context.clone(),
                 ccx_lock.top_n,
                 ccx_lock.is_preview,
                 ccx_lock.execution_scope.clone(),
+                ccx_lock.current_model.clone(),
             )
         };
 
@@ -522,14 +538,13 @@ impl AtCommand for AtFile {
                 arg0.ok = true;
                 args[0] = arg0.clone();
 
-                match context_file_from_file_path(gcx.clone(), resolved).await {
-                    Ok(context_file) => {
+                match context_file_from_file_path(gcx.clone(), model, resolved).await {
+                    Ok(mut result) => {
                         let replacement_text = if cmd.pos1 == 0 {
                             "".to_string()
                         } else {
                             arg0.text.clone()
                         };
-                        let mut result = vec_context_file_to_context_tools(vec![context_file]);
                         let notice_text = format_scope_notices(&notices);
                         if !notice_text.is_empty() {
                             result.insert(
@@ -585,10 +600,7 @@ impl AtCommand for AtFile {
                 cmd.reason = arg0.reason.clone();
                 return Ok((vec![], "".to_string()));
             }
-            return Err(format!(
-                "arg0 is incorrect: {:?}. Reason: {:?}",
-                arg0.text, arg0.reason
-            ));
+            return Err(format!("cannot find {:?}", arg0.text));
         }
 
         let candidates = {
@@ -610,9 +622,9 @@ impl AtCommand for AtFile {
             return Err(format!("cannot find {:?}", arg0.text));
         }
 
-        let context_file =
-            match context_file_from_file_path(gcx.clone(), candidates[0].clone()).await {
-                Ok(cf) => cf,
+        let found =
+            match context_file_from_file_path(gcx.clone(), model, candidates[0].clone()).await {
+                Ok(found) => found,
                 Err(e) => {
                     if is_preview {
                         cmd.ok = false;
@@ -629,10 +641,7 @@ impl AtCommand for AtFile {
             arg0.text.clone()
         };
 
-        Ok((
-            vec_context_file_to_context_tools(vec![context_file]),
-            replacement_text,
-        ))
+        Ok((found, replacement_text))
     }
 }
 

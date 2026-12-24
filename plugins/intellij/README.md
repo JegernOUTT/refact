@@ -2,6 +2,15 @@
 
 This JetBrains plugin is part of the [JegernOUTT/refact](https://github.com/JegernOUTT/refact) monorepo.
 
+## Refact in JetBrains Air
+
+**Settings → Tools → Refact.ai** has a **JetBrains Air** row that adds Refact to the agents of Air and AI Assistant,
+repairs the entry or removes it. The same actions are in Find Action. **Open Refact Chat by Link** opens a chat in the
+Refact panel. See [Refact in JetBrains Air, Zed and Xcode](../../docs/acp.md).
+
+The plugin does not edit `acp.json` itself. It runs `refact acp setup`. Air is an optional dependency that only tells
+whether Air is there. Its classes are internal API and must not be used.
+
 ## Development
 
 ```bash

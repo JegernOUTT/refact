@@ -61,6 +61,7 @@ pub enum SearchKind {
 pub enum SearchScope {
     User,
     Project,
+    Chat,
     Catalog,
 }
 
@@ -72,6 +73,7 @@ pub enum SearchSource {
     Refact,
     InstalledPlugin,
     ConfiguredRoot,
+    Editor,
     Catalog {
         provider: CatalogProvider,
         source_id: String,
@@ -193,6 +195,7 @@ impl<'a> SearchCandidate<'a> {
                     AdditionalSkills {
                         project: None, ..
                     } => "user-configured",
+                    LentByEditor(_) => "chat-editor",
                 };
                 add(&mut hash, source_tag);
             }
@@ -250,7 +253,7 @@ impl<'a> SearchCandidate<'a> {
 
     fn provenance(&self, candidate_key: CandidateKey) -> SearchProvenance {
         use CommandSource::*;
-        use SearchScope::{Catalog, Project, User};
+        use SearchScope::{Catalog, Chat, Project, User};
         let (scope, source) = match self.record {
             Record::Installed(skill) => match &skill.full.index.source {
                 GlobalAgents => (User, SearchSource::Agents),
@@ -266,6 +269,7 @@ impl<'a> SearchCandidate<'a> {
                     if project.is_some() { Project } else { User },
                     SearchSource::ConfiguredRoot,
                 ),
+                LentByEditor(_) => (Chat, SearchSource::Editor),
             },
             Record::Catalog(hit) => (
                 Catalog,

@@ -29,6 +29,7 @@ pub(crate) struct SettingsState {
     pub(crate) dispatched: bool,
     pub(crate) awaiting_message_id: Option<String>,
     pub(crate) sends: crate::chat::send_events::SendLedger,
+    pub(crate) prompt: crate::chat::prompt_run::PromptRun,
     pub(crate) turn_settings: Option<Arc<PinnedOrdinary>>,
     pub(in crate::chat) fresh_modes: Option<Arc<FreshChatModes>>,
     pub(in crate::chat) last_admitted_modes: Option<Arc<FreshChatModes>>,
@@ -49,6 +50,7 @@ impl Default for SettingsState {
             dispatched: false,
             awaiting_message_id: None,
             sends: Default::default(),
+            prompt: Default::default(),
             turn_settings: None,
             fresh_modes: None,
             last_admitted_modes: None,
@@ -469,7 +471,9 @@ impl ChatSession {
     /// The appended Send's turn runs, through every continuation, with its prepared settings.
     pub(crate) fn attach_send_dispatch(&mut self, pin: SendPin) {
         self.settings.get_mut().unwrap().turn_settings = Some(pin.ordinary.clone());
+        let request_id = pin.settings.request_id.clone();
         self.attach_settings_dispatch(Some(pin.settings));
+        self.attach_prompt(&request_id);
     }
 
     /// The live thread with the running turn's pinned ordinary settings applied.
@@ -933,7 +937,9 @@ impl ProviderScope {
         }
         if self.main_request {
             self.admitted.store(true, Ordering::Release);
-            session.settings.get_mut().unwrap().dispatched = true;
+            let settings = session.settings.get_mut().unwrap();
+            settings.dispatched = true;
+            settings.prompt.note_reached_model();
         }
         if let Some(sender) = self
             .count_start

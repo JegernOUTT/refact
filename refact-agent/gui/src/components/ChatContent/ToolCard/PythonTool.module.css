@@ -62,7 +62,7 @@
   --python-scroll-lines: 12;
   max-height: calc(
     var(--rf-transcript-mono-line) * var(--python-scroll-lines) +
-      var(--rf-space-2) * 2
+      (var(--rf-space-2) + var(--rf-hairline)) * 2
   );
   overflow-y: auto;
 }

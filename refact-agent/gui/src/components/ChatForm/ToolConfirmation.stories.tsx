@@ -64,3 +64,16 @@ export const Mixed: Story = {
     pauseReasons: MIXED_PAUSE_REASONS,
   },
 };
+
+export const LongCommands: Story = {
+  args: {
+    pauseReasons: ["first", "second", "third"].map((name) => ({
+      type: "confirmation",
+      tool_name: "shell",
+      tool_call_id: name,
+      command: `git commit -m "${`${name} `.repeat(200)}" && git push --force`,
+      rule: "git push*",
+      integr_config_path: null,
+    })),
+  },
+};

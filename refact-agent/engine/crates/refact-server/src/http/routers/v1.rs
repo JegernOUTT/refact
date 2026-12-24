@@ -72,9 +72,9 @@ use crate::http::routers::v1::project_configs::{
     handle_v1_project_configs_rescan, handle_v1_project_configs_bootstrap,
 };
 use crate::http::routers::v1::worktrees::{
-    handle_v1_worktrees_cleanup, handle_v1_worktrees_cleanup_dry_run, handle_v1_worktrees_create,
-    handle_v1_worktrees_delete, handle_v1_worktrees_merge, handle_v1_worktrees_open,
-    handle_v1_worktrees_sync,
+    handle_v1_worktrees_adopt, handle_v1_worktrees_cleanup, handle_v1_worktrees_cleanup_dry_run,
+    handle_v1_worktrees_create, handle_v1_worktrees_delete, handle_v1_worktrees_merge,
+    handle_v1_worktrees_open, handle_v1_worktrees_sync,
 };
 use crate::http::routers::v1::background_agents::{
     handle_v1_background_agents_cancel, handle_v1_background_agents_message,
@@ -375,6 +375,7 @@ fn worktrees_routes() -> Router<AppState> {
             post(handle_v1_worktrees_create)
                 .fallback(|| async { axum::http::StatusCode::NOT_FOUND }),
         )
+        .route("/worktrees/adopt", post(handle_v1_worktrees_adopt))
         .route(
             "/worktrees/cleanup-dry-run",
             post(handle_v1_worktrees_cleanup_dry_run),

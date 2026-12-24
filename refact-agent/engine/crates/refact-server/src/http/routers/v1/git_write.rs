@@ -1755,6 +1755,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn git_routes_do_not_take_a_worktree_for_the_main_checkout_around_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dunce::canonicalize(dir.path()).unwrap();
+        let source_repo = init_repo(&source);
+        let base = [("src/a.txt", "base\n"), ("src/b.txt", "base\n")];
+        let head = commit_all(&source_repo, &base, "base");
+        let tree = source.join(".worktrees").join("robin");
+        let tree_root = tree.to_string_lossy().to_string();
+        git(
+            &source,
+            &["worktree", "add", "-q", "-b", "robin", &tree_root],
+        );
+        for (checkout, text) in [(&source, "main\n"), (&tree, "robin\n")] {
+            for file in ["src/a.txt", "src/b.txt"] {
+                fs::write(checkout.join(file), text).unwrap();
+            }
+        }
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        *gcx.documents_state.workspace_vcs_roots.lock().unwrap() = vec![source.clone()];
+        let service =
+            refact_worktrees::service::WorktreeService::new(gcx.cache_dir.clone(), source.clone())
+                .unwrap();
+        let app = crate::app_state::AppState::from_gcx(gcx).await;
+        let router = crate::http::routers::make_refact_http_server(app);
+        let shown = |folder: PathBuf| {
+            let folder = folder.to_string_lossy().to_string();
+            let folder = url::form_urlencoded::byte_serialize(folder.as_bytes());
+            let uri = format!("/v1/git/status?root={}", folder.collect::<String>());
+            let router = &router;
+            async move {
+                let (status, body) = send(router, "GET", &uri, None).await;
+                (status, body["roots"][0]["root"].clone())
+            }
+        };
+
+        let main_text = source.to_string_lossy().to_string();
+        assert_eq!(
+            shown(source.join("src")).await,
+            (StatusCode::OK, json!(main_text))
+        );
+        // As outside: nobody knows this worktree yet.
+        assert_eq!(shown(tree.clone()).await.0, StatusCode::NOT_FOUND);
+        service.adopt_worktree(&tree).await.unwrap();
+        for folder in [tree.clone(), tree.join("src")] {
+            assert_eq!(shown(folder).await, (StatusCode::OK, json!(tree_root)));
+        }
+
+        for (uri, body) in [
+            (
+                "/v1/git/commit",
+                json!({"root": tree_root, "message": "robin", "paths": ["src/a.txt"]}),
+            ),
+            (
+                "/v1/git/rollback",
+                json!({"root": tree_root, "paths": ["src/b.txt"]}),
+            ),
+        ] {
+            let (status, body) = send(&router, "POST", uri, Some(body)).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        }
+        let tree_repo = Repository::open(&tree).unwrap();
+        let committed = head_commit(&tree_repo).unwrap().unwrap();
+        assert_eq!(committed.parent_id(0).unwrap(), head);
+        assert_eq!(
+            tree_text(&tree_repo, &committed, "src/a.txt").as_deref(),
+            Some("robin\n")
+        );
+        let rolled_back = fs::read_to_string(tree.join("src/b.txt")).unwrap();
+        assert_eq!(rolled_back, "base\n");
+        assert_eq!(head_commit(&source_repo).unwrap().unwrap().id(), head);
+        for file in ["src/a.txt", "src/b.txt"] {
+            assert_eq!(fs::read_to_string(source.join(file)).unwrap(), "main\n");
+        }
+    }
+
+    #[tokio::test]
     async fn git_status_reports_changes_untracked_conflicts_and_unchanged_legacy_lists() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();

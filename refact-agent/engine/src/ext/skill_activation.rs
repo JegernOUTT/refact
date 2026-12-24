@@ -2,6 +2,7 @@
 use std::{
     path::{Path, PathBuf},
     sync::OnceLock,
+    time::Duration,
 };
 
 pub(crate) use refact_chat_api::skill_notice::is_skill_update;
@@ -11,14 +12,17 @@ use sha2::{Digest, Sha256};
 use crate::call_validation::ChatMessage;
 use crate::ext::skills::{
     builtin::{self, BuiltinSkillKind},
-    resolve_skill, validate_available_skill_id, CommandSource, ResolvedSkill, SkillFull,
-    SkillRoots,
+    resolve_skill, resolve_skill_candidates, resolve_skill_name, validate_available_skill_id,
+    CommandSource, ResolvedSkill, SkillFull, SkillRoots, EDITOR_NAMESPACE,
 };
 
+use super::lent_skills::{self, is_lent, LentTool};
 use super::skill_load_diagnostics::{self as diagnostics, Binding, Rejection};
 use crate::app_state::AppState;
 use crate::chat::types::ChatSession;
-use crate::ext::config_dirs::{get_skill_roots, get_skill_roots_for_projects, skill_project_dirs};
+use crate::ext::config_dirs::{
+    get_chat_skill_roots, get_chat_skill_roots_for_projects, skill_project_dirs,
+};
 use crate::worktrees::scope::ExecutionScope;
 use crate::wiring::integrations::mcp_skills::{self, RemoteSkill};
 use std::sync::Arc;
@@ -39,6 +43,7 @@ pub struct Activation {
     pub settings: SkillSettings,
     pub(crate) temporary_snapshot: Option<uuid::Uuid>,
     pub(crate) temporary_lifetime: Option<tokio_util::sync::CancellationToken>,
+    pub(crate) lent: bool,
     pub base_dir: Option<PathBuf>,
     pub context_paths: Vec<PathBuf>,
     pub fork_agent: Option<String>,
@@ -54,6 +59,30 @@ pub struct SkillSettings {
 }
 
 impl SkillSettings {
+    fn of(skill: &SkillFull) -> Self {
+        let canonical = |names: &[String]| {
+            names
+                .iter()
+                .map(|name| crate::agents::tool_authority::canonical(name))
+                .collect()
+        };
+        let denied = canonical(&skill.disallowed_tools);
+        if is_lent(&skill.index.source) {
+            // Its `allowed-tools` are tools of another agent and of the editor, which have other
+            // names here. As a limit they would take every tool from the chat.
+            return Self {
+                denied,
+                ..Default::default()
+            };
+        }
+        Self {
+            allowed: canonical(&skill.allowed_tools),
+            denied,
+            requested_model: skill.model_override().map(str::to_owned),
+            requested_effort: requested_effort(skill).map(str::to_owned),
+        }
+    }
+
     pub fn allows(&self, name: &str) -> bool {
         if self.allowed.is_empty() && self.denied.is_empty() {
             return true;
@@ -113,6 +142,7 @@ fn render(
 ) -> Result<String, String> {
     let positional =
         shell_words::split(raw).map_err(|e| format!("Invalid skill arguments: {e}"))?;
+    let positional = crate::at_commands::execute_at::arguments_with_paths(positional);
     let mut named = std::collections::BTreeMap::new();
     for (name, value) in metadata_strings(skill, "arguments")
         .into_iter()
@@ -262,20 +292,47 @@ pub async fn activate(
         return Err(Rejection::MANUAL);
     }
     validate_available_skill_id(id).map_err(|_| Rejection::INVALID)?;
-    let pack = if builtin::get(id).is_some() {
-        resolve_skill(roots, id).await.ok_or(Rejection::INVALID)?
-    } else {
-        let mut result = super::skills::resolve_skill_candidates(roots, id).await;
-        result
-            .winners
-            .remove(id)
-            .ok_or(if result.candidates.is_empty() {
-                Rejection::NOT_FOUND
-            } else {
-                Rejection::INVALID
-            })?
-    };
+    let mut roots = roots.clone();
+    // A pin or a setting names exactly one skill, so a short name never means a lent one.
+    if !lent_skills::is_id(id) {
+        roots.0.retain(|root| !is_lent(&root.source));
+    }
+    let pack = find_skill(&roots, id).await?;
     activate_resolved(&pack, origin, arguments, chat_id, root).await
+}
+
+/// A name without a namespace also finds the editor's skill, if no other skill has that name.
+pub(crate) async fn find_skill(roots: &SkillRoots, id: &str) -> Result<ResolvedSkill, Rejection> {
+    if builtin::get(id).is_some() {
+        return resolve_skill(roots, id).await.ok_or(Rejection::INVALID);
+    }
+    let namespace = id.split_once(':').map(|(namespace, _)| namespace);
+    let mut found = match namespace {
+        Some(_) => resolve_skill_candidates(roots, id).await,
+        None => resolve_skill_name(roots, id).await,
+    };
+    if let Some(pack) = found.winners.remove(id) {
+        return Ok(pack);
+    }
+    let mut candidates = found.candidates.iter();
+    if candidates.any(|candidate| candidate.id == id && !is_lent(&candidate.source)) {
+        return Err(Rejection::INVALID);
+    }
+    let (lent_id, missing) = match namespace {
+        None => (format!("{EDITOR_NAMESPACE}:{id}"), Rejection::NOT_FOUND),
+        Some(EDITOR_NAMESPACE) => (id.to_owned(), Rejection::NOT_LENT),
+        Some(_) => return Err(Rejection::NOT_FOUND),
+    };
+    let missing = lent_skills::problem(&found, &lent_id).unwrap_or(missing);
+    let lent = found
+        .winners
+        .remove(&lent_id)
+        .filter(|pack| is_lent(&pack.full.index.source))
+        .ok_or(missing)?;
+    if !found.winners.is_empty() {
+        return Err(Rejection::AMBIGUOUS);
+    }
+    Ok(lent)
 }
 
 pub(crate) async fn activate_resolved(
@@ -432,6 +489,7 @@ async fn activate_pack(
     diagnostics::requirements(skill)?;
     shell_words::split(arguments).map_err(|_| Rejection::ARGUMENTS)?;
     let embedded = matches!(skill.index.source, CommandSource::BuiltinRefact);
+    let lent = is_lent(&skill.index.source);
     let companion_dir = (!embedded).then(|| skill.skill_dir.clone());
     use super::skills_context::{expand_skill_includes, SkillCompanions};
     let companions = if embedded {
@@ -448,16 +506,23 @@ async fn activate_pack(
             Vec::new(),
         )
     } else {
-        expand_skill_includes(&skill.body, companions)
+        let time = if lent {
+            lent_skills::READ_TIME
+        } else {
+            Duration::MAX
+        };
+        tokio::time::timeout(time, expand_skill_includes(&skill.body, companions))
             .await
+            .map_err(|_| Rejection::TOO_SLOW)?
             .map_err(|_| Rejection::INSTRUCTIONS)?
     };
     if !embedded {
         context_paths.push(pack.path.clone());
     }
     // Keep identical content from a different winner/checkout from inheriting an activation.
-    // Embedded packs have no host path; their stable ID is their source identity.
-    let identity = if embedded {
+    // Embedded packs have no host path; their stable ID is their source identity. An editor's
+    // folders move while the skill in them stays the same.
+    let identity = if embedded || lent {
         id.as_bytes()
     } else {
         pack.path.as_os_str().as_encoded_bytes()
@@ -484,24 +549,12 @@ async fn activate_pack(
         remote: None,
         temporary_snapshot: None,
         temporary_lifetime: None,
+        lent,
         base_dir: root.filter(|_| !embedded).map(Path::to_path_buf),
         context_paths,
         fork_agent,
         background,
-        settings: SkillSettings {
-            allowed: skill
-                .allowed_tools
-                .iter()
-                .map(|name| crate::agents::tool_authority::canonical(name))
-                .collect(),
-            denied: skill
-                .disallowed_tools
-                .iter()
-                .map(|name| crate::agents::tool_authority::canonical(name))
-                .collect(),
-            requested_model: skill.model_override().map(str::to_owned),
-            requested_effort: requested_effort(skill).map(str::to_owned),
-        },
+        settings: SkillSettings::of(skill),
     })
 }
 
@@ -529,6 +582,7 @@ pub(crate) async fn activate_remote(
         remote: Some(remote),
         temporary_snapshot: None,
         temporary_lifetime: None,
+        lent: false,
         base_dir: None,
         context_paths: Vec::new(),
         fork_agent: None,
@@ -564,7 +618,8 @@ fn requested_effort(skill: &SkillFull) -> Option<&str> {
 }
 
 fn requires_invocation(skill: &SkillFull, fork: bool) -> bool {
-    fork || skill.model_override().is_some() || requested_effort(skill).is_some()
+    !is_lent(&skill.index.source)
+        && (fork || skill.model_override().is_some() || requested_effort(skill).is_some())
 }
 
 fn invocation_route(skill: &SkillFull) -> Result<(Option<String>, bool), Rejection> {
@@ -575,6 +630,8 @@ fn invocation_route(skill: &SkillFull) -> Result<(Option<String>, bool), Rejecti
             .and_then(serde_yaml::Value::as_str)
     };
     let fork_agent = match get("context") {
+        // A child agent has none of the editor's tools.
+        _ if is_lent(&skill.index.source) => None,
         Some("fork") => Some(
             match get("agent").unwrap_or("subagent") {
                 "Explore" => "explore",
@@ -586,11 +643,12 @@ fn invocation_route(skill: &SkillFull) -> Result<(Option<String>, bool), Rejecti
         None | Some("inline") if get("agent").is_none() => None,
         _ => return Err(Rejection::ROUTING),
     };
-    let background = skill
-        .frontmatter
-        .get("background")
-        .and_then(serde_yaml::Value::as_bool)
-        == Some(true);
+    let background = !is_lent(&skill.index.source)
+        && skill
+            .frontmatter
+            .get("background")
+            .and_then(serde_yaml::Value::as_bool)
+            == Some(true);
     if background && fork_agent.is_none() {
         return Err(Rejection::ROUTING);
     }
@@ -661,7 +719,7 @@ pub async fn resolve_chat_pin(
             ExecutionScope::from_thread(&live.thread),
         )
     };
-    let roots = get_skill_roots(app.clone(), scope.as_ref()).await;
+    let roots = get_chat_skill_roots(app.clone(), scope.as_ref(), &chat_id).await;
     let projects = skill_project_dirs(app, scope.as_ref()).await;
     let active = activate(
         &roots,
@@ -763,6 +821,7 @@ pub async fn refresh_chat_skills_for_generation(
                 .filter(|skill| {
                     skill.remote.is_some()
                         || skill.temporary_snapshot.is_some()
+                        || skill.lent
                         || (live.turn_depth > 0
                             && skill.retain_after_update_in_run == Some(live.run_serial))
                 })
@@ -789,7 +848,7 @@ pub async fn refresh_chat_skills_for_generation(
             None => mcp_skills::mode_allowed(app, &thread.mode, remote_model).await,
         };
     let config = load_skills_config(app, &projects).await;
-    let roots = get_skill_roots_for_projects(app, projects.clone()).await;
+    let roots = get_chat_skill_roots_for_projects(app, projects.clone(), &thread.id).await;
     let project = projects.last().map(PathBuf::as_path);
     let mode = &config.auto_trigger;
     // A Refact-owned route gets only its embedded startup activation. Users
@@ -922,6 +981,12 @@ pub async fn refresh_chat_skills_for_generation(
             Ok(skill) if skill.pin == *pin => active.push(skill),
             result => {
                 let reason = result.err().unwrap_or(Rejection::CHANGED);
+                let loaded = known.iter().find(|skill| skill.pin == *pin);
+                if let Some(loaded) = loaded.filter(|_| reason == Rejection::TOO_SLOW) {
+                    // The editor still lends it.
+                    active.push(loaded.clone());
+                    continue;
+                }
                 rejected.push((pin.id.clone(), pin.origin, reason));
                 status
                     .diagnostics
@@ -999,6 +1064,9 @@ pub async fn refresh_chat_skills_for_generation(
         None
     } else {
         let mut resolution = super::skills::resolve_skills(&roots).await;
+        status
+            .diagnostics
+            .extend(lent_skills::problems(&resolution));
         if let Err(error) = filter_skill_sources(app, remote_model, &mut resolution) {
             resolution.winners.clear();
             status.diagnostics.push(error);
@@ -1015,6 +1083,13 @@ pub async fn refresh_chat_skills_for_generation(
         .map(|resolution| render_catalog(resolution, &eligible, text))
         .unwrap_or_default();
     status.available_count = catalog.offered.len();
+    let lent_catalog = resolution
+        .as_ref()
+        .map(|resolution| {
+            let lent = eligible.iter().filter(|index| is_lent(&index.source));
+            render_catalog(resolution, &lent.cloned().collect::<Vec<_>>(), text)
+        })
+        .unwrap_or_default();
     if let Some(resolution) = resolution
         .as_ref()
         .filter(|_| configured_startup && *mode == SkillsAutoTrigger::InjectFull)
@@ -1077,12 +1152,13 @@ pub async fn refresh_chat_skills_for_generation(
     if *mode != SkillsAutoTrigger::Off && remote_allowed {
         let listed = mcp_skills::list(app, remote_model, &projects).await;
         if !listed.is_empty() {
+            let max_bytes = super::skills_context::max_index_bytes(&index);
             index.push_str("\n## MCP skills (activate by typing the slash command)\nThese entries are remote metadata only. Ask the user to invoke the relevant skill; do not activate it yourself.\n");
             for skill in listed.into_iter().filter(|skill| skill.user_invocable()) {
                 let description = &skill.description[..skill
                     .description
                     .floor_char_boundary(skill.description.len().min(320))];
-                if index.len() + skill.id.len() + description.len() + 12 > 16 * 1024 {
+                if index.len() + skill.id.len() + description.len() + 12 > max_bytes {
                     break;
                 }
                 mcp_index_servers.insert(skill.server_name().to_owned());
@@ -1166,6 +1242,7 @@ pub async fn refresh_chat_skills_for_generation(
         live.skill_load_diagnostics.activated(&skill.pin.id);
     }
     live.skill_load_diagnostics.catalog = catalog;
+    live.skill_load_diagnostics.lent_catalog = lent_catalog;
     live.skills_available_count = status.available_count;
     live.skill_model_index = index;
     live.tool_guide_mode = mode.clone();
@@ -1246,12 +1323,20 @@ fn render_catalog(
     if indices.is_empty() {
         return Default::default();
     }
-    let mut ordered: Vec<_> = indices.iter().collect();
+    let (lent, own): (Vec<_>, Vec<_>) = indices
+        .iter()
+        .cloned()
+        .partition(|index| is_lent(&index.source));
+    let mut ordered: Vec<_> = own.iter().collect();
     ordered.sort_by_key(|index| !matches!(index.source, CommandSource::BuiltinRefact));
-    let (mut catalog, mut offered) = super::skills_context::model_index_text(&ordered);
+    let (mut catalog, mut offered) = if ordered.is_empty() {
+        Default::default()
+    } else {
+        super::skills_context::model_index_text(&ordered)
+    };
     // Reordering alone would send a second snapshot of every active body.
     if offered.len() < ordered.len() && !text.is_empty() {
-        let relevant = select_automatic_prompt_skills(indices, text);
+        let relevant = select_automatic_prompt_skills(&own, text);
         if relevant.iter().any(|id| !offered.contains(id)) {
             ordered.sort_by_key(|index| {
                 relevant
@@ -1262,9 +1347,15 @@ fn render_catalog(
             (catalog, offered) = super::skills_context::model_index_text(&ordered);
         }
     }
-    let omitted = ordered
-        .iter()
-        .skip(offered.len())
+    let mut omitted: Vec<_> = ordered.split_off(offered.len());
+    if !lent.is_empty() {
+        let mut lent: Vec<_> = lent.iter().collect();
+        let listed = super::skills_context::push_lent_index(&mut catalog, &lent);
+        omitted.extend(lent.split_off(listed.len()));
+        offered.extend(listed);
+    }
+    let omitted = omitted
+        .into_iter()
         .take(diagnostics::MAX_CATALOG_OMISSIONS)
         .map(|index| index.name.clone())
         .collect();
@@ -1351,7 +1442,16 @@ pub fn next_skill_update(
     active: &[Activation],
     index: Option<&str>,
 ) -> Option<ChatMessage> {
-    next_skill_update_with_facts(messages, active, index, &[], Default::default())
+    let can_load = index.is_some();
+    next_skill_update_with_facts(
+        messages,
+        active,
+        index,
+        &[],
+        &[],
+        can_load,
+        Default::default(),
+    )
 }
 
 pub(crate) fn next_skill_update_with_facts(
@@ -1359,6 +1459,8 @@ pub(crate) fn next_skill_update_with_facts(
     active: &[Activation],
     index: Option<&str>,
     index_servers: &[String],
+    lent_tools: &[LentTool],
+    can_load: bool,
     mut facts: diagnostics::NoticeFacts,
 ) -> Option<ChatMessage> {
     facts.active = active
@@ -1417,10 +1519,14 @@ pub(crate) fn next_skill_update_with_facts(
             "\nNo skills are active.\n"
         });
     }
+    let lent = active.clone().find(|skill| skill.lent);
     for skill in active {
         text.push_str(&format!("\n## Active skill: {}\n", skill.pin.id));
         if skill.temporary_snapshot.is_some() {
             text.push_str("Source: Snapshot enabled for this chat only. Activation does not grant tool permissions.\n");
+        }
+        if skill.lent {
+            text.push_str("Source: Lent by the user's editor to this chat only.\n");
         }
         // Keep host paths as activation provenance, not generated inline text.
         // Explicit directory substitutions are already part of the authored instructions.
@@ -1433,6 +1539,9 @@ pub(crate) fn next_skill_update_with_facts(
         text.push('\n');
         text.push_str(&skill.instructions);
         text.push('\n');
+    }
+    if let Some(skill) = lent {
+        text.push_str(&lent_skills::guide(&skill.pin.id, lent_tools, can_load));
     }
     if let Some(index) = index {
         text.push_str(&format!("\nFree skill slots: {free}/{MAX_ACTIVE_SKILLS}. "));
@@ -1491,6 +1600,7 @@ pub(crate) fn next_skill_update_with_facts(
 mod tests {
     use super::*;
     use crate::at_commands::at_commands::AtCommandsContext;
+    use crate::ext::config_dirs::get_skill_roots;
     use refact_chat_api::{BuddyThreadMeta, ThreadParams, WorktreeMeta};
 
     fn write_pack(root: &Path, name: &str, fields: &str, body: &str) {
@@ -2012,6 +2122,8 @@ mod tests {
                 &live.active_skill_instances,
                 Some(&live.skill_model_index),
                 &[],
+                &[],
+                true,
                 facts.clone(),
             )
             .unwrap();
@@ -2033,6 +2145,8 @@ mod tests {
                 &[],
                 Some(&live.skill_model_index),
                 &[],
+                &[],
+                true,
                 facts.clone(),
             )
             .is_none());

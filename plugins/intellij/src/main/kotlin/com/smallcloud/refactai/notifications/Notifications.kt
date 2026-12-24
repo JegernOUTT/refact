@@ -12,12 +12,11 @@ import com.intellij.openapi.editor.EditorFactory
 import com.intellij.openapi.editor.event.EditorFactoryEvent
 import com.intellij.openapi.editor.event.EditorFactoryListener
 import com.intellij.openapi.project.Project
-import com.intellij.openapi.wm.ToolWindowManager
 import com.smallcloud.refactai.PluginState
 import com.smallcloud.refactai.RefactAIBundle
 import com.smallcloud.refactai.Resources
 import com.smallcloud.refactai.Resources.refactAIRootSettingsID
-import com.smallcloud.refactai.panes.RefactAIToolboxPaneFactory
+import com.smallcloud.refactai.panes.sharedchat.openChat
 import com.smallcloud.refactai.utils.getLastUsedProject
 import java.awt.event.FocusEvent
 import java.awt.event.FocusListener
@@ -109,14 +108,7 @@ fun emitChat(project: Project, msg: String, chatId: String? = null) {
 
     notification.addAction(NotificationAction.createSimple("Open Chat") {
         notification.expire()
-        val toolWindow = ToolWindowManager.getInstance(project).getToolWindow("Refact")
-        toolWindow?.activate {
-            val panes = RefactAIToolboxPaneFactory.chat
-            panes?.requestFocus()
-            if (chatId != null) {
-                panes?.switchToThread(chatId)
-            }
-        }
+        openChat(project, chatId)
     })
     notification.notify(project)
     lastNotification = notification

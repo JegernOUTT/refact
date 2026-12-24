@@ -285,14 +285,21 @@ impl Tool for ToolTree {
                         filter_privacy_allowed_files(gcx.clone(), listing.files).await;
 
                     (
-                        TreeNode::build_with_budget(&paths_in_dir, &mut build_budget),
+                        TreeNode::build_with_budget(&paths_in_dir, &[true_path], &mut build_budget),
                         false,
                     )
                 }
-                None => (
-                    TreeNode::build_with_budget(&paths_from_anywhere, &mut build_budget),
-                    true,
-                ),
+                None => {
+                    let project_dirs = get_unscoped_project_dirs(gcx.clone()).await;
+                    (
+                        TreeNode::build_with_budget(
+                            &paths_from_anywhere,
+                            &project_dirs,
+                            &mut build_budget,
+                        ),
+                        true,
+                    )
+                }
             }
         };
 
@@ -528,6 +535,31 @@ mod privacy_and_bounds_tests {
             assert_eq!(text.contains("item14.rs"), count == 15);
             assert!(!text.contains("secret.blocked"));
             args.insert("max_files".into(), Value::from(2));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_project_below_a_hidden_folder_is_listed_without_a_worktree() {
+        let fixture = make_fixture();
+        let gcx = make_gcx(&fixture, vec!["*.blocked".into()]).await;
+        let subdir = fixture.root.join("subdir");
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![fixture.root.clone()];
+        *gcx.documents_state.workspace_files.lock().unwrap() = vec![subdir.join("allowed.rs")];
+        let mut worktree = fixture.worktree.clone();
+        worktree.enforce = false;
+        let ccx = make_ccx(gcx, worktree).await;
+        let mut tool = ToolTree {
+            config_path: String::new(),
+        };
+        let subdir = Value::from(subdir.to_string_lossy().to_string());
+        for args in [HashMap::new(), HashMap::from([("path".into(), subdir)])] {
+            let (_, results) = tool
+                .tool_execute(ccx.clone(), &"tree-call".into(), &args)
+                .await
+                .unwrap();
+            let text = tool_text(&results);
+            assert!(text.contains("allowed.rs"), "{args:?}: {text}");
+            assert!(!text.contains("secret.blocked"), "{args:?}: {text}");
         }
     }
 

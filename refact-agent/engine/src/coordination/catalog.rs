@@ -1006,6 +1006,7 @@ mod tests {
             bytes: 1,
             digest: "digest".into(),
             at_ms: 1,
+            required_text: None,
         }
     }
 

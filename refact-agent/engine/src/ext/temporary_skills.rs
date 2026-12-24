@@ -111,9 +111,11 @@ pub fn scope_project(
             scope
                 .ensure_active_root()
                 .map_err(|_| "Skill checkout is unavailable")?;
-            scope.effective_root()
+            scope.project_dir()
         }
-        None => pinned_project.ok_or("Open a project before enabling a skill")?,
+        None => pinned_project
+            .ok_or("Open a project before enabling a skill")?
+            .to_path_buf(),
     };
     dunce::canonicalize(project).map_err(|_| "Skill project is unavailable".into())
 }

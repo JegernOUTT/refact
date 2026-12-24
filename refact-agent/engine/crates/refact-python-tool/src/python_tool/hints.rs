@@ -274,12 +274,20 @@ pub fn hint(exc_type: &str, message: &str) -> Option<String> {
         "AttributeError" => method_hint(message),
         "NameError" => {
             let name = quoted(message, "name ")?;
-            NOT_BUILTINS
-                .contains(&name)
-                .then(|| format!("{name}() does not exist in this runtime."))
+            let missing = || format!("{name}() does not exist in this runtime.");
+            editor_tool_hint(name).or_else(|| NOT_BUILTINS.contains(&name).then(missing))
         }
+        "RuntimeError" => editor_tool_hint(message.strip_prefix("unknown function: ")?),
         _ => None,
     }
+}
+
+/// A script can still know the name of a tool that the user's editor has taken back.
+fn editor_tool_hint(name: &str) -> Option<String> {
+    let tool = name.strip_prefix("mcp_").unwrap_or(name);
+    tool.starts_with("ide_").then(|| {
+        format!("If {name} is a tool of the user's editor, the editor does not lend it to this chat now.")
+    })
 }
 
 fn binding_hint(message: &str) -> Option<String> {

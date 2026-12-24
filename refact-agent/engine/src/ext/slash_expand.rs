@@ -4,12 +4,14 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use crate::app_state::AppState;
-use crate::ext::config_dirs::{get_ext_dirs, get_skill_roots};
+use crate::at_commands::execute_at::arguments_with_paths;
+use crate::ext::config_dirs::{get_chat_skill_roots, get_ext_dirs};
+use crate::ext::lent_skills;
 use crate::worktrees::scope::ExecutionScope;
 #[cfg(test)]
 use crate::ext::config_dirs::ExtDirs;
-use crate::ext::skills::{resolve_skill, SkillRoots};
-use crate::ext::skill_activation::{activate_resolved, Activation};
+use crate::ext::skills::SkillRoots;
+use crate::ext::skill_activation::{activate_resolved, find_skill, Activation};
 use refact_chat_api::SkillActivationOrigin;
 use crate::ext::slash_commands::{load_slash_commands, SlashCommand};
 use crate::wiring::integrations::{MCP_PROMPT_PREFIX, execute_mcp_prompt};
@@ -122,7 +124,7 @@ async fn expand_with_data(
             continue;
         }
         let args_str = raw_input[name_byte_end..].trim().to_string();
-        let positional = shell_split(&args_str);
+        let positional = arguments_with_paths(shell_split(&args_str));
         let prefix = &raw_input[..byte_pos];
         if let Some(command) = commands_map.get(cmd_name) {
             return Ok(Some(ExpandedCommand {
@@ -138,8 +140,10 @@ async fn expand_with_data(
                 skill_to_activate: None,
             }));
         }
-        if let Some(resolved) = resolve_skill(roots, cmd_name).await {
-            if resolved.full.index.user_invocable {
+        // At the start it cannot be a mere mention, so the user has to know why it does not load.
+        let is_lent = prefix.trim().is_empty() && lent_skills::is_id(cmd_name);
+        match find_skill(roots, cmd_name).await {
+            Ok(resolved) if is_lent || resolved.full.index.user_invocable => {
                 let activation = activate_resolved(
                     &resolved,
                     SkillActivationOrigin::Slash,
@@ -149,7 +153,8 @@ async fn expand_with_data(
                 )
                 .await?;
                 let expanded_text = if args_str.is_empty() {
-                    format!("{prefix}Follow the instructions from the {cmd_name} skill.")
+                    let id = &resolved.full.index.name;
+                    format!("{prefix}Follow the instructions from the {id} skill.")
                 } else {
                     format!("{prefix}{args_str}")
                 };
@@ -163,6 +168,8 @@ async fn expand_with_data(
                     skill_to_activate: Some(activation),
                 }));
             }
+            Err(reason) if is_lent => return Err(reason.into()),
+            _ => {}
         }
     }
     Ok(None)
@@ -223,7 +230,7 @@ pub async fn expand_slash_command(
             commands
         }
     };
-    let roots = get_skill_roots(app.clone(), scope).await;
+    let roots = get_chat_skill_roots(app.clone(), scope, chat_id).await;
     let project_dirs = crate::ext::config_dirs::skill_project_dirs(&app, scope).await;
     if let Some(expanded) = expand_with_data(
         &commands,
@@ -428,6 +435,36 @@ mod tests {
         assert!(
             result.is_none(),
             "Non-user-invocable skill should not be invocable via /skill-name"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_file_with_its_path_is_one_argument() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (path, text) in [
+            ("commands/review.md", "Review $1 for $2: $ARGUMENTS"),
+            (
+                "skills/audit/SKILL.md",
+                "---\nname: audit\ndescription: Audit\narguments: [place, topic]\n---\nAudit $1 and ${topic}",
+            ),
+        ] {
+            let path = tmp.path().join(path);
+            tokio::fs::create_dir_all(path.parent().unwrap()).await.unwrap();
+            tokio::fs::write(path, text).await.unwrap();
+        }
+        let dirs = make_ext_dirs(tmp.path().to_path_buf());
+        let expand = |text| expand_with_dirs(&dirs, text);
+        let command = expand("/review @file /p/a.py bugs").await.unwrap().unwrap();
+        assert_eq!(
+            command.expanded_text,
+            "Review @file /p/a.py for bugs: @file /p/a.py bugs"
+        );
+        let skill = expand("/audit @tree /p/src speed").await.unwrap().unwrap();
+        assert_eq!(skill.expanded_text, "@tree /p/src speed");
+        let instructions = skill.skill_to_activate.unwrap().instructions;
+        assert!(
+            instructions.contains("Audit @tree /p/src and speed"),
+            "{instructions}"
         );
     }
 

@@ -28,8 +28,8 @@ pub(super) struct Source {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Message {
-    role: String,
-    text: String,
+    pub(crate) role: String,
+    pub(crate) text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     author: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -436,7 +436,9 @@ fn has_hidden(contains: impl Fn(&str) -> bool) -> bool {
     .any(contains)
 }
 
-fn saved_message(raw: &RawValue) -> Result<Option<Message>> {
+/// A message in a saved chat that the user or the agent wrote. `None` for everything else, such as
+/// tools, reasoning, files, notices and what other agents sent.
+pub(crate) fn saved_message(raw: &RawValue) -> Result<Option<Message>> {
     let row: SavedFields<'_> = serde_json::from_str(raw.get()).map_err(|_| MISSING)?;
     let field = |key: &str| row.get(key).map(|raw| raw.get());
     let role = field("role").and_then(|raw| serde_json::from_str::<Text<'_>>(raw).ok());

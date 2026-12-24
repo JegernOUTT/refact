@@ -1,6 +1,6 @@
 use crate::at_commands::at_commands::AtCommandsContext;
 use crate::call_validation::{ChatContent, ChatMessage, ContextEnum, DiffChunk};
-use crate::files_in_workspace::get_file_text_from_memory_or_disk;
+use crate::files_in_workspace::get_file_text_for_edit;
 use crate::global_context::GlobalContext;
 use crate::wiring::integrations::integr_abstract::IntegrationConfirmation;
 use crate::privacy::load_privacy_if_needed;
@@ -30,28 +30,17 @@ async fn parse_args(
     gcx: Arc<GlobalContext>,
     args: &HashMap<String, Value>,
     execution_scope: Option<&ExecutionScope>,
-) -> Result<(PathBuf, String, bool, Vec<String>), String> {
+) -> Result<(PathBuf, String, Vec<String>), String> {
     let privacy = load_privacy_if_needed(gcx.clone()).await;
-    let resolved = parse_path_for_create(gcx.clone(), args, privacy, execution_scope).await?;
-    let path = resolved.path;
-
-    let has_crlf = if path.exists() {
-        let existing = get_file_text_from_memory_or_disk(gcx, &path)
-            .await
-            .unwrap_or_default();
-        existing.contains("\r\n")
-    } else {
-        false
-    };
+    let resolved = parse_path_for_create(gcx, args, privacy, execution_scope).await?;
 
     let mut content = parse_string_arg(args, "content", "Provide the file content")?;
     content = normalize_line_endings(&content);
     if !content.ends_with('\n') {
         content.push('\n');
     }
-    let content = restore_line_endings(&content, has_crlf);
 
-    Ok((path, content, has_crlf, resolved.warnings))
+    Ok((resolved.path, content, resolved.warnings))
 }
 
 pub async fn tool_create_text_doc_exec(
@@ -61,10 +50,15 @@ pub async fn tool_create_text_doc_exec(
     execution_scope: Option<&ExecutionScope>,
     scope_guard_context: Option<&Arc<AMutex<AtCommandsContext>>>,
 ) -> Result<(String, String, Vec<DiffChunk>, String), String> {
-    let (path, content, _, scope_warnings) = parse_args(gcx.clone(), args, execution_scope).await?;
+    let (path, content, scope_warnings) = parse_args(gcx.clone(), args, execution_scope).await?;
     if let Some(ccx) = scope_guard_context {
         check_scope_guard(ccx, &path).await?;
     }
+    let has_crlf = path.exists()
+        && get_file_text_for_edit(gcx.clone(), &path)
+            .await
+            .is_ok_and(|existing| existing.contains("\r\n"));
+    let content = restore_line_endings(&content, has_crlf);
     let (before, after) = write_file(gcx.clone(), &path, &content, dry, None).await?;
     if !dry {
         fast_enqueue_for_edit(gcx.clone(), &[path.clone()]).await?;

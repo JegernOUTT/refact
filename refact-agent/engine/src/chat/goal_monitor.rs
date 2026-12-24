@@ -862,7 +862,7 @@ fn nudge_context(session: &ChatSession) -> Result<String, String> {
     Ok(bounded_excerpt(&lines.join("\n"), 1600))
 }
 
-fn goal_is_quiescent(session: &ChatSession) -> bool {
+pub(super) fn goal_is_quiescent(session: &ChatSession) -> bool {
     session.goal.as_ref().is_some_and(|goal| {
         (!goal.budget.supervised || goal.budget.no_progress_turns.is_none_or(|limit| limit == 0))
             && goal.progress.no_progress_turns >= QUIESCENCE_NUDGES

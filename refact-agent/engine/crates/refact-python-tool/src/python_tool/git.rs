@@ -74,9 +74,9 @@ fn written_aliases(path: &Path, mappings: &[RegisteredWorktreePathMapping]) -> V
     let mut aliases = vec![path.to_path_buf()];
     for mapping in mappings {
         if let Ok(rest) = path.strip_prefix(&mapping.root) {
-            aliases.push(mapping.source_root.join(rest));
+            aliases.push(mapping.copy_of.join(rest));
         }
-        if let Ok(rest) = path.strip_prefix(&mapping.source_root) {
+        if let Ok(rest) = path.strip_prefix(&mapping.copy_of) {
             aliases.push(mapping.root.join(rest));
         }
     }

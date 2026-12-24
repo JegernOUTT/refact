@@ -28,7 +28,19 @@ pub async fn postprocess_tool_results(
 ) -> Vec<ChatMessage> {
     let item_count = postprocess_item_count(&tool_messages, &context_files);
     let span = perf_diagnostics::span(PerfComponent::ToolResultPostprocess, None, None);
-    let snapshots = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    // Text that a tool brings along from the chat's editor is not read again, and what the chat has
+    // seen of it is tracked like a file from disk.
+    let editor = gcx.editor_links.current();
+    let from_editor = context_files.iter().filter(|file| {
+        let path = std::path::Path::new(&file.file_name);
+        !file.skip_pp
+            && !file.file_content.is_empty()
+            && editor.as_ref().is_some_and(|link| link.covers(path))
+    });
+    let snapshots = from_editor
+        .map(|file| (file.file_name.clone().into(), file.file_content.clone()))
+        .collect::<std::collections::HashMap<std::path::PathBuf, String>>();
+    let snapshots = Arc::new(std::sync::Mutex::new(snapshots));
     let mut messages = super::gcx_pp_context::VISIBLE_READ_SNAPSHOTS
         .scope(
             snapshots.clone(),

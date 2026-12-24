@@ -22,9 +22,9 @@ use crate::{
 };
 
 use super::{
-    config_dirs::get_skill_roots_for_projects,
+    config_dirs::get_chat_skill_roots_for_projects,
     skill_activation::skill_projects,
-    skills_context::{load_skills_config, SkillsAutoTrigger},
+    skills_context::{load_skills_config, SkillsAutoTrigger, MAX_INDEXED, MAX_INDEXED_LENT},
 };
 
 pub(crate) const MAX_ID_BYTES: usize = 256;
@@ -101,6 +101,7 @@ impl Row {
             CommandSource::AdditionalSkills {
                 ..
             } => "Configured skills root",
+            CommandSource::LentByEditor(_) => "Lent by the editor",
         });
         self.path = safe_path(path);
         self
@@ -124,7 +125,7 @@ fn safe_path(path: &Path) -> Option<String> {
     Some(path.to_owned())
 }
 
-fn valid_id(id: &str) -> bool {
+pub(super) fn valid_id(id: &str) -> bool {
     id.len() <= MAX_ID_BYTES
         && !id.is_empty()
         && id.split(':').count() <= 3
@@ -133,7 +134,7 @@ fn valid_id(id: &str) -> bool {
             .all(|part| refact_skills::validate_skill_id(part).is_ok())
 }
 
-fn resolver_reason(code: SkillErrorCode) -> (&'static str, &'static str) {
+pub(super) fn resolver_reason(code: SkillErrorCode) -> (&'static str, &'static str) {
     use SkillErrorCode::*;
     match code {
         InvalidId => ("invalid_id", "The directory is not a valid skill identity."),
@@ -162,10 +163,14 @@ fn resolver_reason(code: SkillErrorCode) -> (&'static str, &'static str) {
             "duplicate_root",
             "The same physical search root already participates in resolution.",
         ),
+        TooSlow => (
+            "too_slow",
+            "The source was not read in time and is left out for now.",
+        ),
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rejection(Status, &'static str, &'static str);
 
 impl Rejection {
@@ -173,6 +178,21 @@ impl Rejection {
         Status::NotFound,
         "not_found",
         "No valid pack resolved for this identity.",
+    );
+    pub(super) const NOT_LENT: Self = Self(
+        Status::NotFound,
+        "not_lent",
+        "The editor does not lend this skill to the chat now.",
+    );
+    pub(super) const TOO_SLOW: Self = Self(
+        Status::Unknown,
+        "too_slow",
+        "The editor's folder was not read in time. Try again in a moment.",
+    );
+    pub(super) const AMBIGUOUS: Self = Self(
+        Status::Invalid,
+        "ambiguous_name",
+        "Several skills have this name. Use the full ID from the list of available skills.",
     );
     pub(super) const INVALID: Self = Self(
         Status::Invalid,
@@ -259,6 +279,12 @@ impl Rejection {
         "invalid_requirements",
         "A supported prerequisite declaration is malformed or exceeds its limit.",
     );
+
+    /// What is wrong with a lent skill, which the user cannot look up like one of their own.
+    pub(super) fn unusable(code: SkillErrorCode) -> Self {
+        let (code, detail) = resolver_reason(code);
+        Self(Status::Invalid, code, detail)
+    }
 
     fn row(self, origin: Origin) -> Row {
         let mut row = Row::new(Stage::Activation, self.0, self.1, self.2);
@@ -356,6 +382,8 @@ pub struct LiveDiagnostics {
     binding: Option<Binding>,
     attempts: VecDeque<(String, Origin, Rejection)>,
     pub catalog: NoticeFacts,
+    /// The list for a mode that has only the lent skills.
+    pub(crate) lent_catalog: (String, NoticeFacts),
     provider: Option<ProviderObservation>,
 }
 
@@ -423,7 +451,7 @@ impl ProviderObservation {
             .and_then(|value| serde_json::from_value(value.clone()).ok())
             .unwrap_or_default();
         for (ids, limit) in [
-            (&mut facts.offered, 64),
+            (&mut facts.offered, MAX_INDEXED + MAX_INDEXED_LENT),
             (&mut facts.omitted, MAX_CATALOG_OMISSIONS),
             (
                 &mut facts.active,
@@ -557,7 +585,7 @@ pub async fn explain(
         (thread, binding)
     };
     let projects = skill_projects(app, &thread, expected_scope).await;
-    let roots = get_skill_roots_for_projects(app, projects.clone()).await;
+    let roots = get_chat_skill_roots_for_projects(app, projects.clone(), &thread.id).await;
     let config = load_skills_config(app, &projects).await;
     let mut rows = Vec::new();
     let mut truncated = false;
@@ -839,6 +867,8 @@ mod tests {
                 &[],
                 Some("catalog"),
                 &[],
+                &[],
+                true,
                 NoticeFacts {
                     offered: vec!["first".into(), "second".into()],
                     omitted: vec!["third".into()],

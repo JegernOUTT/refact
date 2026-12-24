@@ -14,7 +14,9 @@ use refact_buddy_core::resources::{
     RecoveryDescriptor, RecoveryMaterialStore, ResourceApplyReceipt, ResourceApplyState,
     ResourceError,
 };
+use refact_lsp::refact_exec::ExecLentEnv;
 use refact_runtime_api::event_bus::{ErrorCode, TopicKey};
+use refact_runtime_api::ChatMcpRef;
 use serde_json::Value;
 use tokio::sync::Mutex as AMutex;
 use tokio::task::JoinHandle;
@@ -27,6 +29,7 @@ use crate::ext::operator_service::ResourceRights;
 use crate::ext::slash_commands::SlashCommand;
 use crate::global_context::GlobalContext;
 use crate::scratchpads::scratchpad_utils::HasRagResults;
+use crate::tools::tools_description::Tool;
 use crate::wiring::integrations::config::IntegrationResult;
 use crate::wiring::integrations::mcp_skills::{ListedSkill, RemoteSkill};
 use crate::wiring::integrations::{IntegrationsRuntime, LoadedIntegrations, McpSessionSnapshot};
@@ -39,11 +42,13 @@ use super::mcp::session_mcp::SessionMCP;
 #[derive(Default)]
 pub(crate) struct EngineState {
     pub(crate) mcp_events: super::mcp::event_state::McpEventState,
+    pub(crate) chat_leases: Arc<super::mcp::chat_leases::ChatLeases>,
 }
 
 /// Reaches the runtime's per-engine state from core's global context.
 pub(crate) trait EngineStateExt {
     fn mcp_events(&self) -> &super::mcp::event_state::McpEventState;
+    fn chat_leases(&self) -> &Arc<super::mcp::chat_leases::ChatLeases>;
 }
 
 impl EngineStateExt for GlobalContext {
@@ -52,6 +57,13 @@ impl EngineStateExt for GlobalContext {
             .integrations_state
             .get_or_init::<EngineState>()
             .mcp_events
+    }
+
+    fn chat_leases(&self) -> &Arc<super::mcp::chat_leases::ChatLeases> {
+        &self
+            .integrations_state
+            .get_or_init::<EngineState>()
+            .chat_leases
     }
 }
 
@@ -76,7 +88,8 @@ impl IntegrationsRuntime for Runtime {
     }
 
     async fn stop_sessions(&self, gcx: Arc<GlobalContext>) {
-        super::sessions::stop_sessions(gcx).await;
+        let lent = gcx.chat_leases().clone();
+        tokio::join!(super::sessions::stop_sessions(gcx), lent.shut_down());
     }
 
     fn spawn_session_reaper(&self, gcx: Arc<GlobalContext>) -> JoinHandle<()> {
@@ -130,6 +143,31 @@ impl IntegrationsRuntime for Runtime {
             event_state::refresh_admitted_sessions(gcx).await;
         }
         (result, settled)
+    }
+
+    fn chat_mcp_ref(&self, gcx: &GlobalContext, chat_id: &str) -> Option<ChatMcpRef> {
+        gcx.chat_leases().chat_ref(chat_id)
+    }
+
+    fn chat_mcp_tools(
+        &self,
+        gcx: &GlobalContext,
+        chat: &ChatMcpRef,
+        taken: &HashSet<String>,
+    ) -> Vec<Box<dyn Tool + Send>> {
+        gcx.chat_leases().tools(chat, taken)
+    }
+
+    fn chat_skill_roots(&self, gcx: &GlobalContext, chat_id: &str) -> Vec<PathBuf> {
+        gcx.chat_leases().skill_roots(chat_id)
+    }
+
+    fn chat_command_env(&self, gcx: &GlobalContext, chat_id: &str) -> ExecLentEnv {
+        gcx.chat_leases().command_env(chat_id)
+    }
+
+    fn revoke_chat_mcp(&self, gcx: &GlobalContext, chat_id: &str) {
+        gcx.chat_leases().end_chat(chat_id);
     }
 
     async fn project_mcp_configs(&self, gcx: &GlobalContext) -> Value {

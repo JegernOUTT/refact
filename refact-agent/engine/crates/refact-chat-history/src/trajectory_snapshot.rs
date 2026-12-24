@@ -1,8 +1,8 @@
 use refact_chat_api::versioned_settings::SettingsRevision;
 use refact_chat_api::{
     AdmissionScope, BuddyThreadMeta, ChatOwnerId, ClaudeCodeIdentity, EmptyPromptGovernance,
-    FrozenRequestPrefix, GenerationBaseline, GoalLedgerEntry, GoalSnapshot, SentProviderHistory,
-    StoredAppWorkspace, TaskMeta, ThreadParams, WorktreeMeta,
+    FrozenRequestPrefix, GenerationBaseline, GoalLedgerEntry, GoalSnapshot, PromptOutcome,
+    SentProviderHistory, StoredAppWorkspace, TaskMeta, ThreadParams, WorktreeMeta,
 };
 use refact_core::chat_types::{ChatMessage, DeliveryStatusRecord, PendingDelivery};
 use serde::{Deserialize, Serialize};
@@ -25,8 +25,26 @@ pub struct SnapshotSendReceipt {
     pub input_digest: String,
     pub accepted_revision: SettingsRevision,
     pub client_message_id: Option<String>,
+    /// The prompt's message, once it is in the chat.
+    pub message_id: Option<String>,
     pub turn_id: Option<String>,
     pub disposition: SendReceiptDisposition,
+}
+
+/// An accepted prompt as saved with its chat. One that was open then has no outcome, because the
+/// file does not tell what the engine did with it afterwards.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotPrompt {
+    pub request_id: String,
+    pub input_digest: String,
+    pub accepted_revision: SettingsRevision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_message_id: Option<String>,
+    /// Its message, if that has been in the chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<PromptOutcome>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -35,6 +53,12 @@ pub struct SnapshotPersistence {
     pub version: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interrupted_draft: Option<ChatMessage>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "tolerant_list"
+    )]
+    pub prompts: Vec<SnapshotPrompt>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,7 +148,7 @@ pub struct TrajectorySnapshot {
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",
-        deserialize_with = "tolerant_goal_ledger"
+        deserialize_with = "tolerant_list"
     )]
     pub goal_ledger: Vec<GoalLedgerEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -142,9 +166,11 @@ pub struct TrajectorySnapshot {
     pub persistence: Option<SnapshotPersistence>,
 }
 
-fn tolerant_goal_ledger<'de, D>(deserializer: D) -> Result<Vec<GoalLedgerEntry>, D::Error>
+/// Leaves out the entries another version wrote that this one cannot read.
+fn tolerant_list<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
 {
     let raw = Vec::<serde_json::Value>::deserialize(deserializer).unwrap_or_default();
     Ok(raw
@@ -234,7 +260,7 @@ impl TrajectorySnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use refact_chat_api::{GoalBudget, GoalLedgerOp, GoalProgress, GoalStatus};
+    use refact_chat_api::{GoalBudget, GoalLedgerOp, GoalProgress, GoalStatus, PromptOutcomeKind};
 
     fn goal_snapshot() -> GoalSnapshot {
         GoalSnapshot {
@@ -352,6 +378,7 @@ mod tests {
             generation: "owner-generation".into(),
             version: 1,
             interrupted_draft: Some(ChatMessage::new("assistant".into(), "interrupted".into())),
+            prompts: Vec::new(),
         });
         let mut encoded = serde_json::to_value(&snapshot).unwrap();
         let mut legacy = encoded.clone();
@@ -363,6 +390,46 @@ mod tests {
         assert_eq!(serde_json::to_value(restored).unwrap(), encoded);
         encoded.as_object_mut().unwrap().remove("persistence");
         assert_eq!(encoded, original);
+    }
+
+    #[test]
+    fn saved_prompts_roundtrip_and_unreadable_ones_do_not_hide_the_rest() {
+        use refact_chat_api::versioned_settings::SettingsIncarnation;
+        let prompt = |id: &str, outcome| SnapshotPrompt {
+            request_id: id.into(),
+            input_digest: "00".repeat(32),
+            accepted_revision: SettingsRevision::initial(SettingsIncarnation::fresh()),
+            client_message_id: None,
+            message_id: Some(format!("{id}-message")),
+            outcome,
+        };
+        let prompts = vec![
+            prompt("running", None),
+            prompt(
+                "over",
+                Some(PromptOutcome::with_code(
+                    PromptOutcomeKind::Failed,
+                    "provider_rate_limit",
+                )),
+            ),
+        ];
+        let mut snapshot = snapshot();
+        snapshot.persistence = Some(SnapshotPersistence {
+            generation: "owner".into(),
+            version: 1,
+            interrupted_draft: None,
+            prompts: prompts.clone(),
+        });
+        let mut value = serde_json::to_value(&snapshot).unwrap();
+        assert!(value["persistence"]["prompts"][0].get("outcome").is_none());
+        let mut newer = value["persistence"]["prompts"][1].clone();
+        newer["outcome"]["kind"] = serde_json::json!("from_the_future");
+        value["persistence"]["prompts"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, newer);
+        let restored: TrajectorySnapshot = serde_json::from_value(value).unwrap();
+        assert_eq!(restored.persistence.unwrap().prompts, prompts);
     }
 
     #[test]

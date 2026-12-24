@@ -8,11 +8,10 @@ import com.intellij.notification.Notification
 import com.intellij.notification.NotificationAction
 import com.intellij.notification.NotificationGroupManager
 import com.intellij.notification.NotificationType
-import com.intellij.openapi.wm.ToolWindowManager
 import com.smallcloud.refactai.Resources
 import com.smallcloud.refactai.lsp.LSPProcessHolder
-import com.smallcloud.refactai.panes.RefactAIToolboxPaneFactory
 import com.smallcloud.refactai.panes.sharedchat.Events
+import com.smallcloud.refactai.panes.sharedchat.openChat
 
 /** One registry for all panes and SSE connections of this project; EDT owns its visible view. */
 @Service(Service.Level.PROJECT)
@@ -66,13 +65,7 @@ class ProjectDecisionNotifications(private val project: Project) : Disposable {
             notification.addAction(NotificationAction.createSimple("Open Chat") {
                 // Navigation and balloon dismissal are not a native resolution.
                 if (!disposed && currentScope() == source && registry.contains(outcome.key)) {
-                    ToolWindowManager.getInstance(project).getToolWindow("Refact")?.activate {
-                        if (!disposed && currentScope() == source) {
-                            RefactAIToolboxPaneFactory.chatForProject(project)?.let {
-                                it.requestFocus(); it.switchToThread(payload.chatId)
-                            }
-                        }
-                    }
+                    openChat(project, payload.chatId) { !disposed && currentScope() == source }
                 }
                 notification.expire()
             })

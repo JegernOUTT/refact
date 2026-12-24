@@ -43,6 +43,20 @@ fn main() {
             let code = runtime.block_on(refact_lsp::self_update::run(options));
             std::process::exit(code);
         }
+        refact_app::cli_dispatch::DispatchResult::Acp(refact_app::acp::AcpCommand::Serve(
+            options,
+        )) => {
+            let stdout = refact_app::acp::take_stdout().unwrap_or_else(|error| {
+                eprintln!("refact acp: cannot use stdout: {error}");
+                std::process::exit(1);
+            });
+            let runtime = refact_lsp::runtime_config::build_tokio_runtime();
+            let code = runtime.block_on(refact_app::acp::serve(options, stdout));
+            std::process::exit(code);
+        }
+        refact_app::cli_dispatch::DispatchResult::Acp(refact_app::acp::AcpCommand::Setup(
+            options,
+        )) => std::process::exit(refact_app::acp::run_setup(options)),
         refact_app::cli_dispatch::DispatchResult::Exit(code) => std::process::exit(code),
     }
 }

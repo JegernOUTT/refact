@@ -583,6 +583,7 @@ mod tests {
             bytes: 1,
             digest: "digest".into(),
             at_ms,
+            required_text: None,
         }
     }
 

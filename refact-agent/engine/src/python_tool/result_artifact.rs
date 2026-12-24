@@ -96,6 +96,8 @@ fn output(message: &ChatMessage) -> bool {
         && message.preserve != Some(true)
         && !message.extra.contains_key("result_references")
         && !message.extra.contains_key("result_artifact")
+        // Why something is missing has to be read, not looked up.
+        && !message.extra.contains_key("error_info")
 }
 
 fn payload_bytes(message: &ChatMessage) -> usize {
@@ -167,8 +169,7 @@ pub(crate) fn omit_heaviest_output(messages: &mut [ChatMessage]) -> bool {
 }
 
 fn replace_content(message: &mut ChatMessage, text: String) {
-    message.pending_reads.clear();
-    message.extra.remove("read_stamps");
+    crate::file_activity::withdraw_reads(message);
     if message.role == "diff" || message.extra.contains_key("edit_result") {
         message.extra.insert(
             "edit_result".into(),
@@ -405,6 +406,21 @@ mod tests {
         assert!(text.starts_with("Python output unavailable"));
         assert!(!text.contains("private body"));
         assert!(!message.extra.contains_key("result_artifact"));
+    }
+
+    #[tokio::test]
+    async fn the_reason_why_something_is_missing_stays_next_to_a_stored_attachment() {
+        let (_dir, app, _ccx) = crate::tools::tool_python::tests::fixture().await;
+        let mut reason = ChatMessage::new("plain_text".into(), "`@file gone.rs`: no file".into());
+        let info = json!({"title": "Not everything in the message could be attached"});
+        reason.extra.insert("error_info".into(), info);
+        let page = ChatMessage::new("plain_text".into(), "a".repeat(5_000));
+        let mut messages = vec![page, reason.clone()];
+        project_attachments(&app, "python-test", "model", &mut messages, 2_000)
+            .await
+            .unwrap();
+        assert!(messages[0].extra.contains_key("result_artifact"));
+        assert_eq!(json!(messages[1]), json!(reason));
     }
 
     #[tokio::test]

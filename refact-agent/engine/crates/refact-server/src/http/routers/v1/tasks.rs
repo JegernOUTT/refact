@@ -1231,6 +1231,8 @@ pub async fn handle_delete_planner_chat(
             }
         }
     }
+    let project = crate::coordination::board_index::project_root(&task_dir);
+    crate::chat::trajectories::clean_up_deleted_chat(&gcx, project, &chat_id).await;
 
     if let Some(tx) = &gcx.trajectory_events_tx {
         let _ = tx.send(TrajectoryEvent {
@@ -1265,6 +1267,8 @@ pub async fn handle_delete_planner_chat(
             total_cache_read_tokens: None,
             total_cache_creation_tokens: None,
             total_cost_usd: None,
+            archived: None,
+            unused: None,
         });
     }
 
@@ -2902,16 +2906,25 @@ mod tests {
                 .path()
                 .join(".refact/tasks/task-1/trajectories/planner/planner-chat.json");
             assert!(planner_path.exists());
+            let archive = temp.path().join(".refact/chat-archive.json");
+            std::fs::write(&archive, r#"{"archived":["kept","planner-chat"]}"#).unwrap();
 
-            let result = handle_delete_planner_chat(
-                State(app(gcx)),
-                Path(("task-1".to_string(), "planner-chat".to_string())),
-                no_force(),
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                handle_delete_planner_chat(
+                    State(app(gcx)),
+                    Path(("task-1".to_string(), "planner-chat".to_string())),
+                    no_force(),
+                ),
             )
-            .await;
+            .await
+            .expect("the deletion ends");
 
             assert!(result.is_ok());
             assert!(!planner_path.exists());
+            let left: Value =
+                serde_json::from_str(&std::fs::read_to_string(&archive).unwrap()).unwrap();
+            assert_eq!(left, json!({"archived":["kept"]}));
         }
     }
 

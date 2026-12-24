@@ -9,7 +9,16 @@ use crate::at_commands::at_commands::AtCommandsContext;
 use crate::call_validation::{ChatContent, ChatMessage, ContextEnum};
 use crate::tools::tools_description::{Tool, ToolConfig, ToolDesc, ToolSource, ToolSourceType};
 
-pub struct ToolMcpSearch {}
+pub struct ToolMcpSearch {
+    /// Set only in the catalog of the chat the tools were lent to.
+    pub lent: Option<LentTools>,
+}
+
+/// The tools of MCP servers an editor lent to one chat, as that chat's catalog lists them.
+pub struct LentTools {
+    pub chat: refact_runtime_api::ChatMcpRef,
+    pub tools: Vec<ToolDesc>,
+}
 
 pub async fn unavailable_mcp_status_summary(ccx: &Arc<AMutex<AtCommandsContext>>) -> String {
     let (gcx, model, bypass, app, agent, mut ceiling) = {
@@ -192,16 +201,20 @@ impl Tool for ToolMcpSearch {
             });
         }
 
-        let matched: Vec<(String, String, Value)> = mcp_tools
-            .iter()
-            .filter(|tool| tool.config().unwrap_or_default().enabled)
-            .map(|tool| tool.tool_description())
+        let lent = self.lent_tools(&ccx).await;
+        let total_mcp: usize = lent.len() + mcp_tools.len();
+        let matched: Vec<ToolDesc> = lent
+            .into_iter()
+            .chain(
+                mcp_tools
+                    .iter()
+                    .filter(|tool| tool.config().unwrap_or_default().enabled)
+                    .map(|tool| tool.tool_description()),
+            )
             .filter(|d| re.is_match(&d.name) || re.is_match(&d.description))
             .take(max_results)
-            .map(|d| (d.name, d.description, d.input_schema))
             .collect();
 
-        let total_mcp: usize = mcp_tools.len();
         let unavailable = unavailable_mcp_status_summary(&ccx).await;
 
         if matched.is_empty() {
@@ -235,19 +248,52 @@ impl Tool for ToolMcpSearch {
     }
 }
 
+impl ToolMcpSearch {
+    async fn lent_tools(&self, ccx: &Arc<AMutex<AtCommandsContext>>) -> Vec<ToolDesc> {
+        use crate::wiring::integrations::{chat_mcp_ref, is_own_chat_turn};
+        let Some(lent) = &self.lent else {
+            return Vec::new();
+        };
+        {
+            let ccx = ccx.lock().await;
+            let now = chat_mcp_ref(&ccx.app.gcx, &lent.chat.chat_id);
+            if !is_own_chat_turn(&ccx, &lent.chat.chat_id)
+                || now.is_none_or(|now| now.revision != lent.chat.revision)
+            {
+                return Vec::new();
+            }
+        }
+        let mut allowed = Vec::with_capacity(lent.tools.len());
+        for tool in &lent.tools {
+            if crate::agents::tool_authority::ensure_context_tool(ccx, &tool.name)
+                .await
+                .is_ok()
+            {
+                allowed.push(tool.clone());
+            }
+        }
+        allowed
+    }
+}
+
 // Schemas as text; no session state modified (cache-safe).
-fn render_matches(query: &str, matched: &[(String, String, Value)], unavailable: &str) -> String {
+fn render_matches(query: &str, matched: &[ToolDesc], unavailable: &str) -> String {
     let mut lines = vec![format!(
         "Found {} MCP tool(s) matching '{}'. Use `mcp_call` to execute them.\n",
         matched.len(),
         query
     )];
-    for (name, description, schema) in matched {
+    for tool in matched {
+        let direct = if crate::wiring::integrations::is_chat_mcp_tool(&tool.source) {
+            "\n\nCall this tool by its name, not with `mcp_call`."
+        } else {
+            ""
+        };
         lines.push(format!(
-            "### {}\n{}\n\nInput schema:\n```json\n{}\n```\n",
-            name,
-            description,
-            serde_json::to_string_pretty(schema).unwrap_or_default()
+            "### {}\n{}{direct}\n\nInput schema:\n```json\n{}\n```\n",
+            tool.name,
+            tool.description,
+            serde_json::to_string_pretty(&tool.input_schema).unwrap_or_default()
         ));
     }
     if !unavailable.is_empty() {
@@ -262,11 +308,21 @@ mod render_tests {
 
     #[test]
     fn successful_search_appends_unavailable_summary_only_when_present() {
-        let matched = vec![(
-            "mcp_a_read".into(),
-            "Read".into(),
-            json!({"type": "object"}),
-        )];
+        let tool = |config_path: &str| ToolDesc {
+            name: "mcp_a_read".into(),
+            description: "Read".into(),
+            input_schema: json!({"type": "object"}),
+            output_schema: None,
+            annotations: None,
+            experimental: false,
+            allow_parallel: false,
+            display_name: "read".into(),
+            source: ToolSource {
+                source_type: ToolSourceType::Integration,
+                config_path: config_path.into(),
+            },
+        };
+        let matched = vec![tool("/config/mcp_a.yaml")];
         let summary = " 1 MCP server(s) have no usable connection or catalog: b — disconnected. \
                        Their tools will appear once connected.";
         let with = render_matches("read", &matched, summary);
@@ -276,5 +332,9 @@ mod render_tests {
         let without = render_matches("read", &matched, "");
         assert!(!without.contains("Note:"));
         assert!(!without.contains("no usable connection"));
+        let by_name = "Call this tool by its name";
+        assert!(!without.contains(by_name));
+        let lent = crate::wiring::integrations::chat_mcp_config_path("lease", "a");
+        assert!(render_matches("read", &[tool(&lent)], "").contains(by_name));
     }
 }

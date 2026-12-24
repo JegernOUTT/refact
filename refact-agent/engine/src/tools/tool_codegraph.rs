@@ -520,18 +520,16 @@ fn scoped_indexed_path(
     scope: &crate::worktrees::scope::ExecutionScope,
     scoped_path: &Path,
 ) -> Result<PathBuf, String> {
-    let relative = scoped_path
-        .strip_prefix(scope.effective_root())
-        .map_err(|_| {
-            format!(
-                "Path '{}' is outside the active worktree '{}'",
-                scoped_path.display(),
-                scope.effective_root().display()
-            )
-        })?;
-    Ok(canonicalize_normalized_path(
-        scope.source_workspace_root().join(relative),
-    ))
+    let root = scope.effective_root();
+    let indexed = scope.in_main_checkout(scoped_path);
+    let indexed = indexed.filter(|_| scoped_path.starts_with(root));
+    indexed.map(canonicalize_normalized_path).ok_or_else(|| {
+        format!(
+            "Path '{}' is outside the active worktree '{}'",
+            scoped_path.display(),
+            root.display()
+        )
+    })
 }
 
 fn scoped_codegraph_project_roots(
@@ -541,9 +539,10 @@ fn scoped_codegraph_project_roots(
         return Ok(None);
     };
     scope.ensure_active_root()?;
+    let git_root = scope.effective_root().to_path_buf();
     Ok(Some(CodegraphProjectRoots {
-        git_root: scope.effective_root().to_path_buf(),
-        indexed_root: scope.source_workspace_root().to_path_buf(),
+        indexed_root: scoped_indexed_path(scope, &git_root)?,
+        git_root,
         analytics_scope_enforced: true,
     }))
 }
@@ -5920,6 +5919,42 @@ mod tests {
             source_absolute
         );
         assert!(scoped_indexed_path(&scope, temp.path().join("outside.rs").as_path()).is_err());
+    }
+
+    /// The index knows a file by its place in the main checkout, and a chat may name it like that.
+    #[test]
+    fn a_path_of_a_project_in_a_subfolder_keeps_its_key_in_a_worktree() {
+        let temp = tempfile::tempdir().unwrap();
+        let top = dunce::canonicalize(temp.path()).unwrap();
+        let (repository, tree) = (top.join("repo"), top.join("tree"));
+        let project = repository.join("apps/shop");
+        for folder in [&project, &tree.join("apps/shop")] {
+            std::fs::create_dir_all(folder.join("src")).unwrap();
+        }
+        let worktree = crate::worktrees::types::WorktreeMeta {
+            id: "own".to_string(),
+            kind: "chat".to_string(),
+            root: tree,
+            source_workspace_root: project.clone(),
+            repo_root: repository,
+            branch: None,
+            base_branch: None,
+            base_commit: None,
+            task_id: None,
+            card_id: None,
+            agent_id: None,
+            enforce: true,
+        };
+        let scope = crate::worktrees::scope::ExecutionScope::from_worktree(&worktree);
+        let named = project.join("src/main.py");
+        let resolved = scope.resolve_creatable_path(&named).unwrap();
+        let key = scoped_indexed_path(&scope, &resolved.path);
+        assert_eq!(key.unwrap(), named);
+        // Git names the same file below its root as the index does below its own.
+        let roots = scoped_codegraph_project_roots(Some(&scope)).unwrap();
+        let roots = roots.unwrap();
+        let place = named.strip_prefix(&roots.indexed_root).unwrap();
+        assert_eq!(roots.git_root.join(place), resolved.path);
     }
 
     #[test]

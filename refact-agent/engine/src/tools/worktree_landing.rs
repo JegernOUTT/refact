@@ -123,8 +123,7 @@ where
             .get_worktree(worktree_id)
             .await?
             .meta
-            .base_branch
-            .ok_or("Merge target branch is required")?,
+            .default_merge_target()?,
     };
     let request = MergeWorktreeRequest {
         target_branch: Some(target.clone()),

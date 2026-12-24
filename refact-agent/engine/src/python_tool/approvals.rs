@@ -37,6 +37,7 @@ pub(crate) struct Pending {
     chat_id: String,
     request: PythonApprovalRequest,
     pub(crate) full_args: String,
+    is_whole: bool,
     sender: oneshot::Sender<ApprovalOutcome>,
 }
 
@@ -275,6 +276,7 @@ async fn remove_request(app: &AppState, chat_id: &str, request_id: &str, decisio
             .python_approvals
             .retain(|request| request.request_id != request_id);
         if before != session.runtime.python_approvals.len() {
+            session.note_prompt_running();
             session.emit(ChatEvent::PythonApprovalResolved {
                 request_id: request_id.into(),
                 decision,
@@ -308,7 +310,7 @@ impl ApprovalBroker {
         let Some(token) = app.python_tool.token(&ask) else {
             return ApprovalOutcome::Cancelled;
         };
-        let full_args = ask.args_preview.clone();
+        let full_args = ask.args_preview;
         let request_tool_name = ask.tool_name.clone();
         let request = PythonApprovalRequest {
             request_id: uuid::Uuid::new_v4().to_string(),
@@ -316,18 +318,17 @@ impl ApprovalBroker {
             run_id: ask.run_id,
             call_id: ask.call_id,
             tool_name: ask.tool_name,
-            args_preview: args_preview(&ask.args_preview, 2000, 400),
+            args_preview: String::new(),
             command: ask
                 .command
-                .filter(|command| !command.is_empty() && command != &request_tool_name)
-                .map(|command| bounded_preview(&command, 16000)),
+                .filter(|command| !command.is_empty() && command != &request_tool_name),
             rule: ask.rule,
             editing_tool: ask.editing_tool,
             created_at_ms: crate::agents::approval::now_ms(),
             engine: ask.engine,
             needs_person: false,
         };
-        let request = PythonApprovalRequest {
+        let mut request = PythonApprovalRequest {
             needs_person: needs_person(&request),
             ..request
         };
@@ -342,6 +343,14 @@ impl ApprovalBroker {
             if session.closed || token.is_cancelled() {
                 return ApprovalOutcome::Cancelled;
             }
+            let mut room = Room::beside(&session.runtime.python_approvals);
+            let mut is_whole = true;
+            if let Some(command) = request.command.as_mut().filter(|text| !room.take(text)) {
+                let shown = bounded_preview(command, 16000);
+                is_whole = shown == *command;
+                *command = shown;
+            }
+            request.args_preview = shown_args(&full_args, &mut room);
             let mut pending = self.pending.lock().unwrap();
             if run_permit_covers(&request) && self.run_permitted(&ask.chat_id, &request.run_id) {
                 return ApprovalOutcome::AllowedForRun;
@@ -352,11 +361,13 @@ impl ApprovalBroker {
                     chat_id: ask.chat_id.clone(),
                     request: request.clone(),
                     full_args,
+                    is_whole,
                     sender,
                 },
             );
             drop(pending);
             session.runtime.python_approvals.push(request.clone());
+            session.note_prompt_running();
             session.emit(ChatEvent::PythonApprovalRequested {
                 request,
             });
@@ -460,8 +471,12 @@ impl ApprovalBroker {
         let outcome = tokio::select! {
             result = crate::agents::approval::request_with_parking(app, context, call, &ask.rule, false) => match result {
                 Ok(true) => ApprovalOutcome::Allowed { for_chat: false },
+                Ok(false) => ApprovalOutcome::Denied,
                 Err(error) if error == "approval cancelled" => ApprovalOutcome::Cancelled,
-                _ => ApprovalOutcome::Denied,
+                Err(error) => {
+                    tracing::warn!(chat_id = %ask.chat_id, %error, "a child agent's call was refused");
+                    ApprovalOutcome::Denied
+                }
             },
             _ = token.cancelled() => ApprovalOutcome::Cancelled,
         };
@@ -584,6 +599,11 @@ impl ApprovalBroker {
                 session_arc(app, chat_id).await?,
             );
         }
+        // Whoever saw only a part of a child's command has not approved the rest.
+        if decision == Decision::AllowOnce && pending.is_whole {
+            let (call, tool) = (&request.call_id, &request.tool_name);
+            crate::agents::approval::grant_by_user(app, chat_id, call, tool, &full_args);
+        }
         let outcome = match decision {
             Decision::AllowOnce => ApprovalOutcome::Allowed {
                 for_chat: false,
@@ -688,7 +708,45 @@ mod preview_tests {
     }
 }
 
-/// Keep previews valid JSON; full arguments remain private to the broker.
+/// How much the approvals of a chat may still show, in bytes of JSON. Often nothing else says what a
+/// call does, so its command and arguments are whole. But the chat's snapshots carry them as long as the
+/// user is asked, and one over 1 MiB fails for every client.
+struct Room(usize);
+
+fn size(text: &str) -> usize {
+    serde_json::Value::from(text).to_string().len()
+}
+
+impl Room {
+    fn beside(pending: &[PythonApprovalRequest]) -> Self {
+        const ALL: usize = 512 * 1024;
+        let shown = pending
+            .iter()
+            .map(|other| size(&other.args_preview) + other.command.as_deref().map_or(0, size));
+        Self(ALL.saturating_sub(shown.sum()))
+    }
+
+    fn take(&mut self, text: &str) -> bool {
+        const ONE: usize = 64 * 1024;
+        let left = match text.len() <= ONE {
+            true => self.0.checked_sub(size(text)),
+            false => None,
+        };
+        self.0 = left.unwrap_or(self.0);
+        left.is_some()
+    }
+}
+
+fn shown_args(args: &str, room: &mut Room) -> String {
+    let is_object = || serde_json::from_str::<serde_json::Map<_, serde_json::Value>>(args).is_ok();
+    if room.take(args) && is_object() {
+        args.to_owned()
+    } else {
+        args_preview(args, 2000, 400)
+    }
+}
+
+/// Keeps previews valid JSON.
 pub fn args_preview(text: &str, cap: usize, value_cap: usize) -> String {
     let Ok(serde_json::Value::Object(args)) = serde_json::from_str(text) else {
         return "{}".into();
@@ -742,6 +800,34 @@ mod args_preview_tests {
         assert_eq!(p["short"], 42);
         assert_eq!(p["long"], format!("{}… (+50 chars)", "é".repeat(400)));
         assert!(p["nested"].as_str().unwrap().contains("… (+"));
+    }
+    #[test]
+    fn whoever_approves_a_call_sees_it_whole_unless_a_snapshot_would_get_too_large() {
+        let patch = |lines: usize| json!({"patch": "+line\n".repeat(lines), "tests": ["a", "b"]});
+        let args = patch(5_000).to_string();
+        let alone = |args: &str| shown_args(args, &mut Room::beside(&[]));
+        assert_eq!(alone(&args), args);
+        let is_cut = |shown: &str| shown.contains(" chars)") && shown.len() < 2_000;
+        assert!(is_cut(&alone(&patch(20_000).to_string())));
+        assert_eq!(alone("no object"), "{}");
+
+        // The second takes six times its length on the wire.
+        for command in [args.clone(), "\u{1}".repeat(60_000)] {
+            let mut pending: Vec<PythonApprovalRequest> = Vec::new();
+            for _ in 0..20 {
+                let mut room = Room::beside(&pending);
+                let command = room.take(&command).then_some(&command);
+                let shown = shown_args(&args, &mut room);
+                let request = json!({"request_id": "q", "tool_call_id": "t", "run_id": "r",
+                    "call_id": "c", "tool_name": "apply_patch", "args_preview": shown,
+                    "command": command, "rule": "ask", "editing_tool": true, "created_at_ms": 1});
+                pending.push(serde_json::from_value(request).unwrap());
+            }
+            assert_eq!(pending[0].command.as_ref(), Some(&command));
+            assert_eq!(pending[0].args_preview, args);
+            assert!(is_cut(&pending[19].args_preview));
+            assert!(serde_json::to_string(&pending).unwrap().len() < 600 * 1024);
+        }
     }
     #[test]
     fn previews_drop_remaining_keys_and_keep_call_order() {

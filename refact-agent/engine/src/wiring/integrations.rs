@@ -27,13 +27,16 @@ use refact_buddy_core::resources::{
     RecoveryDescriptor, RecoveryMaterialStore, ResourceApplyReceipt, ResourceApplyState,
     ResourceError,
 };
+use refact_exec::ExecLentEnv;
 use refact_runtime_api::event_bus::{ErrorCode, TopicKey};
+use refact_runtime_api::ChatMcpRef;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::Mutex as AMutex;
 use tokio::task::JoinHandle;
 
 use crate::app_state::AppState;
+use crate::at_commands::at_commands::AtCommandsContext;
 use crate::call_validation::{ChatMessage, ChatMeta};
 use crate::chat::types::BrowserSnapshot;
 use crate::custom_error::YamlError;
@@ -41,6 +44,7 @@ use crate::ext::operator_service::ResourceRights;
 use crate::ext::slash_commands::SlashCommand;
 use crate::global_context::GlobalContext;
 use crate::scratchpads::scratchpad_utils::HasRagResults;
+use crate::tools::tools_description::Tool;
 use crate::worktrees::scope::ExecutionScope;
 use crate::yaml_configs::mode_scope::ModeScope;
 
@@ -61,6 +65,43 @@ pub const INTEGRATIONS_NOT_INSTALLED: &str = "The integrations runtime is not in
 
 /// Slash commands that run an MCP server's prompt start with this prefix.
 pub const MCP_PROMPT_PREFIX: &str = "mcp_";
+
+/// The tools of an MCP server lent to one chat have `source.config_path`
+/// `acp-mcp/<lease id>/ide_<server>`. No such file exists.
+const CHAT_MCP_PATH: &str = "acp-mcp/";
+
+pub fn chat_mcp_config_path(lease_id: &str, server: &str) -> String {
+    // The file name must not start with `mcp_`: configured MCP servers run without asking.
+    format!("{CHAT_MCP_PATH}{lease_id}/ide_{server}")
+}
+
+pub fn is_chat_mcp_path(config_path: &str) -> bool {
+    config_path.starts_with(CHAT_MCP_PATH)
+}
+
+/// The `<server>` in the config path of a lent tool.
+pub fn chat_mcp_server(config_path: &str) -> Option<&str> {
+    let (_, server) = config_path
+        .strip_prefix(CHAT_MCP_PATH)?
+        .split_once("/ide_")?;
+    Some(server)
+}
+
+/// Whether the tool belongs to an MCP server an editor lent to one chat.
+pub fn is_chat_mcp_tool(source: &refact_tool_api::ToolSource) -> bool {
+    matches!(
+        source.source_type,
+        refact_tool_api::ToolSourceType::Integration
+    ) && is_chat_mcp_path(&source.config_path)
+}
+
+/// Whether the call is made in a turn of `chat_id` itself, not by a subchat or a child agent.
+pub fn is_own_chat_turn(ccx: &AtCommandsContext, chat_id: &str) -> bool {
+    ccx.chat_id == chat_id
+        && ccx.background_agent_id.is_none()
+        && ccx.child_tool_ceiling.is_none()
+        && ccx.subchat_depth == 0
+}
 
 /// MCP OAuth tokens are refreshed this long before they expire.
 pub const MCP_REFRESH_BEFORE_EXPIRY_MS: i64 = 5 * 60 * 1000;
@@ -303,6 +344,36 @@ pub trait IntegrationsRuntime: Send + Sync + 'static {
         &self,
         gcx: &GlobalContext,
     ) -> (HashSet<String>, Vec<(String, String)>);
+
+    // MCP servers an editor lends to one chat. Runtimes without this support lend none.
+
+    /// What is lent to the chat now, if anything.
+    fn chat_mcp_ref(&self, _gcx: &GlobalContext, _chat_id: &str) -> Option<ChatMcpRef> {
+        None
+    }
+
+    /// The tools lent to the chat. Their names avoid `taken`, with and without the `mcp_` prefix.
+    fn chat_mcp_tools(
+        &self,
+        _gcx: &GlobalContext,
+        _chat: &ChatMcpRef,
+        _taken: &HashSet<String>,
+    ) -> Vec<Box<dyn Tool + Send>> {
+        Vec::new()
+    }
+
+    /// The directories whose skills the editors serving the chat offer to it. Some may not exist.
+    fn chat_skill_roots(&self, _gcx: &GlobalContext, _chat_id: &str) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
+    /// What the editors serving the chat give to its commands.
+    fn chat_command_env(&self, _gcx: &GlobalContext, _chat_id: &str) -> ExecLentEnv {
+        ExecLentEnv::default()
+    }
+
+    /// Ends every lease of a deleted chat. The servers stop in the background.
+    fn revoke_chat_mcp(&self, _gcx: &GlobalContext, _chat_id: &str) {}
 
     // The buddy operator's MCP resources.
 
@@ -733,6 +804,64 @@ pub async fn unavailable_mcp_sessions(
             uninstalled_fallback();
             (HashSet::new(), Vec::new())
         }
+    }
+}
+
+// MCP servers an editor lends to one chat.
+
+pub fn chat_mcp_ref(gcx: &GlobalContext, chat_id: &str) -> Option<ChatMcpRef> {
+    match runtime() {
+        Some(runtime) => runtime.chat_mcp_ref(gcx, chat_id),
+        None => {
+            uninstalled_fallback();
+            None
+        }
+    }
+}
+
+pub fn chat_mcp_tools(
+    gcx: &GlobalContext,
+    chat: &ChatMcpRef,
+    taken: &HashSet<String>,
+) -> Vec<Box<dyn Tool + Send>> {
+    match runtime() {
+        Some(runtime) => runtime.chat_mcp_tools(gcx, chat, taken),
+        None => {
+            uninstalled_fallback();
+            Vec::new()
+        }
+    }
+}
+
+pub fn chat_skill_roots(gcx: &GlobalContext, chat_id: &str) -> Vec<PathBuf> {
+    match runtime() {
+        Some(runtime) => runtime.chat_skill_roots(gcx, chat_id),
+        None => {
+            uninstalled_fallback();
+            Vec::new()
+        }
+    }
+}
+
+/// What the editors serving the chat give to a command that this call runs. Child agents get nothing.
+pub async fn chat_command_env(ccx: &AMutex<AtCommandsContext>) -> ExecLentEnv {
+    let ccx = ccx.lock().await;
+    if !is_own_chat_turn(&ccx, &ccx.chat_id) {
+        return ExecLentEnv::default();
+    }
+    match runtime() {
+        Some(runtime) => runtime.chat_command_env(&ccx.app.gcx, &ccx.chat_id),
+        None => {
+            uninstalled_fallback();
+            ExecLentEnv::default()
+        }
+    }
+}
+
+pub fn revoke_chat_mcp(gcx: &GlobalContext, chat_id: &str) {
+    match runtime() {
+        Some(runtime) => runtime.revoke_chat_mcp(gcx, chat_id),
+        None => uninstalled_fallback(),
     }
 }
 

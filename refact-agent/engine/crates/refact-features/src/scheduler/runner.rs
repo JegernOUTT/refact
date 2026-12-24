@@ -23,7 +23,7 @@ use crate::global_context::SharedGlobalContext;
 use crate::scheduler::scheduler_timezone;
 
 use super::delivery::{deliver, deliver_notice, deliver_scheduled_turn};
-use super::exec_action::{command_error_summary, run_command, CommandRunResult};
+use super::exec_action::{command_error_summary, run_chat_command, run_command, CommandRunResult};
 use super::jitter::{jittered_next_run_ms_for, one_shot_jittered_next_run_ms_for, JitterConfig};
 use super::retry::{classify, retry_delay_ms};
 use super::schedule::{next_run_ms, recurring_missed_grace_state, MissedRunGraceConfig};
@@ -1228,7 +1228,7 @@ impl CronRunner {
                 .unwrap_or_else(|| occurrence_key(task)),
         )?;
         admission.started()?;
-        let result = run_command(&app, task, cmd).await;
+        let result = run_chat_command(&app, task, cmd).await;
         let mut delivery_snapshot = task.clone();
         if let Delivery::Webhook {
             token, ..

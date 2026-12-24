@@ -53,12 +53,13 @@ pub const PROVIDER_MANAGEMENT_ROUTES: [(RouteMethod, &str); 29] = [
     (RouteMethod::Post, "/project-defaults"),
 ];
 
-pub const ROUTE_CLASSES: [(RouteMethod, &str, AccessClass); 471] = [
+pub const ROUTE_CLASSES: [(RouteMethod, &str, AccessClass); 479] = [
     (Post, "/access/check", Host),
     (Get, "/access/items/:key", AdminOnly),
     (Put, "/access/items/:key/users/:id", AdminOnly),
     (Get, "/access/users", AdminOnly),
     (Put, "/access/users/:id", AdminOnly),
+    (Get, "/acp", Open),
     (Post, "/auth/disable", AdminOnly),
     (Post, "/auth/enable", Host),
     (Get, "/auth/invite/:code", Open),
@@ -278,8 +279,21 @@ pub const ROUTE_CLASSES: [(RouteMethod, &str, AccessClass); 471] = [
     (Get, "/chats/:chat_id/collaboration", Chat),
     (Post, "/chats/:chat_id/collaboration", Chat),
     (Post, "/chats/:chat_id/commands", Chat),
+    (Post, "/chats/:chat_id/editor-link/:link_id/answer", Chat),
+    (Post, "/chats/:chat_id/editor-link/subscribe", Chat),
     (Get, "/chats/:chat_id/history", Chat),
     (Get, "/chats/:chat_id/history/message", Chat),
+    (Post, "/chats/:chat_id/mcp-leases", AdminOnly),
+    (
+        Post,
+        "/chats/:chat_id/mcp-leases/:lease_id/release",
+        AdminOnly,
+    ),
+    (
+        Post,
+        "/chats/:chat_id/mcp-leases/:lease_id/renew",
+        AdminOnly,
+    ),
     (Post, "/chats/:chat_id/memory-enrichment/preview", Chat),
     (Get, "/chats/:chat_id/messages/:message_id", Chat),
     (Delete, "/chats/:chat_id/queue/:client_request_id", Chat),
@@ -589,6 +603,7 @@ pub const ROUTE_CLASSES: [(RouteMethod, &str, AccessClass); 471] = [
     (Delete, "/trajectories/:id", AdminOnly),
     (Get, "/trajectories/:id", AdminOnly),
     (Put, "/trajectories/:id", AdminOnly),
+    (Post, "/trajectories/:id/archive", AdminOnly),
     (Get, "/trajectories/:id/path", AdminOnly),
     (Get, "/trajectories/all", AdminOnly),
     (Post, "/trajectory-compress", AdminOnly),
@@ -607,6 +622,7 @@ pub const ROUTE_CLASSES: [(RouteMethod, &str, AccessClass); 471] = [
     (Post, "/worktrees/:id/merge", AdminOnly),
     (Post, "/worktrees/:id/open", AdminOnly),
     (Post, "/worktrees/:id/sync", AdminOnly),
+    (Post, "/worktrees/adopt", AdminOnly),
     (Post, "/worktrees/cleanup", AdminOnly),
     (Post, "/worktrees/cleanup-dry-run", AdminOnly),
 ];

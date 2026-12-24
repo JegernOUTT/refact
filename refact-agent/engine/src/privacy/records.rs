@@ -73,6 +73,8 @@ mod tests {
                 |index| crate::files_correction::RegisteredWorktreePathMapping {
                     root: temp.path().join(format!("worktree-{index}")),
                     source_root: source.clone(),
+                    copy_of: source.clone(),
+                    adopted: false,
                 },
             )
             .collect::<Vec<_>>();

@@ -218,7 +218,7 @@ Run `refact` in a project to serve that folder in the foreground and print its b
 
 - The daemon owns the control plane: `/daemon/v1/*` handles status, workers, projects, logs, events, shutdown, and health checks, while `/p/{id}/v1/*` proxies each registered project's worker API.
 - The daemon and its managed workers communicate over CA-verified HTTPS on loopback, even when browser HTTPS is off.
-- The browser GUI, VS Code, and JetBrains can use the same daemon-backed project, sessions, tools, and memory.
+- The browser GUI, VS Code, JetBrains, and [ACP editors](docs/acp.md) such as JetBrains Air and Zed can use the same daemon-backed project, sessions, tools, and memory.
 - `refact projects open .` registers the current workspace and starts its worker; `refact ps`, `refact status`, `refact logs`, `refact events`, and `refact doctor` inspect the same local runtime.
 - `refact daemon --foreground` runs the control process for service supervision; `refact --background` starts it when needed.
 - IDE plugins provide file context and editor actions through LSP, HTTP, and a postMessage bridge; they attach to the daemon-backed project instead of being the only way to run Refact.
@@ -246,6 +246,8 @@ IDE plugins are optional clients for the same daemon-backed projects:
 - [VS Code](https://github.com/JegernOUTT/refact/wiki/Installation-VS-Code)
 - [JetBrains](https://github.com/JegernOUTT/refact/wiki/Installation-JetBrains)
 
+Refact also works as an agent inside [JetBrains Air, Zed, Xcode and other ACP editors](docs/acp.md).
+
 VS Code and JetBrains install downloaded engines at `~/.refact/bin/refact` (or `%USERPROFILE%\.refact\bin\refact.exe`) and register that shared directory so future terminal sessions can run `refact` too. A configured or bundled compatible engine can still take precedence inside the IDE. Open a new terminal after the first IDE-managed download to pick up the updated `PATH`.
 
 After installation, configure a provider or local runtime with [BYOK](https://github.com/JegernOUTT/refact/wiki/BYOK), then start with the [Quickstart](https://github.com/JegernOUTT/refact/wiki/Quickstart) or the full [Installation](https://github.com/JegernOUTT/refact/wiki/Installation) guide.
@@ -263,6 +265,8 @@ The daemon supervises one worker per project. Open the daemon's project URL in y
 | `refact https enable --local-only` | Turn off LAN access and discovery, keeping local HTTPS |
 | `refact https disable` | Turn off browser HTTPS and LAN access without restarting |
 | `refact run --project . "…"` | Run one headless agent turn through the daemon |
+| `refact acp` | Run as an agent for an ACP editor. The editor starts it |
+| `refact acp setup --client jetbrains` | Add Refact to JetBrains Air. Use `--client zed` for [Zed](docs/acp.md) |
 | `refact projects open .` | Register or wake the current project worker |
 | `refact ps` | List daemon-managed workers |
 | `refact status` | Check daemon health |

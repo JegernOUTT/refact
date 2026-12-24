@@ -463,6 +463,7 @@ async fn role_grant_is_approval_free_but_respects_mode_denial() {
         policy: vec![],
         aliases: refact_tool_api::ToolAliasRegistry::new(),
         mode_scope: None,
+        chat_mcp: None,
     });
     let root = dunce::canonicalize(workspace.path()).unwrap();
     let modes = root.join(".refact/modes");

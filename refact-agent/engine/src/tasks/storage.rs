@@ -4019,6 +4019,7 @@ pub async fn delete_task(gcx: Arc<GlobalContext>, task_id: &str) -> Result<(), S
     let task_dir = find_task_dir(gcx.clone(), task_id).await?;
     let guard = board_lock::acquire_board(&task_dir).await?;
     let tasks_dir = task_dir.parent().map(Path::to_path_buf);
+    let chats = crate::chat::trajectories::task_chat_ids(&task_dir).await;
     fs::remove_dir_all(&task_dir)
         .await
         .map_err(|e| e.to_string())?;
@@ -4031,6 +4032,10 @@ pub async fn delete_task(gcx: Arc<GlobalContext>, task_id: &str) -> Result<(), S
     gcx.work_boards.publish(guard.dir(), None);
     crate::event_bus_core::task_access::task_removed(&gcx, task_id);
     drop(guard);
+    let project = crate::coordination::board_index::project_root(&task_dir);
+    for chat in &chats {
+        crate::chat::trajectories::clean_up_deleted_chat(&gcx, project, chat).await;
+    }
     if let Some(tasks_dir) = tasks_dir {
         if let Err(e) = super::index::remove_task_index_entry(&tasks_dir, task_id).await {
             warn!(
@@ -6063,6 +6068,34 @@ mod tests {
         .unwrap();
         let rebuilt = rebuilt.iter().find(|meta| meta.id == created.id).unwrap();
         assert_eq!(rebuilt.created_by, Some(owner));
+    }
+
+    #[tokio::test]
+    async fn deleting_a_task_drops_the_archive_flags_of_its_chats() {
+        let temp = tempfile::tempdir().unwrap();
+        let gcx = setup_workspace(temp.path()).await;
+        let task = create_task(gcx.clone(), "Done").await.unwrap();
+        let dir = find_task_dir(gcx.clone(), &task.id).await.unwrap();
+        for chat in ["planner/planner-1.json", "agents/agent-1/worker-1.json"] {
+            let file = dir.join("trajectories").join(chat);
+            fs::create_dir_all(file.parent().unwrap()).await.unwrap();
+            fs::write(file, "{}").await.unwrap();
+        }
+        let registry = temp.path().join(".refact/chat-archive.json");
+        let flags = r#"{"archived":["kept","planner-1","worker-1"]}"#;
+        fs::write(&registry, flags).await.unwrap();
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            delete_task(gcx, &task.id),
+        )
+        .await
+        .expect("the deletion ends")
+        .unwrap();
+
+        let left: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&registry).await.unwrap()).unwrap();
+        assert_eq!(left, serde_json::json!({"archived":["kept"]}));
     }
 
     #[tokio::test]

@@ -490,6 +490,7 @@ fn summarize_message(message: &ChatMessage) -> (usize, ChatMessage) {
         "_ui_only",
         "goal_completion",
         "author",
+        "client_message_id",
     ] {
         if let Some(value) = message.extra.get(field) {
             if wire_size(value, SUMMARY_FIELD_BYTES).is_some() {
@@ -2111,6 +2112,23 @@ mod tests {
         assert_eq!(checkpoint["messages"][0]["tool_call_id"], "python-call");
         assert!(wire_size(&checkpoint, LIVE_PAYLOAD_BYTES).is_some());
         assert!(wire_size(&chat.messages[0], LIVE_PAYLOAD_BYTES).is_none());
+    }
+
+    /// By this id clients recognize their own message, however large it is.
+    #[test]
+    fn a_large_message_still_names_the_client_message_it_came_from() {
+        let mut chat = ChatSession::new("chat".into());
+        let mut stream = chat.subscribe_ui_thread();
+        let mut sent = ChatMessage::new("user".into(), "x".repeat(LIVE_PAYLOAD_BYTES));
+        let id = json!("from-the-editor");
+        sent.extra.insert("client_message_id".into(), id.clone());
+        chat.add_message(sent);
+        let live = stream.try_recv().unwrap();
+        let checkpoint = chat.ui_checkpoint().unwrap();
+        for row in [&live["message"], &checkpoint["messages"][0]] {
+            assert_eq!(row["deferred_output"], true);
+            assert_eq!(row["client_message_id"], id);
+        }
     }
 
     #[test]

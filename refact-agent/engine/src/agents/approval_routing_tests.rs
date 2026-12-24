@@ -127,6 +127,124 @@ async fn user_answer(
     .expect("committed user answer did not settle approval question");
     worker.abort();
     assert!(worker.await.unwrap_err().is_cancelled());
+    let submissions = parent.lock().await.submission_projections();
+    assert!(submissions.is_empty(), "no turn begins: {submissions:?}");
+}
+
+/// Whoever decided, and also when nobody can any more.
+#[tokio::test]
+async fn the_user_is_asked_no_longer_than_the_approval_lives() {
+    for end in ["decided elsewhere", "expired", "child stopped"] {
+        let fixture = fixture().await;
+        let parent = parent(&fixture, false).await;
+        let call = fixture.call("shell");
+        let mut future = Box::pin(request(&fixture.app, &fixture.ccx, &call, "needs approval"));
+        let pending = ready(&fixture, &mut future, &parent).await;
+        let mut events = parent.lock().await.subscribe();
+        let approvals = &fixture.app.agent_approvals;
+        match end {
+            "decided elsewhere" => {
+                let generation = pending.run_generation;
+                approvals
+                    .decide("parent", generation, &pending.id, false, now_ms())
+                    .unwrap();
+                assert!(!future.await.unwrap());
+            }
+            "expired" => {
+                approvals.expire(pending.expires_at);
+                assert_ne!(future.await, Ok(true));
+            }
+            _ => drop(future),
+        }
+        let withdrawn = async {
+            loop {
+                let event = events.recv().await.unwrap();
+                let event: serde_json::Value = serde_json::from_str(&event).unwrap();
+                if event["type"] == "snapshot" {
+                    break event["pending_questions"][0]["status"].clone();
+                }
+            }
+        };
+        let status = tokio::time::timeout(std::time::Duration::from_secs(15), withdrawn).await;
+        assert_eq!(status.expect(end), "cancelled", "{end}");
+        assert!(fixture.ccx.lock().await.approved_executions.is_empty());
+    }
+}
+
+/// Child agents go on after Stop. Either the question of one that waits stays open, or its wait ends as
+/// well: otherwise nobody can answer, and the child waits until the approval expires.
+#[tokio::test]
+async fn the_stop_of_a_prompt_leaves_no_child_waiting_for_an_answer_nobody_can_give() {
+    use tower::ServiceExt;
+    let limit = std::time::Duration::from_secs(15);
+    let fixture = fixture().await;
+    let parent = parent(&fixture, false).await;
+    parent.lock().await.begin_prompt_for_test("p1");
+    let call = fixture.call("shell");
+    let mut future = Box::pin(request(&fixture.app, &fixture.ccx, &call, "needs approval"));
+    let pending = fixture.waiting_for_decision(future.as_mut()).await;
+
+    let stop = axum::http::Request::delete("/v1/chats/parent/queue/p1?scope=prompt")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let router = crate::http::routers::make_refact_http_server(fixture.app.clone());
+    let response = tokio::time::timeout(limit, router.oneshot(stop)).await;
+    let response = response.expect("the stop hangs").unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+
+    // A stop that ends the wait of the child has the time to do so.
+    let wait = std::time::Duration::from_secs(2);
+    let ended = tokio::time::timeout(wait, future.as_mut()).await.is_ok();
+    let status = parent.lock().await.pending_questions[0].status.clone();
+    let waits_for = pending.expires_at.saturating_sub(now_ms()) / 1000;
+    assert!(
+        ended || status == crate::chat::types::PendingQuestionStatus::Pending,
+        "the question is {status:?}, but the child waits {waits_for} s more for its answer"
+    );
+}
+
+/// A question that has outlived its approval refuses the first answer, and asks no more.
+#[tokio::test]
+async fn an_answer_that_decides_nothing_ends_the_question() {
+    let fixture = fixture().await;
+    let parent = parent(&fixture, false).await;
+    parent
+        .lock()
+        .await
+        .register_pending_questions(crate::chat::types::PendingQuestionSet {
+            tool_call_id: "agent-approval:gone".into(),
+            questions: vec![crate::chat::types::PendingQuestion {
+                id: "gone".into(),
+                question_type: "single_select".into(),
+                text: "Run it?".into(),
+                options: Some(vec!["approve".into(), "reject".into()]),
+            }],
+            asked_at_ms: 7,
+            status: crate::chat::types::PendingQuestionStatus::Pending,
+            answers: vec![],
+            resolution_id: None,
+            response_protocol_version: refact_chat_api::QUESTION_RESPONSE_PROTOCOL_VERSION,
+            response: None,
+            turn_client: None,
+        })
+        .unwrap();
+    let answer = serde_json::json!({
+        "type":"submit_question_response", "client_request_id":"late",
+        "tool_call_id":"agent-approval:gone", "asked_at_ms":7,
+        "response":{"answers":[{"id":"gone","disposition":"answered","answer":"approve"}]}
+    });
+    let response = crate::chat::handle_v1_chat_command(
+        axum::extract::State(fixture.app.clone()),
+        axum::extract::Path("parent".into()),
+        hyper::body::Bytes::from(answer.to_string()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        parent.lock().await.pending_questions[0].status,
+        crate::chat::types::PendingQuestionStatus::Cancelled
+    );
 }
 
 #[tokio::test]
@@ -1051,6 +1169,66 @@ async fn board_child_approval_reaches_user_and_preserves_run_binding() {
         .contains_key(&call.id));
     assert!(!fixture.dir.path().join("approval.txt").exists());
     crate::tasks::admission::end(&child_id).await;
+}
+
+/// Most modes have helpers but not `agent_approval`, which is why the user is asked. The user's yes
+/// does not need the tool. The model that lacks it still cannot approve anything.
+#[tokio::test]
+async fn the_user_can_approve_where_the_parent_cannot() {
+    let fixture = fixture().await;
+    let parent = parent(&fixture, false).await;
+    let design = fixture
+        .app
+        .tool_registry
+        .acquire_tool_catalog("design", Some("test/model"), None)
+        .await;
+    {
+        let mut session = parent.lock().await;
+        session.thread.mode = "design".into();
+        session.thread.frozen_request_prefix = None;
+        session.tool_catalog = Some(design);
+    }
+    let call = fixture.call("shell");
+    let mut future = Box::pin(request(
+        &fixture.app,
+        &fixture.ccx,
+        &call,
+        "mode policy: ask",
+    ));
+    let pending = ready(&fixture, &mut future, &parent).await;
+    assert_eq!(parent.lock().await.pending_questions.len(), 1);
+
+    let args = serde_json::json!({"action": "approve", "request_id": pending.id});
+    let args = args.as_object().unwrap().clone().into_iter().collect();
+    let context = crate::at_commands::at_commands::AtCommandsContext::new_from_app(
+        fixture.app.clone(),
+        4096,
+        1,
+        false,
+        vec![],
+        "parent".into(),
+        None,
+        "test/model".into(),
+        None,
+        None,
+    )
+    .await;
+    let mut tool = crate::tools::tool_agent_approval::ToolAgentApproval {
+        config_path: String::new(),
+    };
+    let refused = crate::tools::tools_description::Tool::tool_execute(
+        &mut tool,
+        Arc::new(Mutex::new(context)),
+        &format!("agent-approval:{}", pending.id),
+        &args,
+    )
+    .await;
+    assert!(refused.unwrap_err().contains("not authorized to approve"));
+
+    user_answer(&fixture, &parent, &pending, "approve").await;
+    assert_eq!(future.await, Ok(true));
+    let approved = &fixture.ccx.lock().await.approved_executions;
+    assert!(approved.contains_key(&call.id));
 }
 
 #[tokio::test]

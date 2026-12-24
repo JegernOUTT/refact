@@ -337,19 +337,20 @@ fn resolve_spawn_base(
     workspace_root: &Path,
     task_meta: &StoredTaskMeta,
 ) -> (Option<String>, Option<String>) {
+    let planner_base = planner_worktree.and_then(|worktree| git_base_at(&worktree.root).ok());
     if explicit_branch.is_some() || explicit_commit.is_some() {
-        let fallback = planner_worktree
-            .and_then(|worktree| git_base_at(&worktree.root).ok())
-            .or_else(|| git_base_at(workspace_root).ok());
-        return (
-            explicit_branch
-                .or_else(|| fallback.as_ref().and_then(|(branch, _)| branch.clone()))
+        let implied = || match planner_base {
+            // None on a detached HEAD: the other branches belong to the main checkout.
+            Some((branch, _)) => branch,
+            None => git_base_at(workspace_root)
+                .ok()
+                .and_then(|(branch, _)| branch)
                 .or_else(|| task_meta.base_branch.clone()),
-            explicit_commit,
-        );
+        };
+        return (explicit_branch.or_else(implied), explicit_commit);
     }
-    if let Some(base) = planner_worktree.and_then(|worktree| git_base_at(&worktree.root).ok()) {
-        return (base.0, Some(base.1));
+    if let Some((branch, commit)) = planner_base {
+        return (branch, Some(commit));
     }
     if let Ok((branch, commit)) = git_base_at(workspace_root) {
         return (branch, Some(commit));
@@ -948,11 +949,10 @@ async fn run_queued_board_agent(
         Vec::new()
     } else {
         let worktree_path = prepared_worktree.worktree_path();
-        let source_workspace_root = prepared_worktree.source_workspace_root();
         match context_files_from_files_to_open(
             gcx.clone(),
             &worktree_path,
-            &source_workspace_root,
+            &prepared_worktree.meta.copied_folder(),
             &files_to_open,
         )
         .await
@@ -2328,6 +2328,33 @@ mod tests {
         assert!(service.get_worktree(&id).await.is_err());
         let branches = run_git(&source, &["branch", "--list", &branch]);
         assert!(branches.trim().is_empty());
+    }
+
+    #[test]
+    fn the_base_branch_is_that_of_the_planners_worktree_or_none() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("repo");
+        std::fs::create_dir_all(&source).unwrap();
+        init_repo(&source);
+        let head = run_git(&source, &["rev-parse", "HEAD"]).trim().to_string();
+        let mut planner = sample_worktree_meta(temp.path());
+        planner.root = temp.path().join("planner");
+        let root = planner.root.to_str().unwrap();
+        run_git(&source, &["worktree", "add", "-b", "feature", root]);
+        let task = sample_task_meta(Some("main"));
+        let base = |branch: Option<&str>, commit: Option<&str>| {
+            let [branch, commit] = [branch, commit].map(|it| it.map(str::to_string));
+            resolve_spawn_base(branch, commit, Some(&planner), &source, &task)
+        };
+        let expected = |branch: Option<&str>| (branch.map(str::to_string), Some(head.clone()));
+        for commit in [None, Some(head.as_str())] {
+            assert_eq!(base(None, commit), expected(Some("feature")));
+        }
+        run_git(&planner.root, &["checkout", "--detach"]);
+        for commit in [None, Some(head.as_str())] {
+            assert_eq!(base(None, commit), expected(None));
+        }
+        assert_eq!(base(Some("main"), Some(&head)), expected(Some("main")));
     }
 
     #[tokio::test]

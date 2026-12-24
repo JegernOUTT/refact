@@ -511,34 +511,26 @@ async fn remap_context_file_for_execution_scope_impl(
         return Ok(Some((context_file, vec![])));
     }
 
-    for source_root in [
-        execution_scope.source_workspace_root().to_path_buf(),
-        execution_scope.repo_root().to_path_buf(),
-    ] {
-        if normalized_path.starts_with(&source_root) {
-            if let Ok(relative) = normalized_path.strip_prefix(&source_root) {
-                let worktree_path = execution_scope.effective_root().join(relative);
-                if worktree_path.is_file() {
-                    let worktree_path = dunce::simplified(&canonical_path(
-                        worktree_path.to_string_lossy().to_string(),
-                    ))
-                    .to_path_buf();
-                    if for_model_context {
-                        check_file_privacy_for_model_context(gcx.clone(), &worktree_path).await?;
-                    } else {
-                        check_file_privacy_for_send(gcx.clone(), &worktree_path).await?;
-                    }
-                    let notice = format!(
-                        "⚠️ Indexed result was mapped from source checkout to active worktree: {} -> {}",
-                        normalized_path.display(),
-                        worktree_path.display()
-                    );
-                    context_file.file_name = path_to_string(&worktree_path);
-                    return Ok(Some((context_file, vec![notice])));
-                }
-            }
+    if let Some(worktree_path) = execution_scope.in_worktree(&normalized_path) {
+        let is_shown = worktree_path.starts_with(execution_scope.effective_root());
+        if !is_shown || !worktree_path.is_file() {
             return Ok(None);
         }
+        let worktree_path =
+            dunce::simplified(&canonical_path(worktree_path.to_string_lossy().to_string()))
+                .to_path_buf();
+        if for_model_context {
+            check_file_privacy_for_model_context(gcx.clone(), &worktree_path).await?;
+        } else {
+            check_file_privacy_for_send(gcx.clone(), &worktree_path).await?;
+        }
+        let notice = format!(
+            "⚠️ Indexed result was mapped from source checkout to active worktree: {} -> {}",
+            normalized_path.display(),
+            worktree_path.display()
+        );
+        context_file.file_name = path_to_string(&worktree_path);
+        return Ok(Some((context_file, vec![notice])));
     }
 
     if for_model_context {

@@ -247,12 +247,12 @@ fn linked_roots(cache: &Path, allowed: &[PathBuf]) -> Vec<PathBuf> {
         .filter_map(|mapping| {
             let source = clean_path(&mapping.source_root);
             let root = clean_path(&mapping.root);
+            let is_own = root.starts_with(&cache_root) && root != cache_root;
             (allowed
                 .iter()
                 .any(|allowed| source.starts_with(allowed) || allowed.starts_with(&source))
-                && root.starts_with(&cache_root)
-                && root != cache_root
-                && git_read::linked_checkout_matches(&root, &source))
+                && (is_own || mapping.adopted)
+                && git_read::linked_checkout(&root, &source).is_some())
             .then_some(root)
         })
         .collect()

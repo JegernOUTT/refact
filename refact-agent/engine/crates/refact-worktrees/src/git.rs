@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -167,9 +168,12 @@ pub fn create_worktree(
 ) -> Result<WorktreeCreateResult, String> {
     let repo = discover_repo(source_root)?;
     let repo_root = repo_root(&repo)?;
-    let base_branch = base_branch_ref
-        .map(|s| s.to_string())
-        .or_else(|| current_branch(&repo));
+    // The branch of the source checkout says nothing about a commit that somebody names.
+    let base_branch = match (base_branch_ref, base_commit_ref) {
+        (Some(branch), _) => Some(branch.to_string()),
+        (None, Some(_)) => None,
+        (None, None) => current_branch(&repo),
+    };
     if let Some(branch) = base_branch_ref {
         commit_for_branch(&repo, branch)?;
     }
@@ -738,8 +742,26 @@ pub(crate) fn list_git_worktrees_checked(
     Ok(entries)
 }
 
-pub fn prune_worktrees(source_root: &Path) -> Result<(), String> {
-    run_git(source_root, &["worktree", "prune"]).map(|_| ())
+/// Makes Git forget Refact's worktrees whose folders are gone: those below `dir`, and what a crash
+/// left of a merge or its check. `git worktree prune` would also forget those of other programs,
+/// which may bring their folders back.
+pub fn prune_own_worktrees(source_root: &Path, dir: &Path) -> Result<(), String> {
+    let failed = |e: git2::Error| format!("Failed to prune worktrees: {e}");
+    let is_scratch = |part: &OsStr| {
+        let part = part.to_string_lossy();
+        part.starts_with("refact-merge-") || part.starts_with("refact-integrated-")
+    };
+    let is_own = |path: &Path| path.starts_with(dir) || path.iter().any(is_scratch);
+    let repo = discover_repo(source_root)?;
+    for name in repo.worktrees().map_err(failed)?.iter().flatten() {
+        let Ok(worktree) = repo.find_worktree(name) else {
+            continue;
+        };
+        if is_own(worktree.path()) && worktree.is_prunable(None).map_err(failed)? {
+            worktree.prune(None).map_err(failed)?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug)]

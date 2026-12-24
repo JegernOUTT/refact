@@ -187,7 +187,8 @@ impl Tool for ToolMcpCall {
             Some(tool) => tool,
             None => {
                 return Err(format!(
-                    "MCP tool '{}' not found. Use mcp_tool_search to discover available tools.{}",
+                    "MCP tool '{}' not found. Use mcp_tool_search to discover available tools. \
+                     Tools lent by an editor (`mcp_ide_…`) are called by their own name.{}",
                     tool_name,
                     super::tool_mcp_search::unavailable_mcp_status_summary(&ccx).await,
                 ))

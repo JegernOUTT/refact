@@ -1,10 +1,16 @@
 use std::collections::{HashMap, VecDeque};
 
 use refact_chat_api::versioned_settings::SettingsRevision;
-use refact_chat_api::{ChatEvent, SendEvent, SubmissionProjection, SubmissionState};
-use refact_chat_history::trajectory_snapshot::{SendReceiptDisposition, SnapshotSendReceipt};
+use refact_chat_api::{
+    ChatEvent, PromptOutcome, PromptOutcomeKind, SendEvent, SubmissionProjection, SubmissionState,
+};
+use refact_chat_history::trajectory_snapshot::{
+    SendReceiptDisposition, SnapshotPrompt, SnapshotSendReceipt,
+};
 
+use super::generation::keep_review_ticket;
 use super::types::ChatSession;
+use crate::call_validation::ChatMessage;
 
 const SUBMISSION_CAPACITY: usize = 64;
 const SEND_DIGEST_CAPACITY: usize = 256;
@@ -15,11 +21,36 @@ pub(crate) struct SendLedger {
     seq: u64,
     submissions: VecDeque<SubmissionProjection>,
     receipts: HashMap<String, SnapshotSendReceipt>,
+    /// Prompts that an earlier engine left open and whose message is not in the chat. They have no
+    /// receipt, so their ids can be used again.
+    lost: HashMap<String, SnapshotPrompt>,
     digest_order: VecDeque<String>,
 }
 
 impl SendLedger {
     fn record(&mut self, event: &SendEvent) {
+        match event {
+            SendEvent::SubmissionWaiting {
+                request_id,
+                waiting,
+            } => {
+                if let Some(row) = self.open_mut(request_id) {
+                    row.waiting = *waiting;
+                }
+                return;
+            }
+            SendEvent::SubmissionFinished {
+                request_id,
+                outcome,
+            } => {
+                if let Some(row) = self.open_mut(request_id) {
+                    row.waiting = None;
+                    row.outcome = Some(outcome.clone());
+                }
+                return;
+            }
+            _ => {}
+        }
         let (request_id, state, message_id, reason) = match event {
             SendEvent::SubmissionAccepted {
                 request_id, ..
@@ -72,19 +103,20 @@ impl SendLedger {
             }
             existing.reason = reason.cloned();
         } else {
+            // A prompt whose client still waits for its outcome is never forgotten.
             if self.submissions.len() >= SUBMISSION_CAPACITY {
-                let evict = self
-                    .submissions
-                    .iter()
-                    .position(|s| s.state.is_terminal() || s.state == SubmissionState::Dispatched)
-                    .unwrap_or(0);
-                self.submissions.remove(evict);
+                if let Some(ended) = self.submissions.iter().position(|s| s.outcome.is_some()) {
+                    self.submissions.remove(ended);
+                }
             }
             self.submissions.push_back(SubmissionProjection {
                 request_id: request_id.clone(),
                 state,
                 message_id: message_id.cloned(),
                 reason: reason.cloned(),
+                waiting: None,
+                outcome: None,
+                joined_to: None,
             });
         }
         if let Some(receipt) = self.receipts.get_mut(request_id) {
@@ -107,9 +139,121 @@ impl SendLedger {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn submission(&self, request_id: &str) -> Option<&SubmissionProjection> {
         self.submissions.iter().find(|s| s.request_id == request_id)
+    }
+
+    /// The prompt's row, while it has no outcome.
+    pub(crate) fn open(&self, request_id: &str) -> Option<&SubmissionProjection> {
+        self.submission(request_id)
+            .filter(|row| row.outcome.is_none())
+    }
+
+    fn open_mut(&mut self, request_id: &str) -> Option<&mut SubmissionProjection> {
+        self.submissions
+            .iter_mut()
+            .find(|row| row.request_id == request_id && row.outcome.is_none())
+    }
+
+    pub(crate) fn is_open(&self, request_id: &str) -> bool {
+        self.open(request_id).is_some()
+    }
+
+    pub(crate) fn open_ids(&self) -> Vec<String> {
+        self.submissions
+            .iter()
+            .filter(|row| row.outcome.is_none())
+            .map(|row| row.request_id.clone())
+            .collect()
+    }
+
+    /// The later prompt took over the turn of the earlier one.
+    pub(crate) fn join(&mut self, earlier: &str, later: &str) {
+        if let Some(row) = self.open_mut(earlier) {
+            row.joined_to = Some(later.to_owned());
+        }
+    }
+
+    /// The prompt's message is in the chat, though no turn is about it yet.
+    pub(crate) fn note_appended(&mut self, request_id: &str, message_id: &str) {
+        if let Some(receipt) = self.receipts.get_mut(request_id) {
+            receipt.message_id = Some(message_id.to_owned());
+        }
+    }
+
+    /// Whether a model may have seen the prompt.
+    pub(crate) fn was_appended(&self, request_id: &str) -> bool {
+        let receipt = self.receipts.get(request_id);
+        receipt.is_none_or(|receipt| receipt.message_id.is_some())
+    }
+
+    pub(crate) fn saved_prompts(&self) -> Vec<SnapshotPrompt> {
+        self.submissions
+            .iter()
+            .filter_map(|row| {
+                let Some(receipt) = self.receipts.get(&row.request_id) else {
+                    return self.lost.get(&row.request_id).cloned();
+                };
+                Some(SnapshotPrompt {
+                    request_id: row.request_id.clone(),
+                    input_digest: receipt.input_digest.clone(),
+                    accepted_revision: receipt.accepted_revision,
+                    client_message_id: receipt.client_message_id.clone(),
+                    message_id: receipt.message_id.clone(),
+                    outcome: row.outcome.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// Takes over the prompts of the engine that had this chat before. What became of one that it
+    /// left open, nobody can tell. Such a prompt's id is admitted again only if its message is not
+    /// in the chat: then nothing is left of it, and whoever sends it once more decides that.
+    pub(crate) fn restore_prompts(&mut self, saved: Vec<SnapshotPrompt>, chat: &[ChatMessage]) {
+        for prompt in saved {
+            if self.receipts.contains_key(&prompt.request_id)
+                || self.submission(&prompt.request_id).is_some()
+            {
+                continue;
+            }
+            let outcome = prompt
+                .outcome
+                .clone()
+                .unwrap_or_else(super::prompt_run::left_open);
+            let left_open = outcome.code.as_deref() == Some(super::prompt_run::WORKER_STOPPED);
+            let in_chat = |id: &String| chat.iter().any(|message| message.message_id == *id);
+            let lost = left_open && !prompt.message_id.as_ref().is_some_and(in_chat);
+            let disposition = match outcome.kind {
+                PromptOutcomeKind::Unknown => SendReceiptDisposition::OutcomeUnknown,
+                _ => SendReceiptDisposition::Completed,
+            };
+            self.submissions.push_back(SubmissionProjection {
+                request_id: prompt.request_id.clone(),
+                state: SubmissionState::Saved,
+                message_id: prompt.message_id.clone(),
+                reason: None,
+                waiting: None,
+                outcome: Some(outcome),
+                joined_to: None,
+            });
+            if lost {
+                self.lost.insert(prompt.request_id.clone(), prompt);
+                continue;
+            }
+            self.digest_order.push_back(prompt.request_id.clone());
+            self.receipts.insert(
+                prompt.request_id.clone(),
+                SnapshotSendReceipt {
+                    request_id: prompt.request_id,
+                    input_digest: prompt.input_digest,
+                    accepted_revision: prompt.accepted_revision,
+                    client_message_id: prompt.client_message_id,
+                    message_id: prompt.message_id,
+                    turn_id: None,
+                    disposition,
+                },
+            );
+        }
     }
 
     pub(crate) fn submissions(&self) -> Vec<SubmissionProjection> {
@@ -170,6 +314,10 @@ impl SendLedger {
         if self.receipts.contains_key(request_id) {
             return;
         }
+        // A prompt that is admitted again gets a new outcome.
+        self.lost.remove(request_id);
+        self.submissions
+            .retain(|row| row.request_id != request_id || row.outcome.is_none());
         self.digest_order.push_back(request_id.to_owned());
         self.receipts.insert(
             request_id.into(),
@@ -178,6 +326,7 @@ impl SendLedger {
                 input_digest: hex::encode(digest),
                 accepted_revision: revision,
                 client_message_id,
+                message_id: None,
                 turn_id: None,
                 disposition: SendReceiptDisposition::Accepted,
             },
@@ -212,8 +361,37 @@ impl SendLedger {
 }
 
 impl ChatSession {
-    /// Assigns the event order under the chat lock; delivery never awaits a consumer.
+    /// Assigns the event order under the chat lock; delivery never awaits a consumer. A Send that
+    /// is refused or withdrawn gets its outcome right after.
     pub(crate) fn publish_send_event(&mut self, event: SendEvent) {
+        let ended = match &event {
+            SendEvent::SubmissionRejected {
+                request_id,
+                reason,
+                ..
+            } => Some((
+                request_id.clone(),
+                PromptOutcome::with_code(
+                    PromptOutcomeKind::NotStarted,
+                    super::prompt_run::NOT_SENT,
+                )
+                .explained(reason.clone()),
+            )),
+            SendEvent::SubmissionCancelled {
+                request_id, ..
+            } => Some((
+                request_id.clone(),
+                super::prompt_run::cancelled(super::prompt_run::STOPPED),
+            )),
+            _ => None,
+        };
+        self.record_and_emit(event);
+        if let Some((request_id, outcome)) = ended {
+            self.finish_refused_prompt(&request_id, outcome);
+        }
+    }
+
+    fn record_and_emit(&mut self, event: SendEvent) {
         let (incarnation, send_seq, dirty) = {
             let state = self.settings.get_mut().unwrap();
             let dirty = event
@@ -227,13 +405,20 @@ impl ChatSession {
                 dirty,
             )
         };
-        if dirty
-            && !matches!(
-                event,
-                SendEvent::SubmissionAccepted { .. } | SendEvent::SubmissionPreparing { .. }
-            )
-        {
-            self.increment_version();
+        if dirty {
+            match event {
+                SendEvent::SubmissionRejected {
+                    ..
+                }
+                | SendEvent::SubmissionCancelled {
+                    ..
+                } => keep_review_ticket(self, Self::increment_version),
+                // Saved with the chat, but not part of the work a goal verifier judges.
+                SendEvent::SubmissionFinished {
+                    ..
+                } if !self.closed => keep_review_ticket(self, Self::mark_trajectory_dirty),
+                _ => {}
+            }
         }
         self.emit(ChatEvent::SendEvent {
             topic: event.topic(),
@@ -241,6 +426,11 @@ impl ChatSession {
             send_seq,
             event,
         });
+    }
+
+    pub(crate) fn restore_prompts(&mut self, saved: Vec<SnapshotPrompt>) {
+        let sends = &mut self.settings.get_mut().unwrap().sends;
+        sends.restore_prompts(saved, &self.messages);
     }
 
     pub(crate) fn submission_projections(&self) -> Vec<SubmissionProjection> {
@@ -266,8 +456,19 @@ pub(crate) fn publish_skills_changed(
 }
 
 #[cfg(test)]
+#[path = "prompt_outcome_tests.rs"]
+mod prompt_outcome_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    fn finished(id: &str) -> SendEvent {
+        SendEvent::SubmissionFinished {
+            request_id: id.into(),
+            outcome: PromptOutcome::new(PromptOutcomeKind::Completed),
+        }
+    }
 
     fn accepted(id: &str) -> SendEvent {
         SendEvent::SubmissionAccepted {
@@ -321,14 +522,25 @@ mod tests {
         let revision = SettingsRevision::initial(
             refact_chat_api::versioned_settings::SettingsIncarnation::fresh(),
         );
+        ledger.record(&accepted("open"));
         for i in 0..SUBMISSION_CAPACITY + 5 {
             ledger.record(&accepted(&format!("r{i}")));
             let id = format!("r{i}");
             ledger.remember_digest(&id, [i as u8; 32], revision, None);
             ledger.finish(&id, SendReceiptDisposition::Completed);
+            ledger.record(&finished(&id));
         }
         assert_eq!(ledger.submissions().len(), SUBMISSION_CAPACITY);
         assert!(ledger.submission("r0").is_none());
+        assert_eq!(ledger.open_ids(), ["open"]);
+        for i in 0..2 * SUBMISSION_CAPACITY {
+            ledger.record(&accepted(&format!("waiting{i}")));
+        }
+        assert_eq!(
+            ledger.open_ids().len(),
+            2 * SUBMISSION_CAPACITY + 1,
+            "a prompt without an outcome is never forgotten"
+        );
         for i in SUBMISSION_CAPACITY + 5..SEND_DIGEST_CAPACITY + 10 {
             let id = format!("r{i}");
             ledger.remember_digest(&id, [0; 32], revision, None);
@@ -363,6 +575,91 @@ mod tests {
         }
         assert!(ledger.receipt(first_terminal).is_none());
         assert!(ledger.receipt(active).is_some());
+    }
+
+    /// Its message is in the chat before the prompt hooks run and before a turn is about it.
+    #[test]
+    fn the_id_of_a_prompt_left_open_is_free_until_its_message_is_in_the_chat() {
+        let mut session = ChatSession::new("saved-prompt".into());
+        let revision = session.settings_revision();
+        let sends = &mut session.settings.get_mut().unwrap().sends;
+        sends.remember_digest("r1", [1; 32], revision, None);
+        session.publish_send_event(accepted("r1"));
+        let reopened = |session: &mut ChatSession| {
+            let mut saved = session.settings.get_mut().unwrap().sends.saved_prompts();
+            // The second engine finds what the first one wrote without touching the prompt.
+            let [first, second] = [(); 2].map(|()| {
+                let mut ledger = SendLedger::default();
+                // A chat may be bound to its file more than once.
+                for _ in 0..2 {
+                    ledger.restore_prompts(saved.clone(), &session.messages);
+                }
+                saved = ledger.saved_prompts();
+                assert_eq!(ledger.submissions().len(), 1);
+                let kind = ledger.submissions()[0].outcome.as_ref().unwrap().kind;
+                (kind, ledger.receipt("r1").is_some())
+            });
+            assert_eq!(first, second);
+            first
+        };
+        assert_eq!(reopened(&mut session), (PromptOutcomeKind::Unknown, false));
+        session.claim_prompt("r1");
+        assert_eq!(reopened(&mut session), (PromptOutcomeKind::Unknown, false));
+        session.settings.get_mut().unwrap().sends.park("r1");
+        assert_eq!(reopened(&mut session), (PromptOutcomeKind::Unknown, false));
+        let mut closed = ChatSession::new("saved-prompt".into());
+        let sends = &mut closed.settings.get_mut().unwrap().sends;
+        sends.remember_digest("r1", [1; 32], revision, None);
+        closed.publish_send_event(accepted("r1"));
+        closed.finish_prompts_on_close();
+        assert_eq!(
+            reopened(&mut closed),
+            (PromptOutcomeKind::NotStarted, false)
+        );
+        session.append_admitted_input(crate::call_validation::ChatMessage::new(
+            "user".into(),
+            "hello".into(),
+        ));
+        assert_eq!(reopened(&mut session), (PromptOutcomeKind::Unknown, true));
+        session.publish_send_event(finished("r1"));
+        assert_eq!(reopened(&mut session), (PromptOutcomeKind::Completed, true));
+    }
+
+    #[test]
+    fn a_refused_or_withdrawn_send_gets_one_outcome_and_keeps_it() {
+        for (event, kind) in [
+            (
+                SendEvent::SubmissionRejected {
+                    request_id: "r1".into(),
+                    reason: "chat is sealed".into(),
+                    phase: "before_append".into(),
+                    retryable: true,
+                },
+                PromptOutcomeKind::NotStarted,
+            ),
+            (
+                SendEvent::SubmissionCancelled {
+                    request_id: "r1".into(),
+                    reason: "send_interrupted".into(),
+                },
+                PromptOutcomeKind::Cancelled,
+            ),
+        ] {
+            let mut session = ChatSession::new("refused-send".into());
+            session.publish_send_event(accepted("r1"));
+            let mut rx = session.subscribe();
+            session.publish_send_event(event);
+            session.finish_prompt("r1", PromptOutcome::new(PromptOutcomeKind::Completed));
+            let kinds: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+                .map(|raw| serde_json::from_str::<serde_json::Value>(&raw).unwrap())
+                .filter(|value| value["event"]["kind"] == "submission_finished")
+                .map(|value| value["event"]["outcome"]["kind"].clone())
+                .collect();
+            assert_eq!(kinds, [serde_json::to_value(kind).unwrap()]);
+            let row = &session.submission_projections()[0];
+            assert_eq!(row.outcome.as_ref().unwrap().kind, kind);
+            assert!(!session.settle_prompts());
+        }
     }
 
     #[test]

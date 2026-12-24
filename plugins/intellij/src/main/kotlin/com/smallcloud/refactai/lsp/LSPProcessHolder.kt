@@ -33,9 +33,11 @@ import com.smallcloud.refactai.getThisPlugin
 import com.smallcloud.refactai.io.InferenceGlobalContextChangedNotifier
 import com.smallcloud.refactai.notifications.emitError
 import com.smallcloud.refactai.notifications.emitWarning
+import java.io.IOException
 import java.net.URI
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
@@ -366,6 +368,9 @@ open class LSPProcessHolder(val project: Project) : Disposable {
         }
         return browserUrl(base, host, attachedProject?.daemon?.authToken)
     }
+
+    /** The daemon's id of this project, as in its `/p/{id}/` address, or null while not attached. */
+    open fun daemonProjectId(): String? = attachedProject?.projectId
 
     open fun embeddedBrowserUrlOrNull(): URI? {
         if (!backendReady()) return null
@@ -1267,6 +1272,36 @@ open class LSPProcessHolder(val project: Project) : Disposable {
             )
             registerSharedBinaryPathIfCanonical(resolved.path)
             return resolved.path
+        }
+
+        /**
+         * The `refact` that other programs may keep a reference to, or null when there is none.
+         * Prefers the shared install: the plugin's own folder is replaced on every plugin update.
+         */
+        @Synchronized
+        fun binaryPathForEditors(download: Boolean): Path? {
+            if (BIN_PATH?.let { Files.notExists(Path.of(it)) } == true) resetBinaryResolution()
+            val pluginDir = getThisPlugin()?.pluginPath
+            val options = RefactBinaryResolverOptions(
+                explicitPath = InferenceGlobalContext.refactBinaryPath,
+                bundledDir = pluginDir,
+                minVersion = Resources.version,
+                pinnedVersion = Resources.version,
+                cacheDir = BIN_CACHE_DIR,
+            )
+            val resolved = when {
+                BIN_PATH != null -> BIN_PATH
+                download -> binaryPathForDaemon(pluginDir)
+                else -> try {
+                    RefactBinaryResolver.resolveLocalOrNull(options)
+                } catch (e: IOException) {
+                    logger.warn("Cannot use the installed Refact: ${e.message}")
+                    null
+                }
+            } ?: return null
+            return preferSharedBinary(Path.of(resolved), pluginDir) {
+                RefactBinaryResolver.resolveCompatibleSharedOrNull(options)?.path?.let(Path::of)
+            }
         }
 
         /**

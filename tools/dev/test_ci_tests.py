@@ -679,10 +679,12 @@ class InventoryTests(unittest.TestCase):
         self.assertFalse(ci.test_output_valid('compilation finished'))
 
     def test_daemon_e2e_requires_exact_named_passes(self):
+        count = len(ci.DAEMON_E2E_TESTS)
         lines = ['test daemon_e2e::' + name + ' ... ok' for name in ci.DAEMON_E2E_TESTS]
-        summary = 'test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 321 filtered out; finished in 123.45s'
-        complete = '\n'.join(['running 11 tests', *lines, '', summary, ''])
-        self.assertEqual(len(set(ci.DAEMON_E2E_TESTS)), 11)
+        summary = (f'test result: ok. {count} passed; 0 failed; 0 ignored; 0 measured; 321 filtered out; '
+                   'finished in 123.45s')
+        complete = '\n'.join([f'running {count} tests', *lines, '', summary, ''])
+        self.assertEqual(len(set(ci.DAEMON_E2E_TESTS)), count)
         self.assertTrue(ci.daemon_e2e_output_valid(complete))
         for line in lines:
             for output in [complete.replace(line, ''), complete + line + '\n',
@@ -696,8 +698,9 @@ class InventoryTests(unittest.TestCase):
                        complete + 'test daemon_e2e::unexpected::extra ... ignored\n']:
             with self.subTest(output=output):
                 self.assertFalse(ci.daemon_e2e_output_valid(output))
-        for before, after in [('11 passed', '0 passed'), ('11 passed', '10 passed'),
-                              ('11 passed', '12 passed'), ('0 failed', '1 failed'),
+        passed = f'{count} passed'
+        for before, after in [(passed, '0 passed'), (passed, f'{count - 1} passed'),
+                              (passed, f'{count + 1} passed'), ('0 failed', '1 failed'),
                               ('0 ignored', '1 ignored')]:
             with self.subTest(after=after):
                 self.assertFalse(ci.daemon_e2e_output_valid(complete.replace(before, after)))

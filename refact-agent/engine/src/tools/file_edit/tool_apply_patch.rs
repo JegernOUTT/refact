@@ -1,7 +1,7 @@
 use crate::at_commands::at_commands::AtCommandsContext;
 use crate::call_validation::{ChatContent, ChatMessage, ContextEnum, DiffChunk};
 use crate::files_correction::{check_if_its_inside_a_workspace_or_config, get_unscoped_project_dirs};
-use crate::files_in_workspace::get_file_text_from_memory_or_disk;
+use crate::files_in_workspace::get_file_text_for_edit;
 use crate::global_context::GlobalContext;
 use crate::wiring::integrations::integr_abstract::IntegrationConfirmation;
 use crate::privacy::{check_file_privacy, FilePrivacyLevel};
@@ -36,6 +36,17 @@ pub struct ApplyPatchResult {
     pub warnings: Vec<String>,
 }
 
+impl ApplyPatchResult {
+    /// Whether the patch only changes or adds the text of a file, and neither moves nor deletes it.
+    pub(super) fn only_writes(&self, path: &Path) -> bool {
+        self.file_results.iter().all(|result| {
+            let source = result.chunks.first().filter(|_| result.action == "rename");
+            (result.path != path || matches!(result.action, "update" | "add"))
+                && source.is_none_or(|chunk| Path::new(&chunk.file_name) != path)
+        })
+    }
+}
+
 #[derive(Debug)]
 pub struct SingleFileResult {
     pub path: PathBuf,
@@ -43,6 +54,17 @@ pub struct SingleFileResult {
     pub before: String,
     pub after: String,
     pub chunks: Vec<DiffChunk>,
+}
+
+impl SingleFileResult {
+    /// The file holds this text now, which the editor may have changed.
+    pub(super) fn take_text(&mut self, text: &str) -> Result<(), String> {
+        if text != self.after {
+            self.after = text.to_string();
+            self.chunks = convert_edit_to_diffchunks(self.path.clone(), &self.before, &self.after)?;
+        }
+        Ok(())
+    }
 }
 
 fn parse_patch_arg(args: &HashMap<String, Value>) -> Result<ParsedPatch, String> {
@@ -186,9 +208,9 @@ pub async fn tool_apply_patch_exec(
     execution_scope: Option<&ExecutionScope>,
     scope_guard_context: Option<&Arc<AMutex<AtCommandsContext>>>,
 ) -> Result<ApplyPatchResult, String> {
-    let plan = plan_patch(gcx.clone(), args, execution_scope, scope_guard_context).await?;
+    let mut plan = plan_patch(gcx.clone(), args, execution_scope, scope_guard_context).await?;
     if !dry {
-        super::patch_transaction::apply(gcx, &plan).await?;
+        super::patch_transaction::apply(gcx, &mut plan).await?;
     }
     Ok(plan)
 }
@@ -286,7 +308,7 @@ async fn plan_patch(
                         if !full_path.exists() {
                             return Err(format!("File not found: {:?}", full_path));
                         }
-                        get_file_text_from_memory_or_disk(gcx.clone(), &full_path).await?
+                        get_file_text_for_edit(gcx.clone(), &full_path).await?
                     }
                 };
 
@@ -338,7 +360,7 @@ async fn plan_patch(
                         if !full_path.exists() {
                             return Err(format!("File not found: {:?}", full_path));
                         }
-                        get_file_text_from_memory_or_disk(gcx.clone(), &full_path).await?
+                        get_file_text_for_edit(gcx.clone(), &full_path).await?
                     }
                 };
 
@@ -453,7 +475,14 @@ impl Tool for ToolApplyPatch {
                 Some(&ccx),
             ))
             .await;
-        let result = result?;
+        let result = match result {
+            Ok(result) => result,
+            // A patch that stops halfway leaves files behind that the notices are about.
+            Err(error) => {
+                let texts = std::iter::once(error).chain(write_notices);
+                return Err(texts.collect::<Vec<_>>().join("\n"));
+            }
+        };
 
         let related_section = {
             let idx_arc = { gcx.knowledge_index.clone() };
@@ -718,9 +747,9 @@ mod tests {
             std::fs::write(dir.path().join(file), "before\n").unwrap();
         }
         let args = HashMap::from([("patch".into(), json!("*** Begin Patch\n*** Update File: a\n@@\n-before\n+after\n*** Update File: b\n@@\n-before\n+after\n*** End Patch"))]);
-        let plan = plan_patch(gcx.clone(), &args, None, None).await.unwrap();
+        let mut plan = plan_patch(gcx.clone(), &args, None, None).await.unwrap();
         std::fs::write(dir.path().join("b"), "external\n").unwrap();
-        assert!(super::super::patch_transaction::apply(gcx, &plan)
+        assert!(super::super::patch_transaction::apply(gcx, &mut plan)
             .await
             .is_err());
         assert_eq!(
@@ -733,6 +762,82 @@ mod tests {
         );
     }
 
+    /// Others go on working while the patch writes its first file.
+    #[tokio::test]
+    async fn file_saved_during_a_patch_is_neither_overwritten_nor_deleted_nor_moved() {
+        use crate::file_activity::{DurableRenameBarrier, BEFORE_DURABLE_RENAME};
+        let change = "@@\n-before\n+after\n";
+        for operation in [
+            format!("*** Update File: b\n{change}"),
+            "*** Delete File: b\n".to_string(),
+            format!("*** Update File: b\n*** Move to: c\n{change}"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let gcx = crate::global_context::tests::make_test_gcx().await;
+            *gcx.documents_state.workspace_folders.lock().unwrap() = vec![dir.path().into()];
+            let [a, b, c] = ["a", "b", "c"].map(|name| dir.path().join(name));
+            for file in [&a, &b] {
+                std::fs::write(file, "before\n").unwrap();
+            }
+            let patch =
+                format!("*** Begin Patch\n*** Update File: a\n{change}{operation}*** End Patch");
+            let args = HashMap::from([("patch".into(), json!(patch))]);
+            let mut plan = plan_patch(gcx.clone(), &args, None, None).await.unwrap();
+            let [staged, release] = [(); 2].map(|()| Arc::new(tokio::sync::Notify::new()));
+            let barrier = DurableRenameBarrier {
+                target: plan.file_results[0].path.clone(),
+                staged: staged.clone(),
+                release: release.clone(),
+                fail: false,
+            };
+            let apply = super::super::patch_transaction::apply(gcx, &mut plan);
+            let somebody_saves = async {
+                staged.notified().await;
+                std::fs::write(&b, "saved\n").unwrap();
+                release.notify_one();
+            };
+            let apply = BEFORE_DURABLE_RENAME.scope(barrier, apply);
+            let (result, ()) = tokio::join!(apply, somebody_saves);
+
+            let error = result.unwrap_err();
+            assert!(
+                error.contains("was modified since last read"),
+                "{operation}{error}"
+            );
+            assert!(error.contains("after 1 of 2 operations"), "{error}");
+            assert_eq!(std::fs::read_to_string(&a).unwrap(), "after\n");
+            assert_eq!(std::fs::read_to_string(&b).unwrap(), "saved\n");
+            assert!(!c.exists());
+        }
+    }
+
+    /// A move writes the new file first, and somebody may save the old one meanwhile.
+    #[tokio::test]
+    async fn file_saved_while_it_is_moved_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![dir.path().into()];
+        let [old, new] = ["old", "new"].map(|name| dir.path().join(name));
+        std::fs::write(&old, "before\n").unwrap();
+        let args = HashMap::from([("patch".into(), json!("*** Begin Patch\n*** Update File: old\n*** Move to: new\n@@\n-before\n+after\n*** End Patch"))]);
+        let mut plan = plan_patch(gcx.clone(), &args, None, None).await.unwrap();
+        let destination = plan.file_results[0].path.display().to_string();
+        let apply = super::super::patch_transaction::apply(gcx, &mut plan);
+        tokio::pin!(apply);
+        while !new.exists() {
+            assert!(futures::poll!(apply.as_mut()).is_pending());
+            tokio::task::yield_now().await;
+        }
+        std::fs::write(&old, "saved\n").unwrap();
+
+        let error = apply.await.unwrap_err();
+        assert!(error.contains("was modified since last read"), "{error}");
+        let changed = error.split("Changed: [").nth(1).unwrap();
+        let (changed, _) = changed.split_once(']').unwrap();
+        assert!(changed.contains(&destination), "{error}");
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "saved\n");
+    }
+
     #[tokio::test]
     #[serial_test::serial(durable_fault)]
     async fn a_multi_file_patch_failing_midway_reports_exactly_which_files_changed() {
@@ -743,13 +848,13 @@ mod tests {
             std::fs::write(dir.path().join(file), "before\n").unwrap();
         }
         let args = HashMap::from([("patch".into(), json!("*** Begin Patch\n*** Update File: a\n@@\n-before\n+after\n*** Update File: b\n@@\n-before\n+after\n*** End Patch"))]);
-        let plan = plan_patch(gcx.clone(), &args, None, None).await.unwrap();
+        let mut plan = plan_patch(gcx.clone(), &args, None, None).await.unwrap();
         let armed = crate::file_activity::durable_fault::arm_for(
             crate::file_activity::durable_fault::AFTER_TEMP_WRITE,
             plan.file_results[1].path.to_string_lossy().to_string(),
         );
 
-        let error = super::super::patch_transaction::apply(gcx, &plan)
+        let error = super::super::patch_transaction::apply(gcx, &mut plan)
             .await
             .unwrap_err();
         drop(armed);
@@ -792,13 +897,13 @@ mod tests {
             "patch".into(),
             json!("*** Begin Patch\n*** Update File: file\n@@\n-before\n+after\n*** End Patch"),
         )]);
-        let plan = plan_patch(gcx.clone(), &args, None, None).await.unwrap();
+        let mut plan = plan_patch(gcx.clone(), &args, None, None).await.unwrap();
         let armed = crate::file_activity::durable_fault::arm_for(
             crate::file_activity::durable_fault::AFTER_RENAME,
             plan.file_results[0].path.to_string_lossy().to_string(),
         );
         let planned_path = plan.file_results[0].path.clone();
-        let error = super::super::patch_transaction::apply(gcx, &plan)
+        let error = super::super::patch_transaction::apply(gcx, &mut plan)
             .await
             .unwrap_err();
         drop(armed);

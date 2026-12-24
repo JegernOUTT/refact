@@ -538,9 +538,12 @@ async fn prepare_cleanup_target(
                 continue;
             };
             let service = crate::worktrees::service::fenced_service(service, scopes.clone());
-            let Ok(view) = service.get_worktree(worktree_name).await else {
+            // Nothing is deleted by its path because the registry cannot be read.
+            let known = service.load_registry().await?.records;
+            if !known.iter().any(|record| record.meta.id == worktree_name) {
                 continue;
-            };
+            }
+            let view = service.get_worktree(worktree_name).await?;
             if view.meta.kind != "task_agent"
                 || view.meta.task_id.as_deref() != Some(task_id)
                 || view.meta.card_id.as_deref() != Some(card_id)
@@ -1850,18 +1853,25 @@ pub(crate) mod tests {
         .unwrap();
         let mock = Arc::new(MockChatFacade::new(Some(SessionState::ExecutingTools)));
         let ccx = planner_ccx(gcx.clone(), mock, "planner").await;
+        let args = args(&[
+            ("card_id", json!("T-39")),
+            ("reason", json!("superseded")),
+            ("retain_worktree", json!(false)),
+        ]);
+
+        let registry = std::fs::read(service.registry_path()).unwrap();
+        std::fs::write(service.registry_path(), "{").unwrap();
+        let refused = ToolCancelAgent::new()
+            .tool_execute(ccx.clone(), &"call".to_string(), &args)
+            .await
+            .unwrap_err();
+        assert!(refused.contains("worktree registry"), "{refused}");
+        assert!(worktree.exists());
+        std::fs::write(service.registry_path(), registry).unwrap();
 
         let output = output_text(
             ToolCancelAgent::new()
-                .tool_execute(
-                    ccx,
-                    &"call".to_string(),
-                    &args(&[
-                        ("card_id", json!("T-39")),
-                        ("reason", json!("superseded")),
-                        ("retain_worktree", json!(false)),
-                    ]),
-                )
+                .tool_execute(ccx, &"call".to_string(), &args)
                 .await
                 .unwrap(),
         );

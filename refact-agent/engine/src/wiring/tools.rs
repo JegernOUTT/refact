@@ -394,6 +394,7 @@ pub mod core_test_tools {
         let knowledge_tools: Vec<Box<dyn Tool + Send>> = vec![
             Box::new(crate::tools::tool_activate_skill::ToolActivateSkill {
                 config_path: config_path.clone(),
+                only_lent: false,
             }),
             moved("knowledge"),
             moved("create_knowledge"),

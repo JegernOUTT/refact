@@ -197,6 +197,89 @@ pub enum PersistenceState {
     Error,
 }
 
+/// What a suspended prompt waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptWait {
+    ToolApproval,
+    Question,
+    Ide,
+    Timer,
+    Agents,
+    Readiness,
+    PlannerPause,
+    Browser,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptOutcomeKind {
+    /// The model finished its reply.
+    Completed,
+    MaxTokens,
+    /// The model or its provider refused to answer.
+    Refused,
+    /// The user rejected a tool call.
+    Declined,
+    Cancelled,
+    Failed,
+    /// Nothing reached the model.
+    NotStarted,
+    /// The engine cannot tell what became of the prompt.
+    Unknown,
+}
+
+/// Work that goes on after the prompt itself has ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptContinuation {
+    Goal,
+}
+
+/// How an accepted prompt ended. Every accepted prompt gets exactly one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptOutcome {
+    pub kind: PromptOutcomeKind,
+    /// Stable reason code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// Explanation for people.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// The provider's own value for the last reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation: Option<PromptContinuation>,
+}
+
+impl PromptOutcome {
+    pub fn new(kind: PromptOutcomeKind) -> Self {
+        Self {
+            kind,
+            code: None,
+            message: None,
+            finish_reason: None,
+            last_message_id: None,
+            continuation: None,
+        }
+    }
+
+    pub fn with_code(kind: PromptOutcomeKind, code: impl Into<String>) -> Self {
+        Self {
+            code: Some(code.into()),
+            ..Self::new(kind)
+        }
+    }
+
+    pub fn explained(mut self, message: impl Into<String>) -> Self {
+        self.message = Some(message.into()).filter(|message: &String| !message.trim().is_empty());
+        self
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SendEvent {
@@ -249,6 +332,16 @@ pub enum SendEvent {
         request_id: String,
         reason: String,
     },
+    /// The prompt's turn is suspended, or goes on again when `waiting` is null.
+    SubmissionWaiting {
+        request_id: String,
+        waiting: Option<PromptWait>,
+    },
+    /// The prompt is over: nothing that belongs to it follows.
+    SubmissionFinished {
+        request_id: String,
+        outcome: PromptOutcome,
+    },
     Stop {
         request_id: String,
         disposition: StopDisposition,
@@ -298,6 +391,12 @@ impl SendEvent {
             }
             | Self::SubmissionCancelled {
                 request_id, ..
+            }
+            | Self::SubmissionWaiting {
+                request_id, ..
+            }
+            | Self::SubmissionFinished {
+                request_id, ..
             } => Some(request_id),
             Self::SettingsApplied {
                 ..
@@ -338,6 +437,14 @@ pub struct SubmissionProjection {
     pub message_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<PromptWait>,
+    /// Set once, when the prompt is over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<PromptOutcome>,
+    /// The later prompt that took over this prompt's turn; both end together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joined_to: Option<String>,
 }
 
 #[cfg(test)]
@@ -407,6 +514,38 @@ mod tests {
         let roundtrip: SendEvent =
             serde_json::from_value(serde_json::to_value(&applied).unwrap()).unwrap();
         assert_eq!(roundtrip, applied);
+        let waiting = |waiting| {
+            serde_json::to_value(SendEvent::SubmissionWaiting {
+                request_id: "r".into(),
+                waiting,
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            waiting(Some(PromptWait::ToolApproval)),
+            json!({"kind": "submission_waiting", "request_id": "r", "waiting": "tool_approval"})
+        );
+        assert_eq!(
+            waiting(None),
+            json!({"kind": "submission_waiting", "request_id": "r", "waiting": null})
+        );
+        let finished = SendEvent::SubmissionFinished {
+            request_id: "r".into(),
+            outcome: PromptOutcome {
+                finish_reason: Some("stop".into()),
+                last_message_id: Some("m9".into()),
+                continuation: Some(PromptContinuation::Goal),
+                ..PromptOutcome::new(PromptOutcomeKind::Completed)
+            },
+        };
+        assert_eq!(finished.topic(), SendEventTopic::Submission);
+        assert_eq!(finished.request_id(), Some("r"));
+        assert_eq!(
+            serde_json::to_value(&finished).unwrap(),
+            json!({"kind": "submission_finished", "request_id": "r", "outcome": {
+                "kind": "completed", "finish_reason": "stop", "last_message_id": "m9",
+                "continuation": "goal"}})
+        );
         let stop = SendEvent::Stop {
             request_id: "s".into(),
             disposition: StopDisposition::Signalled,

@@ -13,6 +13,7 @@ pub enum RefactCliCommand {
     Run(crate::daemon::run_cmd::RunOptions),
     Control(crate::daemon::cli::CliOptions),
     SelfUpdate(refact_lsp::self_update::SelfUpdateOptions),
+    Acp(crate::acp::AcpCommand),
     Help(&'static str),
 }
 
@@ -33,6 +34,7 @@ pub enum DispatchResult {
     Run(crate::daemon::run_cmd::RunOptions),
     Control(crate::daemon::cli::CliOptions),
     SelfUpdate(refact_lsp::self_update::SelfUpdateOptions),
+    Acp(crate::acp::AcpCommand),
     Exit(i32),
 }
 
@@ -78,6 +80,7 @@ where
         "worker" => parse_worker(args),
         "daemon" => parse_daemon(&args),
         "run" => parse_run(&args),
+        "acp" => parse_acp(&args),
         "self-update" => parse_self_update(&args),
         "--background" | "--status" | "--set-host" => parse_control(&args),
         flag if flag.starts_with("--set-host=") => {
@@ -112,6 +115,7 @@ pub fn dispatch(command: RefactCliCommand) -> DispatchResult {
         RefactCliCommand::Run(options) => DispatchResult::Run(options),
         RefactCliCommand::Control(options) => DispatchResult::Control(options),
         RefactCliCommand::SelfUpdate(options) => DispatchResult::SelfUpdate(options),
+        RefactCliCommand::Acp(command) => DispatchResult::Acp(command),
         RefactCliCommand::Help(text) => {
             println!("{}", text);
             DispatchResult::Exit(0)
@@ -120,7 +124,7 @@ pub fn dispatch(command: RefactCliCommand) -> DispatchResult {
 }
 
 pub fn help_text() -> &'static str {
-    "refact <SUBCOMMAND> [OPTIONS]\n\nUSAGE:\n    refact                       Serve the current folder until stopped\n    refact --background          Start a daemon-managed engine for the current folder\n    refact --status [--json]     Report daemon and worker status\n    refact --set-host=<IP>       Change the daemon HTTPS bind and restart active workers\n    refact <SUBCOMMAND> [OPTIONS]\n\nSUBCOMMANDS:\n    worker [engine flags...]    Run the refact worker engine\n    daemon [--foreground] [--port <N>]\n                                Run the refact daemon\n    run [OPTIONS] <prompt>      Run one headless chat turn through the daemon\n    ps                          List daemon workers\n    projects                    Manage daemon project registry\n    https <COMMAND>             Manage HTTPS, LAN access and paired devices\n    users <COMMAND>             List, reset passwords or remove local accounts\n    multi-user <on|off|status>  Manage local multi-user mode\n    cron                        Manage scheduler jobs\n    restart                     Restart a project worker or daemon\n    stop                        Stop a project worker or daemon\n    uninstall [--apply]         Preview or remove a Linux standalone installation\n    logs                        Print daemon or worker logs\n    events                      Print daemon events\n    status                      Print daemon health\n    doctor                      Diagnose daemon setup\n    version                     Print version and build information\n    runtime <COMMAND>           Observe/select/resolve/stage runtime (never activate)\n    update engine <version|local-build-path>\n                                Preview, approve, and install a worker build\n    update <daemon|engine|all> <version|local-build-path> --check\n                                Preview an exact release or local build\n    self-update [OPTIONS]       Update this refact binary from GitHub Releases\n\nRUN OPTIONS:\n    --project <path>            Project root (default: cwd)\n    --read-only                 Use the read-only workspace policy\n    --model <model>             Model id\n    --approve deny|ask|auto     Tool approval policy (default: deny)\n    --json                      Emit final JSON instead of streaming text\n    --timeout-secs <N>          Timeout in seconds (default: 600)\n\nAll management commands support --json. Run `refact worker --help` for engine flags."
+    "refact <SUBCOMMAND> [OPTIONS]\n\nUSAGE:\n    refact                       Serve the current folder until stopped\n    refact --background          Start a daemon-managed engine for the current folder\n    refact --status [--json]     Report daemon and worker status\n    refact --set-host=<IP>       Change the daemon HTTPS bind and restart active workers\n    refact <SUBCOMMAND> [OPTIONS]\n\nSUBCOMMANDS:\n    worker [engine flags...]    Run the refact worker engine\n    daemon [--foreground] [--port <N>]\n                                Run the refact daemon\n    run [OPTIONS] <prompt>      Run one headless chat turn through the daemon\n    acp [OPTIONS]               Serve an ACP editor (JetBrains Air, Zed) on stdin and stdout\n    acp setup --client <NAME>   Add Refact to an editor's ACP agents\n    ps                          List daemon workers\n    projects                    Manage daemon project registry\n    https <COMMAND>             Manage HTTPS, LAN access and paired devices\n    users <COMMAND>             List, reset passwords or remove local accounts\n    multi-user <on|off|status>  Manage local multi-user mode\n    cron                        Manage scheduler jobs\n    restart                     Restart a project worker or daemon\n    stop                        Stop a project worker or daemon\n    uninstall [--apply]         Preview or remove a Linux standalone installation\n    logs                        Print daemon or worker logs\n    events                      Print daemon events\n    status                      Print daemon health\n    doctor                      Diagnose daemon setup\n    version                     Print version and build information\n    runtime <COMMAND>           Observe/select/resolve/stage runtime (never activate)\n    update engine <version|local-build-path>\n                                Preview, approve, and install a worker build\n    update <daemon|engine|all> <version|local-build-path> --check\n                                Preview an exact release or local build\n    self-update [OPTIONS]       Update this refact binary from GitHub Releases\n\nRUN OPTIONS:\n    --project <path>            Project root (default: cwd)\n    --read-only                 Use the read-only workspace policy\n    --model <model>             Model id\n    --approve deny|ask|auto     Tool approval policy (default: deny)\n    --json                      Emit final JSON instead of streaming text\n    --timeout-secs <N>          Timeout in seconds (default: 600)\n\nAll management commands support --json. Run `refact worker --help` for engine flags."
 }
 
 pub fn daemon_help_text() -> &'static str {
@@ -202,6 +206,23 @@ fn parse_run(args: &[OsString]) -> Result<RefactCliCommand, CliDispatchError> {
         .map(RefactCliCommand::Run)
         .map_err(|message| {
             if contains_json(args.iter().skip(2)) {
+                json_usage_error(message)
+            } else {
+                usage_error(message)
+            }
+        })
+}
+
+fn parse_acp(args: &[OsString]) -> Result<RefactCliCommand, CliDispatchError> {
+    let args = args.get(2..).unwrap_or_default();
+    if contains_help(args.iter()) {
+        return Ok(RefactCliCommand::Help(crate::acp::help_text()));
+    }
+    crate::acp::parse_args(args)
+        .map(RefactCliCommand::Acp)
+        .map_err(|message| {
+            // Without `setup`, stdout belongs to the protocol.
+            if args.first().is_some_and(|arg| arg == "setup") && contains_json(args.iter()) {
                 json_usage_error(message)
             } else {
                 usage_error(message)
@@ -487,6 +508,34 @@ mod tests {
             }
             _ => panic!("expected run command"),
         }
+    }
+
+    #[test]
+    fn acp_usage_errors_reach_stdout_only_from_setup() {
+        assert!(matches!(
+            parse_from(["refact", "acp", "--no-start"]).unwrap(),
+            RefactCliCommand::Acp(crate::acp::AcpCommand::Serve(_))
+        ));
+        assert!(matches!(
+            parse_from(["refact", "acp", "setup", "--client", "zed", "--check"]).unwrap(),
+            RefactCliCommand::Acp(crate::acp::AcpCommand::Setup(_))
+        ));
+        let RefactCliCommand::Help(help) = parse_from(["refact", "acp", "--help"]).unwrap() else {
+            panic!("expected ACP help")
+        };
+        // `refact acp setup --command` recognizes a binary with an acp command by this.
+        assert!(help.starts_with("refact acp"));
+
+        let serve = parse_from(["refact", "acp", "--json"]).unwrap_err();
+        assert_eq!(
+            (serve.exit_code, serve.use_stderr, serve.json),
+            (2, true, false)
+        );
+        let setup = parse_from(["refact", "acp", "setup", "--json"]).unwrap_err();
+        assert_eq!(
+            (setup.exit_code, setup.kind, setup.json),
+            (2, Some("usage"), true)
+        );
     }
 
     #[test]

@@ -41,6 +41,7 @@ pub fn make_v1_router(app_state: AppState) -> Router<AppState> {
     }
     let builder = Router::new()
         .route("/access/check", post(crate::http::multiuser::check_access))
+        .route("/acp", get(acp_handshake))
         .merge(chat_routes())
         .merge(trajectories_routes())
         .merge(tool_jobs::router())
@@ -57,6 +58,23 @@ pub fn make_v1_router(app_state: AppState) -> Router<AppState> {
             crate::http::multiuser::enforce,
         ))
         .with_state(app_state)
+}
+
+/// What this engine offers to `refact acp`, described in `crates/refact-acp/README.md`.
+async fn acp_handshake() -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({
+        "version": 1,
+        "features": [
+            "prompt_outcome",
+            "prompt_cancel",
+            "pause_id",
+            "goal_clear",
+            "chat_archive",
+            "chat_transcript",
+            "chat_mcp",
+            "editor_link",
+        ],
+    }))
 }
 
 fn chat_routes() -> Router<AppState> {
@@ -96,6 +114,7 @@ fn chat_routes() -> Router<AppState> {
             delete(handle_v1_chat_cancel_queued).patch(handle_v1_chat_reprioritize_queued),
         )
         .merge(collaboration_routes())
+        .merge(crate::editor_link::http::router())
 }
 
 /// Thread collaboration: a chat's snapshot and commands, and the caller's own inbox. Their
@@ -132,6 +151,10 @@ fn trajectories_routes() -> Router<AppState> {
                 .delete(crate::chat::trajectories::handle_v1_trajectories_remove),
         )
         .route("/trajectories/:id/path", get(handle_v1_trajectory_path))
+        .route(
+            "/trajectories/:id/archive",
+            post(crate::chat::archived::handle_v1_trajectories_archive),
+        )
 }
 
 fn providers_routes() -> Router<AppState> {

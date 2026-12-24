@@ -249,6 +249,8 @@ pub async fn after_refusal(app: AppState, session_arc: Arc<Mutex<ChatSession>>, 
         session.increment_version();
         receipt.version = session.trajectory_version;
         receipts::replace(&mut session, receipt);
+        // The turn that waited for the acknowledgement is over now.
+        session.queue_notify.notify_one();
     }
 }
 

@@ -306,6 +306,48 @@ describe("ToolConfirmation", () => {
       wasOpenedThroughChat: true,
     });
   });
+  it("shows all of a command, with its lines and unseen characters", () => {
+    const command = `# show the state\n${"echo ".repeat(
+      100,
+    )}\ngit clean -xfd #\u202e`;
+    renderToolConfirmation([
+      {
+        type: "confirmation",
+        tool_name: "shell",
+        tool_call_id: "shell-1",
+        command,
+        rule: "git clean*",
+        integr_config_path: null,
+      },
+    ]);
+    const shown = screen.getByLabelText("Command").textContent;
+    expect(shown).toBe(command.replace("\u202e", "⟨U+202E⟩"));
+  });
+  it.each([
+    ["one that is cut off", 300, 1],
+    ["one that fits", 40, 0],
+  ])("tells whether there is more of a long line: %s", (_, height, notes) => {
+    const full = vi
+      .spyOn(HTMLElement.prototype, "scrollHeight", "get")
+      .mockReturnValue(height);
+    const visible = vi
+      .spyOn(HTMLElement.prototype, "clientHeight", "get")
+      .mockReturnValue(40);
+    renderToolConfirmation([
+      {
+        type: "confirmation",
+        tool_name: "shell",
+        tool_call_id: "shell-1",
+        command: `git commit -m "${"word ".repeat(200)}" && git push --force`,
+        rule: "git push*",
+        integr_config_path: null,
+      },
+    ]);
+    expect(screen.queryAllByText("Scroll to see all")).toHaveLength(notes);
+    expect(screen.queryAllByText(/all commands/)).toHaveLength(notes);
+    full.mockRestore();
+    visible.mockRestore();
+  });
   it("keeps Allow Once pending until its own ACK and shows a later rejection", async () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: true });
     vi.stubGlobal("fetch", fetchMock);
